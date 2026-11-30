@@ -6,10 +6,15 @@ import AttachSheet from '../components/chat/AttachSheet';
 import MediaBubble from '../components/chat/MediaBubble';
 import VoiceRecorder, { isRecordingSupported } from '../components/chat/VoiceRecorder';
 import { probeMediaEnabled, putToR2, mbToBytes, limitFor, VIDEO_ACCEPT, VIDEO_MIME_TYPES, deleteMedia } from '../components/chat/mediaUpload';
+import SupportTabs from '../components/SupportTabs';
+import PlanSupport from '../components/PlanSupport';
 
 const Support = () => {
   const location = useLocation();
   const navigate = useNavigate();
+  // Support section tabs: 'task' = existing task-embedded chat (default, unchanged),
+  // 'plan' = authenticated Plan Support inquiries (separate feed).
+  const [supportTab, setSupportTab] = useState('task');
   const [tasks, setTasks] = useState([]);
   const [loading, setLoading] = useState(true);
   const [clientGroups, setClientGroups] = useState([]);
@@ -807,6 +812,13 @@ Status: ${status}
     }
   };
 
+  // ==================== PLAN SUPPORT TAB ====================
+  // Rendered before the task views so Plan Support stays a fully separate feed.
+  // Placed after every hook above, so hook order is never conditional.
+  if (supportTab === 'plan') {
+    return <PlanSupport onSwitchTab={setSupportTab} />;
+  }
+
   // ==================== LEVEL 3: CHAT VIEW ====================
   if (selectedTask) {
     const messages = selectedTask.messages || [];
@@ -1209,6 +1221,8 @@ Status: ${status}
           <h1 style={{ fontSize: '20px', fontWeight: '700', color: '#0f172a', margin: '0 0 4px 0' }}>Support</h1>
           <p style={{ fontSize: '13px', color: '#64748b', margin: 0 }}>Client conversations</p>
         </div>
+
+        <SupportTabs value="task" onChange={setSupportTab} />
 
         {loading && (
           <div style={{ textAlign: 'center', padding: '60px 20px' }}>

@@ -17,7 +17,10 @@ const ticketSchema = new mongoose.Schema({
   subject: { type: String, required: true, trim: true, maxlength: 200 },
   category: { 
     type: String, 
-    enum: ['GENERAL', 'BILLING', 'TECHNICAL', 'TASK_ISSUE', 'ACCOUNT', 'OTHER'],
+    // PLAN_INQUIRY powers the authenticated Plan Support Chat (pre-purchase
+    // inquiries about a marketplace plan). It is additive — existing Task/General
+    // support tickets keep their original categories and behaviour.
+    enum: ['GENERAL', 'BILLING', 'TECHNICAL', 'TASK_ISSUE', 'ACCOUNT', 'PLAN_INQUIRY', 'OTHER'],
     default: 'GENERAL'
   },
   priority: {

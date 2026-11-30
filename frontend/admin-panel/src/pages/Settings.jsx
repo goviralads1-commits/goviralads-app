@@ -16,6 +16,7 @@ const Settings = () => {
     websiteUrl: '',
     whatsappNumber: '',
     planInquiryWhatsApp: '',
+    planInquiryWhatsAppEnabled: false,
     socialLinks: { facebook: '', instagram: '', twitter: '', linkedin: '', youtube: '' },
     downloadApp: { enabled: false, url: '' },
     subscriptionReminders: {
@@ -61,6 +62,7 @@ const Settings = () => {
         websiteUrl: res.data.settings.websiteUrl || '',
         whatsappNumber: res.data.settings.whatsappNumber || '',
         planInquiryWhatsApp: res.data.settings.planInquiryWhatsApp || '',
+        planInquiryWhatsAppEnabled: Boolean(res.data.settings.planInquiryWhatsAppEnabled),
         socialLinks: {
           facebook: res.data.settings.socialLinks?.facebook || '',
           instagram: res.data.settings.socialLinks?.instagram || '',
@@ -423,6 +425,37 @@ const Settings = () => {
             <p style={{ margin: '8px 0 0', fontSize: '12px', color: '#64748b', lineHeight: 1.5 }}>
               Used by the “Inquire on WhatsApp” buttons on the public Plans list and Plan detail pages. Include the country code (digits only, e.g. 9773643293).
             </p>
+          </div>
+
+          {/* Plan Inquiry WhatsApp visibility toggle — OFF by default so Plan Support Chat is the primary channel */}
+          <div style={{ marginBottom: '24px' }}>
+            <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', cursor: 'pointer' }}>
+              <span>
+                <span style={{ display: 'block', fontSize: '14px', fontWeight: '600', color: '#334155' }}>
+                  Show “Inquire on WhatsApp” buttons
+                </span>
+                <span style={{ display: 'block', fontSize: '12px', color: '#64748b', lineHeight: 1.5, marginTop: '4px' }}>
+                  When OFF (default), the WhatsApp inquiry buttons are hidden on the public Plans list and Plan detail pages, and Plan Support Chat is the primary inquiry option. The number above is preserved either way.
+                </span>
+              </span>
+              <span
+                onClick={() => handleChange('planInquiryWhatsAppEnabled', !formData.planInquiryWhatsAppEnabled)}
+                role="switch"
+                aria-checked={Boolean(formData.planInquiryWhatsAppEnabled)}
+                style={{
+                  flexShrink: 0, width: '48px', height: '28px', borderRadius: '999px',
+                  backgroundColor: formData.planInquiryWhatsAppEnabled ? '#22c55e' : '#cbd5e1',
+                  position: 'relative', transition: 'background-color 0.2s', cursor: 'pointer',
+                }}
+              >
+                <span style={{
+                  position: 'absolute', top: '3px',
+                  left: formData.planInquiryWhatsAppEnabled ? '23px' : '3px',
+                  width: '22px', height: '22px', borderRadius: '50%', backgroundColor: '#fff',
+                  transition: 'left 0.2s', boxShadow: '0 1px 3px rgba(0,0,0,0.2)',
+                }} />
+              </span>
+            </label>
           </div>
 
           {/* Social Links */}

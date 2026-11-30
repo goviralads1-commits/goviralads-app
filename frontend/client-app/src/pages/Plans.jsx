@@ -7,6 +7,7 @@ import { useCart } from '../context/CartContext';
 import { isAuthenticated } from '../services/authService';
 import { readCache, cachedFetch } from '../services/smartCache';
 import { buildPlanInquiryLink } from '../utils/whatsappInquiry';
+import PlanChatModal from '../components/PlanChatModal';
 
 // Helper: Extract video thumbnail URL
 const getVideoThumbnail = (url) => {
@@ -82,13 +83,35 @@ const Plans = () => {
   // Fetched fresh on mount so an admin change is picked up on the next visit; if it
   // cannot be loaded the button simply stays hidden (never a dead/blank link).
   const [inquiryNumber, setInquiryNumber] = useState('');
+  // WhatsApp plan inquiry is hidden unless an admin explicitly enabled it.
+  const [whatsappEnabled, setWhatsappEnabled] = useState(false);
+  // Plan Support Chat modal target (authenticated clients only).
+  const [chatPlan, setChatPlan] = useState(null);
   useEffect(() => {
     let active = true;
     api.get('/public/agency-info')
-      .then((res) => { if (active) setInquiryNumber(res.data?.planInquiryWhatsApp || ''); })
+      .then((res) => {
+        if (!active) return;
+        setInquiryNumber(res.data?.planInquiryWhatsApp || '');
+        setWhatsappEnabled(Boolean(res.data?.planInquiryWhatsAppEnabled));
+      })
       .catch(() => {});
     return () => { active = false; };
   }, []);
+
+  // Open Plan Support Chat for a plan: authenticated clients open the modal in
+  // place; logged-out visitors are sent to login and returned to that plan's
+  // detail page with ?chat=1 so the conversation opens automatically after sign-in.
+  const handleOpenChat = (plan) => {
+    const id = plan.id || plan._id;
+    if (isAuthenticated()) {
+      setChatPlan({ id, title: plan.title });
+    } else {
+      sessionStorage.setItem('plans_category', selectedCategory);
+      sessionStorage.setItem('intendedUrl', `/plans/${id}?chat=1`);
+      navigate('/login');
+    }
+  };
 
   // Update from URL param changes (only override if URL explicitly sets category)
   useEffect(() => {
@@ -843,8 +866,26 @@ const Plans = () => {
                         Details
                       </button>
                       
-                      {/* WhatsApp plan inquiry — subtle, shown only when a number is configured */}
-                      {inquiryNumber && (() => {
+                      {/* Plan Support Chat — primary inquiry channel (authenticated clients) */}
+                      <button
+                        onClick={(e) => { e.stopPropagation(); handleOpenChat(plan); }}
+                        className="plan-chat-btn"
+                        title="Chat with us about this plan"
+                        style={{
+                          width: '100%', padding: '10px 8px', backgroundColor: '#667eea', color: '#fff',
+                          fontSize: '12px', fontWeight: '600', borderRadius: '10px', border: 'none',
+                          cursor: 'pointer', transition: 'all 0.2s', whiteSpace: 'nowrap',
+                          display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px'
+                        }}
+                      >
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                          <path d="M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2z" />
+                        </svg>
+                        Chat
+                      </button>
+
+                      {/* WhatsApp plan inquiry — hidden by default; shown only when an admin enabled it */}
+                      {whatsappEnabled && inquiryNumber && (() => {
                         const waLink = buildPlanInquiryLink(inquiryNumber, plan);
                         if (!waLink) return null;
                         return (
@@ -1092,6 +1133,12 @@ const Plans = () => {
           }
         }
       `}</style>
+
+      <PlanChatModal
+        plan={chatPlan}
+        open={Boolean(chatPlan)}
+        onClose={() => setChatPlan(null)}
+      />
     </div>
   );
 };

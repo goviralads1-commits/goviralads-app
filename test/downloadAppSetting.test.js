@@ -489,7 +489,7 @@ test('GET /public/agency-info exposes only safe public fields', async () => {
 
   const allowed = [
     'agencyName', 'agencyAddress', 'supportEmail', 'phoneNumber',
-    'whatsappNumber', 'planInquiryWhatsApp', 'websiteUrl', 'logoUrl', 'socialLinks', 'downloadApp',
+    'whatsappNumber', 'planInquiryWhatsApp', 'planInquiryWhatsAppEnabled', 'websiteUrl', 'logoUrl', 'socialLinks', 'downloadApp',
   ];
   same(Object.keys(res.body).sort(), allowed.slice().sort(), 'the public payload must not grow unexpected keys');
 

@@ -67,6 +67,14 @@ const settingsSchema = new mongoose.Schema(
       trim: true,
       default: DEFAULT_PLAN_INQUIRY_WHATSAPP,
     },
+    // Master switch for the public "Inquire on WhatsApp" buttons on Plans list +
+    // Plan detail. Hidden (OFF) by default so Plan Support Chat is the primary
+    // inquiry channel; an admin can turn WhatsApp inquiry back on without touching
+    // the stored number above. Does not affect any other WhatsApp usage.
+    planInquiryWhatsAppEnabled: {
+      type: Boolean,
+      default: false,
+    },
     socialLinks: {
       facebook: { type: String, trim: true, default: '' },
       instagram: { type: String, trim: true, default: '' },

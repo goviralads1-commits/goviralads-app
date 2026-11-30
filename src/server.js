@@ -562,6 +562,10 @@ app.get('/public/agency-info', async (_req, res) => {
       phoneNumber: settings.phoneNumber || '',
       whatsappNumber: settings.whatsappNumber || '',
       planInquiryWhatsApp: settings.planInquiryWhatsApp || Settings.DEFAULT_PLAN_INQUIRY_WHATSAPP || '',
+      // Master switch for the public Plan Inquiry WhatsApp buttons. Hidden (false)
+      // by default so Plan Support Chat is the primary inquiry channel; the number
+      // above is still returned so an admin-enabled toggle works without refetching.
+      planInquiryWhatsAppEnabled: Boolean(settings.planInquiryWhatsAppEnabled),
       websiteUrl: settings.websiteUrl || '',
       logoUrl: settings.logoUrl || '',
       socialLinks: settings.socialLinks || {},

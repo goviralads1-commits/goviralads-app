@@ -5913,7 +5913,11 @@ router.get('/tickets', async (req, res) => {
     const filter = {};
     if (status) filter.status = status;
     if (priority) filter.priority = priority;
+    // Plan Support (PLAN_INQUIRY) conversations live in their own dedicated
+    // /admin/plan-inquiries feed. Keep them out of the generic ticket list unless
+    // that category is explicitly requested, so the two never mix.
     if (category) filter.category = category;
+    else filter.category = { $ne: 'PLAN_INQUIRY' };
 
     const tickets = await Ticket.find(filter)
       .populate('clientId', 'identifier profile.name')
@@ -6171,6 +6175,112 @@ router.get('/tickets-stats', async (req, res) => {
     return res.status(200).json(result);
   } catch (err) {
     return res.status(500).json({ error: 'Failed to get ticket stats' });
+  }
+});
+
+// =============================================
+// PLAN SUPPORT (read views over PLAN_INQUIRY tickets)
+// =============================================
+// Plan Support conversations are Ticket documents with category='PLAN_INQUIRY'.
+// These read endpoints are kept separate from the Task Support feed so the two
+// never mix. Admin replies/status changes reuse the existing
+// POST /admin/tickets/:ticketId/reply and PATCH /admin/tickets/:ticketId/status.
+
+// List all plan-inquiry conversations (client name, plan, latest message,
+// last activity, unread flag, status).
+router.get('/plan-inquiries', async (req, res) => {
+  try {
+    const { status } = req.query;
+    const filter = { category: 'PLAN_INQUIRY', isDeleted: { $ne: true } };
+    if (status) filter.status = status;
+
+    const inquiries = await Ticket.find(filter)
+      .populate('clientId', 'identifier profile.name')
+      .populate('relatedTaskId', 'title')
+      .sort({ updatedAt: -1 })
+      .slice('messages', -1)
+      .exec();
+
+    return res.status(200).json({
+      inquiries: inquiries.map(t => {
+        const last = (t.messages && t.messages.length) ? t.messages[t.messages.length - 1] : null;
+        return {
+          id: t._id.toString(),
+          ticketNumber: t.ticketNumber,
+          subject: t.subject,
+          status: t.status,
+          client: t.clientId ? {
+            id: t.clientId._id.toString(),
+            identifier: t.clientId.identifier,
+            name: t.clientId.profile?.name || t.clientId.identifier,
+          } : null,
+          plan: t.relatedTaskId ? {
+            id: t.relatedTaskId._id.toString(),
+            title: t.relatedTaskId.title,
+          } : null,
+          latestMessage: last ? {
+            senderRole: last.senderRole,
+            message: last.message,
+            createdAt: last.createdAt,
+          } : null,
+          lastActivity: t.lastReplyAt || t.updatedAt,
+          unread: t.lastReplyBy === 'CLIENT' && t.status !== 'CLOSED',
+          createdAt: t.createdAt,
+          updatedAt: t.updatedAt,
+        };
+      }),
+    });
+  } catch (err) {
+    console.error('[PLAN_INQUIRY] admin list failed:', err.message);
+    return res.status(500).json({ error: 'Failed to get plan inquiries' });
+  }
+});
+
+// Full plan-inquiry conversation detail (all messages + client + plan).
+router.get('/plan-inquiries/:inquiryId', async (req, res) => {
+  try {
+    const { inquiryId } = req.params;
+
+    const ticket = await Ticket.findOne({ _id: inquiryId, category: 'PLAN_INQUIRY' })
+      .populate('clientId', 'identifier profile.name')
+      .populate('relatedTaskId', 'title')
+      .exec();
+
+    if (!ticket) {
+      return res.status(404).json({ error: 'Plan inquiry not found' });
+    }
+
+    return res.status(200).json({
+      inquiry: {
+        id: ticket._id.toString(),
+        ticketNumber: ticket.ticketNumber,
+        subject: ticket.subject,
+        status: ticket.status,
+        priority: ticket.priority,
+        client: ticket.clientId ? {
+          id: ticket.clientId._id.toString(),
+          identifier: ticket.clientId.identifier,
+          name: ticket.clientId.profile?.name || ticket.clientId.identifier,
+        } : null,
+        plan: ticket.relatedTaskId ? {
+          id: ticket.relatedTaskId._id.toString(),
+          title: ticket.relatedTaskId.title,
+        } : null,
+        messages: (ticket.messages || []).map(m => ({
+          id: m._id.toString(),
+          senderRole: m.senderRole,
+          message: m.message,
+          attachments: m.attachments || [],
+          createdAt: m.createdAt,
+        })),
+        lastActivity: ticket.lastReplyAt || ticket.updatedAt,
+        createdAt: ticket.createdAt,
+        updatedAt: ticket.updatedAt,
+      },
+    });
+  } catch (err) {
+    console.error('[PLAN_INQUIRY] admin detail failed:', err.message);
+    return res.status(500).json({ error: 'Failed to get plan inquiry' });
   }
 });
 
@@ -7677,6 +7787,7 @@ router.get('/settings', async (req, res) => {
         websiteUrl: settings.websiteUrl || '',
         whatsappNumber: settings.whatsappNumber || '',
         planInquiryWhatsApp: settings.planInquiryWhatsApp || Settings.DEFAULT_PLAN_INQUIRY_WHATSAPP || '',
+        planInquiryWhatsAppEnabled: Boolean(settings.planInquiryWhatsAppEnabled),
         socialLinks: settings.socialLinks || { facebook: '', instagram: '', twitter: '', linkedin: '', youtube: '' },
         downloadApp: serializeDownloadApp(settings),
         subscriptionReminders: settings.subscriptionReminders || {
@@ -7702,7 +7813,7 @@ router.patch('/settings', async (req, res) => {
     const _caller = await User.findById(req.user.id).populate('customRole');
     if (!_caller || _caller.customRole) return res.status(403).json({ error: 'Forbidden' });
 
-    const { agencyName, agencyAddress, supportEmail, gstNumber, logoUrl, phoneNumber, websiteUrl, whatsappNumber, planInquiryWhatsApp, socialLinks, downloadApp, subscriptionReminders } = req.body || {};
+    const { agencyName, agencyAddress, supportEmail, gstNumber, logoUrl, phoneNumber, websiteUrl, whatsappNumber, planInquiryWhatsApp, planInquiryWhatsAppEnabled, socialLinks, downloadApp, subscriptionReminders } = req.body || {};
     
     const updates = {};
     if (agencyName !== undefined) updates.agencyName = agencyName.trim();
@@ -7724,6 +7835,10 @@ router.patch('/settings', async (req, res) => {
         return res.status(400).json({ error: 'Plan Inquiry WhatsApp Number must be a valid phone number (7-15 digits)' });
       }
       updates.planInquiryWhatsApp = normalizedInquiry;
+    }
+    // Plan Inquiry WhatsApp visibility toggle (default OFF). Boolean only.
+    if (planInquiryWhatsAppEnabled !== undefined) {
+      updates.planInquiryWhatsAppEnabled = Boolean(planInquiryWhatsAppEnabled);
     }
     if (socialLinks !== undefined && typeof socialLinks === 'object') {
       updates.socialLinks = {};
@@ -7814,6 +7929,7 @@ router.patch('/settings', async (req, res) => {
         websiteUrl: settings.websiteUrl,
         whatsappNumber: settings.whatsappNumber || '',
         planInquiryWhatsApp: settings.planInquiryWhatsApp || Settings.DEFAULT_PLAN_INQUIRY_WHATSAPP || '',
+        planInquiryWhatsAppEnabled: Boolean(settings.planInquiryWhatsAppEnabled),
         socialLinks: settings.socialLinks || {},
         downloadApp: serializeDownloadApp(settings),
         subscriptionReminders: settings.subscriptionReminders || {

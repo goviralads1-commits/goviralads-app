@@ -3831,6 +3831,9 @@ router.get('/tickets', async (req, res) => {
 
     const filter = { clientId };
     if (status) filter.status = status;
+    // Plan Support conversations are surfaced through the Plan Chat UI
+    // (/client/plan-inquiries/:planId), not the generic support-ticket list.
+    filter.category = { $ne: 'PLAN_INQUIRY' };
 
     const tickets = await Ticket.find(filter)
       .sort({ updatedAt: -1 })
@@ -3990,6 +3993,187 @@ router.post('/tickets/:ticketId/reply', async (req, res) => {
     return res.status(500).json({ error: 'Failed to add reply' });
   }
 });
+
+// =============================================
+// PLAN SUPPORT CHAT (authenticated pre-purchase inquiries)
+// =============================================
+// Reuses the existing Ticket collection with category='PLAN_INQUIRY'. A plan is a
+// Task document with isListedInPlans=true, so relatedTaskId stores the plan's Task
+// _id — no new collection or chat engine. Ownership is enforced by always scoping
+// queries to { clientId: req.user.id } (set by authenticateJWT + requireClient),
+// so a client can never read or write another client's plan conversation.
+
+// GET the client's active plan-inquiry conversation for a specific plan (or null).
+router.get('/plan-inquiries/:planId', async (req, res) => {
+  try {
+    const clientId = req.user.id;
+    const { planId } = req.params;
+
+    if (!mongoose.Types.ObjectId.isValid(planId)) {
+      return res.status(400).json({ error: 'Invalid plan id' });
+    }
+
+    const inquiry = await Ticket.findOne({
+      clientId,
+      relatedTaskId: planId,
+      category: 'PLAN_INQUIRY',
+      isDeleted: { $ne: true },
+      status: { $ne: 'CLOSED' },
+    })
+      .sort({ updatedAt: -1 })
+      .populate('relatedTaskId', 'title')
+      .exec();
+
+    if (!inquiry) {
+      return res.status(200).json({ inquiry: null });
+    }
+
+    return res.status(200).json({ inquiry: formatPlanInquiry(inquiry) });
+  } catch (err) {
+    console.error('[PLAN_INQUIRY] get failed:', err.message);
+    return res.status(500).json({ error: 'Failed to load plan conversation' });
+  }
+});
+
+// Find-or-create the plan-inquiry conversation and append the client's message.
+router.post('/plan-inquiries', async (req, res) => {
+  try {
+    const clientId = req.user.id;
+    let { planId, message, attachments } = req.body || {};
+
+    if (!planId || !mongoose.Types.ObjectId.isValid(planId)) {
+      return res.status(400).json({ error: 'A valid plan id is required' });
+    }
+    if (typeof message !== 'string') message = '';
+    message = message.trim();
+    if (!message && (!attachments || attachments.length === 0)) {
+      return res.status(400).json({ error: 'Message is required' });
+    }
+    if (message.length > 2000) {
+      return res.status(400).json({ error: 'Message too long (max 2000 characters)' });
+    }
+    if (attachments && attachments.length > 0) {
+      if (attachments.length > 5) {
+        return res.status(400).json({ error: 'Maximum 5 attachments allowed' });
+      }
+      for (const att of attachments) {
+        if (typeof att !== 'string' || !att.startsWith('http')) {
+          return res.status(400).json({ error: 'Attachments must be valid URLs' });
+        }
+      }
+    }
+
+    // The plan must be a live marketplace listing.
+    const plan = await Task.findOne({ _id: planId, isListedInPlans: true })
+      .select('_id title')
+      .exec();
+    if (!plan) {
+      return res.status(404).json({ error: 'Plan not found' });
+    }
+
+    const bodyMessage = message || (attachments?.length ? '[Image]' : '');
+
+    let inquiry = await Ticket.findOne({
+      clientId,
+      relatedTaskId: planId,
+      category: 'PLAN_INQUIRY',
+      isDeleted: { $ne: true },
+      status: { $ne: 'CLOSED' },
+    })
+      .sort({ updatedAt: -1 })
+      .exec();
+
+    let isNew = false;
+    if (!inquiry) {
+      isNew = true;
+      inquiry = await Ticket.create({
+        clientId,
+        subject: `Plan Inquiry: ${plan.title}`.substring(0, 200),
+        category: 'PLAN_INQUIRY',
+        priority: 'NORMAL',
+        relatedTaskId: plan._id,
+        messages: [{
+          senderId: clientId,
+          senderRole: 'CLIENT',
+          message: bodyMessage,
+          attachments: attachments || [],
+        }],
+        lastReplyAt: new Date(),
+        lastReplyBy: 'CLIENT',
+      });
+    } else {
+      inquiry.messages.push({
+        senderId: clientId,
+        senderRole: 'CLIENT',
+        message: bodyMessage,
+        attachments: attachments || [],
+      });
+      inquiry.lastReplyAt = new Date();
+      inquiry.lastReplyBy = 'CLIENT';
+      if (inquiry.status === 'AWAITING_CLIENT') inquiry.status = 'IN_PROGRESS';
+      await inquiry.save();
+    }
+
+    // Notify admins — reuse the existing ticket notification hooks unchanged.
+    try {
+      const admins = await User.find({ role: 'ADMIN', isDeleted: { $ne: true } }).select('_id').exec();
+      const clientUser = await User.findById(clientId).select('name email').exec();
+      const senderName = clientUser?.name || clientUser?.email || 'Client';
+      const preview = (message || (attachments?.length ? '[Image attachment]' : 'New plan inquiry')).substring(0, 200);
+
+      for (const admin of admins) {
+        await createNotification({
+          recipientId: admin._id,
+          type: isNew ? NOTIFICATION_TYPES.TICKET_CREATED : NOTIFICATION_TYPES.TICKET_REPLIED,
+          title: isNew ? `New Plan Inquiry: ${plan.title}` : `Plan Inquiry Reply: ${plan.title}`,
+          message: preview + (preview.length >= 200 ? '...' : ''),
+          relatedEntity: { entityType: ENTITY_TYPES.TICKET, entityId: inquiry._id },
+        });
+      }
+
+      pushNotificationService.sendToRole('admin',
+        { title: `Plan Inquiry from ${senderName}`, body: preview.substring(0, 100) },
+        { type: 'PLAN_INQUIRY', ticketId: inquiry._id.toString(), url: '/support' }
+      ).then(result => {
+        console.log('[PUSH] Plan inquiry → Admins:', result?.successCount || 0, 'sent');
+      }).catch(err => console.error('[PUSH] Plan inquiry admin push failed:', err.message));
+    } catch (notifErr) {
+      console.error('[PLAN_INQUIRY] Notification error (non-blocking):', notifErr.message);
+    }
+
+    const populated = await Ticket.findById(inquiry._id).populate('relatedTaskId', 'title').exec();
+    return res.status(isNew ? 201 : 200).json({ inquiry: formatPlanInquiry(populated) });
+  } catch (err) {
+    console.error('[PLAN_INQUIRY] post failed:', err.message);
+    if (err.name === 'ValidationError') {
+      return res.status(400).json({ error: 'Validation failed' });
+    }
+    return res.status(500).json({ error: 'Failed to send plan inquiry' });
+  }
+});
+
+// Shared serializer for plan-inquiry conversations sent to the client.
+function formatPlanInquiry(ticket) {
+  return {
+    id: ticket._id.toString(),
+    ticketNumber: ticket.ticketNumber,
+    subject: ticket.subject,
+    status: ticket.status,
+    plan: ticket.relatedTaskId ? {
+      id: ticket.relatedTaskId._id.toString(),
+      title: ticket.relatedTaskId.title,
+    } : null,
+    messages: (ticket.messages || []).map(m => ({
+      id: m._id.toString(),
+      senderRole: m.senderRole,
+      message: m.message,
+      attachments: m.attachments || [],
+      createdAt: m.createdAt,
+    })),
+    createdAt: ticket.createdAt,
+    updatedAt: ticket.updatedAt,
+  };
+}
 
 // =============================================
 // OFFICE CONFIG ENDPOINT (CLIENT VIEW)

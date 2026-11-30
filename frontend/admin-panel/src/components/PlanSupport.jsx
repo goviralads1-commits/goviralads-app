@@ -1,0 +1,361 @@
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import Header from '../components/Header';
+import api from '../services/api';
+import SupportTabs from './SupportTabs';
+
+/**
+ * PlanSupport — Admin view of authenticated Plan Support Chat conversations.
+ *
+ * Backed by the existing Ticket collection filtered to category='PLAN_INQUIRY'.
+ * This is a SEPARATE feed from Task Support (task-embedded chat) — the two never
+ * mix. Reads use /admin/plan-inquiries; replies and status changes reuse the
+ * existing /admin/tickets/:id/reply and /admin/tickets/:id/status endpoints so
+ * notification behaviour stays identical to other tickets.
+ */
+
+const STATUS_STYLES = {
+  OPEN: { bg: '#dbeafe', color: '#1e40af', label: 'Open' },
+  IN_PROGRESS: { bg: '#fef3c7', color: '#92400e', label: 'In Progress' },
+  AWAITING_CLIENT: { bg: '#ede9fe', color: '#5b21b6', label: 'Awaiting Client' },
+  RESOLVED: { bg: '#dcfce7', color: '#166534', label: 'Resolved' },
+  CLOSED: { bg: '#e2e8f0', color: '#475569', label: 'Closed' },
+};
+const STATUS_ORDER = ['OPEN', 'IN_PROGRESS', 'AWAITING_CLIENT', 'RESOLVED', 'CLOSED'];
+
+// Client marketplace base URL — derive from the admin host when possible so the
+// "View Plan" link works across environments, else fall back to production.
+const clientBaseUrl = () => {
+  try {
+    const host = window.location.hostname;
+    if (host.startsWith('admin.')) return `${window.location.protocol}//${host.slice(6)}`;
+    if (host === 'localhost' || host === '127.0.0.1') return 'http://localhost:5173';
+  } catch { /* ignore */ }
+  return 'https://goviralads.com';
+};
+
+const formatWhen = (iso) => {
+  if (!iso) return '';
+  try {
+    const d = new Date(iso);
+    const now = new Date();
+    const diffMs = now - d;
+    const mins = Math.floor(diffMs / 60000);
+    if (mins < 1) return 'just now';
+    if (mins < 60) return `${mins}m ago`;
+    const hrs = Math.floor(mins / 60);
+    if (hrs < 24) return `${hrs}h ago`;
+    const days = Math.floor(hrs / 24);
+    if (days < 7) return `${days}d ago`;
+    return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+  } catch {
+    return '';
+  }
+};
+
+const StatusPill = ({ status }) => {
+  const s = STATUS_STYLES[status] || STATUS_STYLES.OPEN;
+  return (
+    <span style={{
+      padding: '3px 9px', borderRadius: '999px', fontSize: '11px', fontWeight: '700',
+      backgroundColor: s.bg, color: s.color, whiteSpace: 'nowrap',
+    }}>
+      {s.label}
+    </span>
+  );
+};
+
+const PlanSupport = ({ onSwitchTab }) => {
+  const [inquiries, setInquiries] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [selected, setSelected] = useState(null);      // detail object
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [replyText, setReplyText] = useState('');
+  const [sending, setSending] = useState(false);
+  const scrollRef = useRef(null);
+
+  const unreadCount = inquiries.filter((i) => i.unread).length;
+
+  const fetchList = useCallback(async () => {
+    try {
+      const res = await api.get('/admin/plan-inquiries');
+      setInquiries(res.data?.inquiries || []);
+      setError('');
+    } catch (err) {
+      setError('Failed to load plan conversations.');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => { fetchList(); }, [fetchList]);
+
+  // Light polling of the list while no conversation is open.
+  useEffect(() => {
+    if (selected) return undefined;
+    const t = setInterval(fetchList, 15000);
+    return () => clearInterval(t);
+  }, [selected, fetchList]);
+
+  const openConversation = async (id) => {
+    setDetailLoading(true);
+    setSelected({ id, messages: [] });
+    try {
+      const res = await api.get(`/admin/plan-inquiries/${id}`);
+      setSelected(res.data?.inquiry || null);
+      // Opening marks it read locally (last reply was the client's).
+      setInquiries((prev) => prev.map((i) => (i.id === id ? { ...i, unread: false } : i)));
+    } catch (err) {
+      setError('Failed to open the conversation.');
+      setSelected(null);
+    } finally {
+      setDetailLoading(false);
+    }
+  };
+
+  // Poll the open conversation for new client messages.
+  useEffect(() => {
+    if (!selected?.id) return undefined;
+    const t = setInterval(async () => {
+      try {
+        const res = await api.get(`/admin/plan-inquiries/${selected.id}`);
+        if (res.data?.inquiry) setSelected(res.data.inquiry);
+      } catch { /* ignore transient poll errors */ }
+    }, 8000);
+    return () => clearInterval(t);
+  }, [selected?.id]);
+
+  useEffect(() => {
+    if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+  }, [selected?.messages?.length, detailLoading]);
+
+  const handleReply = async () => {
+    const message = replyText.trim();
+    if (!message || sending || !selected?.id) return;
+    setSending(true);
+    try {
+      await api.post(`/admin/tickets/${selected.id}/reply`, { message });
+      setReplyText('');
+      const res = await api.get(`/admin/plan-inquiries/${selected.id}`);
+      setSelected(res.data?.inquiry || null);
+      fetchList();
+    } catch (err) {
+      setError(err.response?.data?.error || 'Failed to send reply.');
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleStatus = async (status) => {
+    if (!selected?.id) return;
+    try {
+      await api.patch(`/admin/tickets/${selected.id}/status`, { status });
+      const res = await api.get(`/admin/plan-inquiries/${selected.id}`);
+      setSelected(res.data?.inquiry || null);
+      fetchList();
+    } catch (err) {
+      setError(err.response?.data?.error || 'Failed to update status.');
+    }
+  };
+
+  const backToList = () => { setSelected(null); setReplyText(''); setError(''); fetchList(); };
+
+  // ==================== DETAIL VIEW ====================
+  if (selected) {
+    const messages = selected.messages || [];
+    const planLink = selected.plan?.id ? `${clientBaseUrl()}/plans/${selected.plan.id}` : null;
+    return (
+      <div style={{ minHeight: '100vh', backgroundColor: '#f8fafc', display: 'flex', flexDirection: 'column' }}>
+        <Header title="Plan Support" />
+        {/* Conversation header */}
+        <div style={{ backgroundColor: '#fff', borderBottom: '1px solid #e2e8f0', padding: '12px 16px' }}>
+          <div style={{ maxWidth: '820px', margin: '0 auto' }}>
+            <button onClick={backToList} style={{
+              background: 'none', border: 'none', color: '#3b82f6', cursor: 'pointer',
+              fontSize: '13px', fontWeight: '600', padding: 0, marginBottom: '10px',
+              display: 'flex', alignItems: 'center', gap: '4px',
+            }}>
+              ← Plan Support
+            </button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+              <div style={{ flex: 1, minWidth: '180px' }}>
+                <div style={{ fontSize: '15px', fontWeight: '700', color: '#0f172a' }}>
+                  {selected.client?.name || 'Client'}
+                </div>
+                <div style={{ fontSize: '13px', color: '#64748b', marginTop: '2px' }}>
+                  {selected.plan?.title || selected.subject}
+                </div>
+              </div>
+              <StatusPill status={selected.status} />
+              {planLink && (
+                <a href={planLink} target="_blank" rel="noopener noreferrer" style={{
+                  fontSize: '12px', fontWeight: '600', color: '#3b82f6', textDecoration: 'none',
+                  border: '1px solid #bfdbfe', padding: '6px 10px', borderRadius: '8px',
+                }}>
+                  View Plan ↗
+                </a>
+              )}
+            </div>
+            {/* Status control */}
+            <div style={{ display: 'flex', gap: '6px', marginTop: '12px', flexWrap: 'wrap' }}>
+              {STATUS_ORDER.map((st) => (
+                <button key={st} onClick={() => handleStatus(st)} disabled={selected.status === st} style={{
+                  padding: '5px 10px', borderRadius: '8px', fontSize: '11px', fontWeight: '600',
+                  cursor: selected.status === st ? 'default' : 'pointer',
+                  border: selected.status === st ? '1px solid #3b82f6' : '1px solid #e2e8f0',
+                  backgroundColor: selected.status === st ? '#eff6ff' : '#fff',
+                  color: selected.status === st ? '#1e40af' : '#64748b',
+                }}>
+                  {STATUS_STYLES[st].label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        {error && (
+          <div style={{ maxWidth: '820px', margin: '8px auto 0', width: '100%', padding: '0 16px' }}>
+            <div style={{ backgroundColor: '#fdecea', color: '#b71c1c', fontSize: '12px', padding: '8px 12px', borderRadius: '8px' }}>{error}</div>
+          </div>
+        )}
+
+        {/* Messages */}
+        <div ref={scrollRef} style={{ flex: 1, overflowY: 'auto', padding: '16px' }}>
+          <div style={{ maxWidth: '820px', margin: '0 auto' }}>
+            {detailLoading ? (
+              <div style={{ textAlign: 'center', color: '#64748b', fontSize: '13px', padding: '40px 0' }}>Loading conversation…</div>
+            ) : messages.length === 0 ? (
+              <div style={{ textAlign: 'center', color: '#94a3b8', fontSize: '13px', padding: '40px 0' }}>No messages yet.</div>
+            ) : (
+              messages.map((m) => {
+                const isAdmin = m.senderRole === 'ADMIN';
+                return (
+                  <div key={m.id} style={{ display: 'flex', justifyContent: isAdmin ? 'flex-end' : 'flex-start', marginBottom: '10px' }}>
+                    <div style={{
+                      maxWidth: '78%', padding: '10px 14px', borderRadius: '14px',
+                      backgroundColor: isAdmin ? '#3b82f6' : '#fff',
+                      color: isAdmin ? '#fff' : '#0f172a',
+                      border: isAdmin ? 'none' : '1px solid #e2e8f0',
+                    }}>
+                      <div style={{ fontSize: '11px', fontWeight: '700', marginBottom: '3px', opacity: 0.75 }}>
+                        {isAdmin ? 'Admin' : (selected.client?.name || 'Client')}
+                      </div>
+                      <div style={{ fontSize: '14px', lineHeight: 1.5, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{m.message}</div>
+                      {(m.attachments || []).map((url, i) => (
+                        <img key={i} src={url} alt="attachment" style={{ maxWidth: '100%', borderRadius: '10px', marginTop: '6px', display: 'block' }} />
+                      ))}
+                      <div style={{ fontSize: '10px', marginTop: '4px', textAlign: 'right', opacity: 0.7 }}>
+                        {new Date(m.createdAt).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+
+        {/* Composer */}
+        <div style={{ backgroundColor: '#fff', borderTop: '1px solid #e2e8f0', padding: '12px 16px' }}>
+          <div style={{ maxWidth: '820px', margin: '0 auto', display: 'flex', gap: '10px', alignItems: 'flex-end' }}>
+            <textarea
+              value={replyText}
+              onChange={(e) => setReplyText(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); handleReply(); } }}
+              placeholder="Reply to the client…"
+              rows={1}
+              style={{
+                flex: 1, resize: 'none', maxHeight: '120px', padding: '10px 14px',
+                borderRadius: '12px', border: '1px solid #dfe2e6', fontSize: '14px',
+                outline: 'none', lineHeight: 1.4, fontFamily: 'inherit',
+              }}
+            />
+            <button onClick={handleReply} disabled={sending || !replyText.trim()} style={{
+              padding: '10px 18px', borderRadius: '12px', border: 'none',
+              backgroundColor: (sending || !replyText.trim()) ? '#c7cbd1' : '#3b82f6',
+              color: '#fff', fontSize: '14px', fontWeight: '600',
+              cursor: (sending || !replyText.trim()) ? 'not-allowed' : 'pointer',
+            }}>
+              {sending ? 'Sending…' : 'Send'}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // ==================== LIST VIEW ====================
+  return (
+    <div style={{ minHeight: '100vh', backgroundColor: '#f8fafc' }}>
+      <Header title="Support" />
+      <div style={{ maxWidth: '900px', margin: '0 auto', padding: '20px' }}>
+        <div style={{ marginBottom: '16px' }}>
+          <h1 style={{ fontSize: '20px', fontWeight: '700', color: '#0f172a', margin: '0 0 4px 0' }}>Support</h1>
+          <p style={{ fontSize: '13px', color: '#64748b', margin: 0 }}>Client conversations</p>
+        </div>
+
+        <SupportTabs value="plan" onChange={onSwitchTab} unreadPlan={unreadCount} />
+
+        {error && (
+          <div style={{ backgroundColor: '#fdecea', color: '#b71c1c', fontSize: '13px', padding: '10px 14px', borderRadius: '10px', marginBottom: '14px' }}>{error}</div>
+        )}
+
+        {loading ? (
+          <div style={{ textAlign: 'center', padding: '60px 20px' }}>
+            <div style={{ width: '36px', height: '36px', borderRadius: '50%', border: '3px solid #e2e8f0', borderTopColor: '#3b82f6', animation: 'spin 1s linear infinite', margin: '0 auto 14px' }} />
+            <p style={{ fontSize: '13px', color: '#64748b' }}>Loading...</p>
+            <style>{`@keyframes spin { to { transform: rotate(360deg); } }`}</style>
+          </div>
+        ) : inquiries.length === 0 ? (
+          <div style={{ textAlign: 'center', padding: '60px 20px', backgroundColor: '#fff', borderRadius: '16px', border: '1px solid #e2e8f0' }}>
+            <div style={{ fontSize: '44px', marginBottom: '14px' }}>💬</div>
+            <h3 style={{ fontSize: '16px', fontWeight: '600', color: '#0f172a', margin: '0 0 6px 0' }}>No plan inquiries yet</h3>
+            <p style={{ fontSize: '13px', color: '#64748b', margin: 0 }}>Pre-purchase plan conversations will appear here</p>
+          </div>
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+            {inquiries.map((inq) => (
+              <div key={inq.id} onClick={() => openConversation(inq.id)} style={{
+                backgroundColor: '#fff', borderRadius: '14px', padding: '14px 16px',
+                border: inq.unread ? '1px solid #93c5fd' : '1px solid #e2e8f0',
+                cursor: 'pointer', boxShadow: inq.unread ? '0 0 0 1px #dbeafe' : 'none',
+              }}>
+                <div style={{ display: 'flex', alignItems: 'flex-start', gap: '12px' }}>
+                  <div style={{
+                    width: '42px', height: '42px', borderRadius: '12px', flexShrink: 0,
+                    background: 'linear-gradient(135deg, #667eea 0%, #764ba2 100%)',
+                    display: 'flex', alignItems: 'center', justifyContent: 'center',
+                  }}>
+                    <span style={{ color: '#fff', fontSize: '16px', fontWeight: '700' }}>
+                      {(inq.client?.name || 'C').charAt(0).toUpperCase()}
+                    </span>
+                  </div>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+                      <h3 style={{ fontSize: '14px', fontWeight: '600', color: '#0f172a', margin: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {inq.client?.name || 'Client'}
+                        {inq.unread && <span style={{ marginLeft: '6px', width: '8px', height: '8px', borderRadius: '50%', backgroundColor: '#ef4444', display: 'inline-block' }} />}
+                      </h3>
+                      <span style={{ fontSize: '11px', color: '#94a3b8', flexShrink: 0 }}>{formatWhen(inq.lastActivity)}</span>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', margin: '4px 0' }}>
+                      <span style={{ fontSize: '12px', fontWeight: '600', color: '#667eea', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {inq.plan?.title || 'Plan'}
+                      </span>
+                      <StatusPill status={inq.status} />
+                    </div>
+                    <p style={{ fontSize: '12px', color: '#64748b', margin: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {inq.latestMessage ? `${inq.latestMessage.senderRole === 'ADMIN' ? 'You: ' : ''}${inq.latestMessage.message}` : 'No messages yet'}
+                    </p>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+export default PlanSupport;
