@@ -4041,6 +4041,10 @@ router.post('/orders/:orderId/approve', async (req, res) => {
     
     // Create tasks for each item in the order
     const createdTaskIds = [];
+    // PLAN INQUIRY LINK (Step 6): remember the first Task created per planId so a
+    // pre-sales PlanInquiry conversation can be cross-referenced to its Order/Task
+    // after commit. Recording an id here is side-effect free.
+    const planToTaskId = {};
 
     // WORKING-DAY DEADLINE SYSTEM: load the working calendar once for all
     // tasks created by this approval (order tasks start immediately = now).
@@ -4116,6 +4120,8 @@ router.post('/orders/:orderId/approve', async (req, res) => {
         
         const task = await Task.create([taskData], { session });
         createdTaskIds.push(task[0]._id);
+        const _pid = item.planId ? item.planId.toString() : null;
+        if (_pid && !planToTaskId[_pid]) planToTaskId[_pid] = task[0]._id;
       }
     }
     
@@ -4127,6 +4133,30 @@ router.post('/orders/:orderId/approve', async (req, res) => {
     await order.save({ session });
     
     await session.commitTransaction();
+
+    // PLAN INQUIRY LINK (Step 6): if this client had a pre-sales Plan Support
+    // conversation about any purchased plan, cross-reference it to the resulting
+    // Order/Task. The conversation itself is preserved untouched (no message
+    // copying, no duplicate inquiry). The `convertedOrderId: null` guard makes
+    // this idempotent so re-approval or retries never overwrite an existing link.
+    // Fully non-blocking: any failure here must never affect the approval result.
+    try {
+      const { PlanInquiry } = require('../models/PlanInquiry');
+      const linkOps = [];
+      for (const item of order.items) {
+        if (!item.planId) continue;
+        linkOps.push(PlanInquiry.updateOne(
+          { clientId: order.clientId, planId: item.planId, convertedOrderId: null },
+          { $set: {
+              convertedOrderId: order._id,
+              convertedTaskId: planToTaskId[item.planId.toString()] || null,
+          } }
+        ));
+      }
+      if (linkOps.length) await Promise.all(linkOps);
+    } catch (linkErr) {
+      console.error('[PLAN_INQUIRY] order conversion link failed (non-blocking):', linkErr.message);
+    }
     
     // Create invoice for order (outside transaction)
     let orderInvoice = null;
@@ -6179,56 +6209,80 @@ router.get('/tickets-stats', async (req, res) => {
 });
 
 // =============================================
-// PLAN SUPPORT (read views over PLAN_INQUIRY tickets)
+// PLAN SUPPORT (dedicated PlanInquiry conversations)
 // =============================================
-// Plan Support conversations are Ticket documents with category='PLAN_INQUIRY'.
-// These read endpoints are kept separate from the Task Support feed so the two
-// never mix. Admin replies/status changes reuse the existing
-// POST /admin/tickets/:ticketId/reply and PATCH /admin/tickets/:ticketId/status.
+// Plan Support conversations are PlanInquiry documents — a dedicated collection
+// that is completely separate from BOTH the Ticket system and task-embedded Task
+// Support chat. These endpoints never read or write Tickets or Task.messages, so
+// the Plan Support and Task Support feeds can never mix. Admin identity comes from
+// the authenticated context (authenticateJWT + requireAdmin applied at the router
+// level, req.user.id); the client identity lives on the inquiry document and is
+// never trusted from the request body, so cross-client access is impossible.
+const { PlanInquiry } = require('../models/PlanInquiry');
 
-// List all plan-inquiry conversations (client name, plan, latest message,
-// last activity, unread flag, status).
+const PLAN_INQUIRY_STATUSES = ['OPEN', 'IN_PROGRESS', 'AWAITING_CLIENT', 'RESOLVED', 'CLOSED'];
+
+// List all plan-inquiry conversations (client, plan, latest message, message
+// count, last activity, unread flag, status). A single aggregation with $lookup
+// for the client and plan avoids N+1 queries, and $size/$arrayElemAt give the
+// message count and latest message without loading every thread into memory.
 router.get('/plan-inquiries', async (req, res) => {
   try {
     const { status } = req.query;
-    const filter = { category: 'PLAN_INQUIRY', isDeleted: { $ne: true } };
-    if (status) filter.status = status;
+    const match = {};
+    if (status && PLAN_INQUIRY_STATUSES.includes(status)) match.status = status;
 
-    const inquiries = await Ticket.find(filter)
-      .populate('clientId', 'identifier profile.name')
-      .populate('relatedTaskId', 'title')
-      .sort({ updatedAt: -1 })
-      .slice('messages', -1)
-      .exec();
+    const rows = await PlanInquiry.aggregate([
+      { $match: match },
+      { $sort: { lastMessageAt: -1, updatedAt: -1 } },
+      { $lookup: { from: 'users', localField: 'clientId', foreignField: '_id', as: 'clientArr' } },
+      { $unwind: { path: '$clientArr', preserveNullAndEmptyArrays: true } },
+      { $lookup: { from: 'tasks', localField: 'planId', foreignField: '_id', as: 'planArr' } },
+      { $unwind: { path: '$planArr', preserveNullAndEmptyArrays: true } },
+      { $project: {
+          status: 1,
+          lastMessageAt: 1,
+          createdAt: 1,
+          updatedAt: 1,
+          convertedOrderId: 1,
+          convertedTaskId: 1,
+          messageCount: { $size: { $ifNull: ['$messages', []] } },
+          latestMessage: { $arrayElemAt: ['$messages', -1] },
+          clientRef: '$clientArr._id',
+          clientIdentifier: '$clientArr.identifier',
+          clientName: '$clientArr.profile.name',
+          planRef: '$planArr._id',
+          planTitle: '$planArr.title',
+      } },
+    ]);
 
     return res.status(200).json({
-      inquiries: inquiries.map(t => {
-        const last = (t.messages && t.messages.length) ? t.messages[t.messages.length - 1] : null;
-        return {
-          id: t._id.toString(),
-          ticketNumber: t.ticketNumber,
-          subject: t.subject,
-          status: t.status,
-          client: t.clientId ? {
-            id: t.clientId._id.toString(),
-            identifier: t.clientId.identifier,
-            name: t.clientId.profile?.name || t.clientId.identifier,
-          } : null,
-          plan: t.relatedTaskId ? {
-            id: t.relatedTaskId._id.toString(),
-            title: t.relatedTaskId.title,
-          } : null,
-          latestMessage: last ? {
-            senderRole: last.senderRole,
-            message: last.message,
-            createdAt: last.createdAt,
-          } : null,
-          lastActivity: t.lastReplyAt || t.updatedAt,
-          unread: t.lastReplyBy === 'CLIENT' && t.status !== 'CLOSED',
-          createdAt: t.createdAt,
-          updatedAt: t.updatedAt,
-        };
-      }),
+      inquiries: rows.map(r => ({
+        id: r._id.toString(),
+        status: r.status || 'OPEN',
+        client: r.clientRef ? {
+          id: r.clientRef.toString(),
+          identifier: r.clientIdentifier || null,
+          name: r.clientName || r.clientIdentifier || 'Client',
+        } : null,
+        plan: r.planRef ? {
+          id: r.planRef.toString(),
+          title: r.planTitle || null,
+        } : null,
+        latestMessage: r.latestMessage ? {
+          senderRole: r.latestMessage.sender,
+          message: r.latestMessage.text,
+          createdAt: r.latestMessage.createdAt,
+        } : null,
+        messageCount: r.messageCount || 0,
+        lastActivity: r.lastMessageAt || r.updatedAt,
+        // Unread = the client spoke last and the conversation is not closed.
+        unread: !!r.latestMessage && r.latestMessage.sender === 'CLIENT' && (r.status || 'OPEN') !== 'CLOSED',
+        convertedOrderId: r.convertedOrderId ? r.convertedOrderId.toString() : null,
+        convertedTaskId: r.convertedTaskId ? r.convertedTaskId.toString() : null,
+        createdAt: r.createdAt,
+        updatedAt: r.updatedAt,
+      })),
     });
   } catch (err) {
     console.error('[PLAN_INQUIRY] admin list failed:', err.message);
@@ -6240,49 +6294,186 @@ router.get('/plan-inquiries', async (req, res) => {
 router.get('/plan-inquiries/:inquiryId', async (req, res) => {
   try {
     const { inquiryId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(inquiryId)) {
+      return res.status(400).json({ error: 'Invalid inquiry id' });
+    }
 
-    const ticket = await Ticket.findOne({ _id: inquiryId, category: 'PLAN_INQUIRY' })
+    const inquiry = await PlanInquiry.findById(inquiryId)
       .populate('clientId', 'identifier profile.name')
-      .populate('relatedTaskId', 'title')
+      .populate('planId', 'title')
       .exec();
 
-    if (!ticket) {
+    if (!inquiry) {
       return res.status(404).json({ error: 'Plan inquiry not found' });
     }
 
-    return res.status(200).json({
-      inquiry: {
-        id: ticket._id.toString(),
-        ticketNumber: ticket.ticketNumber,
-        subject: ticket.subject,
-        status: ticket.status,
-        priority: ticket.priority,
-        client: ticket.clientId ? {
-          id: ticket.clientId._id.toString(),
-          identifier: ticket.clientId.identifier,
-          name: ticket.clientId.profile?.name || ticket.clientId.identifier,
-        } : null,
-        plan: ticket.relatedTaskId ? {
-          id: ticket.relatedTaskId._id.toString(),
-          title: ticket.relatedTaskId.title,
-        } : null,
-        messages: (ticket.messages || []).map(m => ({
-          id: m._id.toString(),
-          senderRole: m.senderRole,
-          message: m.message,
-          attachments: m.attachments || [],
-          createdAt: m.createdAt,
-        })),
-        lastActivity: ticket.lastReplyAt || ticket.updatedAt,
-        createdAt: ticket.createdAt,
-        updatedAt: ticket.updatedAt,
-      },
-    });
+    return res.status(200).json({ inquiry: formatAdminPlanInquiry(inquiry) });
   } catch (err) {
     console.error('[PLAN_INQUIRY] admin detail failed:', err.message);
     return res.status(500).json({ error: 'Failed to get plan inquiry' });
   }
 });
+
+// Look up the plan-inquiry conversation(s) linked to a purchased Order, so an
+// authorized admin can read the original pre-sales conversation from the Order
+// context. Returns an empty list when the order had no prior plan conversation.
+router.get('/plan-inquiries/by-order/:orderId', async (req, res) => {
+  try {
+    const { orderId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(orderId)) {
+      return res.status(400).json({ error: 'Invalid order id' });
+    }
+
+    const inquiries = await PlanInquiry.find({ convertedOrderId: orderId })
+      .populate('clientId', 'identifier profile.name')
+      .populate('planId', 'title')
+      .sort({ lastMessageAt: -1, updatedAt: -1 })
+      .exec();
+
+    return res.status(200).json({
+      inquiries: inquiries.map(formatAdminPlanInquiry),
+    });
+  } catch (err) {
+    console.error('[PLAN_INQUIRY] admin by-order failed:', err.message);
+    return res.status(500).json({ error: 'Failed to get plan inquiries for order' });
+  }
+});
+
+// Admin reply to a plan-inquiry conversation. The admin senderId is taken from
+// the authenticated context (never the body). $push + $set make the append
+// atomic and concurrency-safe against a client sending at the same moment.
+router.post('/plan-inquiries/:inquiryId/reply', async (req, res) => {
+  try {
+    const { inquiryId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(inquiryId)) {
+      return res.status(400).json({ error: 'Invalid inquiry id' });
+    }
+
+    let { message, attachments } = req.body || {};
+    if (typeof message !== 'string') message = '';
+    message = message.trim();
+    if (!message && (!Array.isArray(attachments) || attachments.length === 0)) {
+      return res.status(400).json({ error: 'Message is required' });
+    }
+    if (message.length > 2000) {
+      return res.status(400).json({ error: 'Message too long (max 2000 characters)' });
+    }
+    if (attachments && attachments.length > 0) {
+      if (!Array.isArray(attachments) || attachments.length > 5) {
+        return res.status(400).json({ error: 'Maximum 5 attachments allowed' });
+      }
+      for (const att of attachments) {
+        if (typeof att !== 'string' || !att.startsWith('http')) {
+          return res.status(400).json({ error: 'Attachments must be valid URLs' });
+        }
+      }
+    }
+
+    const text = message || (attachments && attachments.length ? '[Image]' : '');
+    const now = new Date();
+
+    const updated = await PlanInquiry.findByIdAndUpdate(
+      inquiryId,
+      {
+        $push: {
+          messages: {
+            sender: 'ADMIN',
+            senderId: req.user.id,
+            text,
+            attachments: attachments || [],
+            createdAt: now,
+          },
+        },
+        $set: { lastMessageAt: now },
+      },
+      { new: true }
+    )
+      .populate('clientId', 'identifier profile.name')
+      .populate('planId', 'title')
+      .exec();
+
+    if (!updated) {
+      return res.status(404).json({ error: 'Plan inquiry not found' });
+    }
+
+    // NOTE: Client notifications for plan-inquiry replies are intentionally out
+    // of scope — the Notifications/Reminders system must not be touched here.
+    return res.status(200).json({ inquiry: formatAdminPlanInquiry(updated) });
+  } catch (err) {
+    console.error('[PLAN_INQUIRY] admin reply failed:', err.message);
+    if (err.name === 'ValidationError') {
+      return res.status(400).json({ error: 'Validation failed' });
+    }
+    return res.status(500).json({ error: 'Failed to send reply' });
+  }
+});
+
+// Update the workflow status of a plan-inquiry conversation (admin-controlled).
+router.patch('/plan-inquiries/:inquiryId/status', async (req, res) => {
+  try {
+    const { inquiryId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(inquiryId)) {
+      return res.status(400).json({ error: 'Invalid inquiry id' });
+    }
+
+    const { status } = req.body || {};
+    if (!status || !PLAN_INQUIRY_STATUSES.includes(status)) {
+      return res.status(400).json({ error: 'Invalid status' });
+    }
+
+    const updated = await PlanInquiry.findByIdAndUpdate(
+      inquiryId,
+      { $set: { status } },
+      { new: true }
+    )
+      .populate('clientId', 'identifier profile.name')
+      .populate('planId', 'title')
+      .exec();
+
+    if (!updated) {
+      return res.status(404).json({ error: 'Plan inquiry not found' });
+    }
+
+    return res.status(200).json({ inquiry: formatAdminPlanInquiry(updated) });
+  } catch (err) {
+    console.error('[PLAN_INQUIRY] admin status failed:', err.message);
+    return res.status(500).json({ error: 'Failed to update status' });
+  }
+});
+
+// Shared serializer for a populated PlanInquiry sent to the admin UI. Storage
+// uses the Task-Chat message shape (sender/text); the response keeps the field
+// names PlanSupport.jsx already consumes (senderRole/message) so the admin UI
+// needs no reshaping.
+function formatAdminPlanInquiry(inquiry) {
+  const client = inquiry.clientId;
+  const plan = inquiry.planId;
+  return {
+    id: inquiry._id.toString(),
+    status: inquiry.status || 'OPEN',
+    client: client ? {
+      id: (client._id || client).toString(),
+      identifier: client.identifier || null,
+      name: client.profile?.name || client.identifier || 'Client',
+    } : null,
+    plan: plan ? {
+      id: (plan._id || plan).toString(),
+      title: plan.title || null,
+    } : null,
+    messages: (inquiry.messages || []).map(m => ({
+      id: m._id.toString(),
+      senderRole: m.sender,
+      message: m.text,
+      attachments: m.attachments || [],
+      createdAt: m.createdAt,
+    })),
+    lastActivity: inquiry.lastMessageAt || inquiry.updatedAt,
+    convertedOrderId: inquiry.convertedOrderId ? inquiry.convertedOrderId.toString() : null,
+    convertedTaskId: inquiry.convertedTaskId ? inquiry.convertedTaskId.toString() : null,
+    createdAt: inquiry.createdAt,
+    updatedAt: inquiry.updatedAt,
+  };
+}
 
 // Update legal page
 router.put('/legal-pages/:slug', async (req, res) => {

@@ -25,6 +25,9 @@ const Orders = () => {
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [selectedOrder, setSelectedOrder] = useState(null);
   const [showDetailModal, setShowDetailModal] = useState(false);
+  // PLAN INQUIRY HISTORY (Step 6): pre-sales Plan Support conversation(s) linked
+  // to the currently open order, shown read-only for authorized admins.
+  const [planInquiries, setPlanInquiries] = useState([]);
   const [actionLoading, setActionLoading] = useState(false);
   const [toast, setToast] = useState(null);
   const [rejectionReason, setRejectionReason] = useState('');
@@ -102,6 +105,21 @@ const Orders = () => {
       return () => clearTimeout(timer);
     }
   }, [toast]);
+
+  // PLAN INQUIRY HISTORY (Step 6): when an order detail is open, load any
+  // pre-sales Plan Support conversation linked to this order so an authorized
+  // admin can read the original inquiry from the Order context. Read-only and
+  // supplementary — failures are silent and never affect the order view.
+  useEffect(() => {
+    if (!showDetailModal || !selectedOrder) { setPlanInquiries([]); return undefined; }
+    const oid = selectedOrder.id || selectedOrder._id;
+    if (!oid) { setPlanInquiries([]); return undefined; }
+    let cancelled = false;
+    api.get(`/admin/plan-inquiries/by-order/${oid}`)
+      .then((res) => { if (!cancelled) setPlanInquiries(res.data?.inquiries || []); })
+      .catch(() => { if (!cancelled) setPlanInquiries([]); });
+    return () => { cancelled = true; };
+  }, [showDetailModal, selectedOrder]);
 
   // Approve order
   const handleApprove = async () => {
@@ -539,6 +557,50 @@ const Orders = () => {
                       </div>
                     ))}
                   </div>
+                </div>
+              )}
+
+              {/* Plan Inquiry History (pre-sales conversation linked to this order) */}
+              {planInquiries.length > 0 && (
+                <div style={{ marginBottom: '24px' }}>
+                  <h4 style={{ fontSize: '14px', fontWeight: '600', color: '#64748b', margin: '0 0 12px' }}>
+                    Plan Inquiry History ({planInquiries.length})
+                  </h4>
+                  {planInquiries.map((inq) => (
+                    <div key={inq.id} style={{
+                      backgroundColor: '#f8fafc', borderRadius: '12px', padding: '16px',
+                      marginBottom: '10px', border: '1px solid #e2e8f0'
+                    }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
+                        <span style={{ fontSize: '13px', fontWeight: '700', color: '#667eea' }}>{inq.plan?.title || 'Plan'}</span>
+                        <span style={{ fontSize: '11px', color: '#94a3b8' }}>{inq.client?.name || 'Client'}</span>
+                      </div>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: '260px', overflowY: 'auto' }}>
+                        {(inq.messages || []).map((m) => {
+                          const isAdmin = m.senderRole === 'ADMIN';
+                          return (
+                            <div key={m.id} style={{ display: 'flex', justifyContent: isAdmin ? 'flex-end' : 'flex-start' }}>
+                              <div style={{
+                                maxWidth: '80%', padding: '8px 12px', borderRadius: '12px',
+                                backgroundColor: isAdmin ? '#3b82f6' : '#fff',
+                                color: isAdmin ? '#fff' : '#0f172a',
+                                border: isAdmin ? 'none' : '1px solid #e2e8f0'
+                              }}>
+                                <div style={{ fontSize: '10px', fontWeight: '700', opacity: 0.7, marginBottom: '2px' }}>{isAdmin ? 'Admin' : 'Client'}</div>
+                                <div style={{ fontSize: '13px', lineHeight: 1.4, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{m.message}</div>
+                                {(m.attachments || []).map((url, i) => (
+                                  <img key={i} src={url} alt="attachment" style={{ maxWidth: '100%', borderRadius: '8px', marginTop: '6px', display: 'block' }} />
+                                ))}
+                                <div style={{ fontSize: '9px', marginTop: '3px', textAlign: 'right', opacity: 0.6 }}>
+                                  {new Date(m.createdAt).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ))}
                 </div>
               )}
 

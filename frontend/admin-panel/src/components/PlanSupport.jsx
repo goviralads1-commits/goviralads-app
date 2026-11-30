@@ -6,11 +6,11 @@ import SupportTabs from './SupportTabs';
 /**
  * PlanSupport — Admin view of authenticated Plan Support Chat conversations.
  *
- * Backed by the existing Ticket collection filtered to category='PLAN_INQUIRY'.
- * This is a SEPARATE feed from Task Support (task-embedded chat) — the two never
- * mix. Reads use /admin/plan-inquiries; replies and status changes reuse the
- * existing /admin/tickets/:id/reply and /admin/tickets/:id/status endpoints so
- * notification behaviour stays identical to other tickets.
+ * Backed by the dedicated PlanInquiry collection — NOT Tickets and NOT the
+ * task-embedded Task Support chat. This is a SEPARATE feed from Task Support and
+ * the two never mix. Reads use /admin/plan-inquiries; replies and status changes
+ * use the plan-inquiry endpoints /admin/plan-inquiries/:id/reply and
+ * /admin/plan-inquiries/:id/status (no Ticket endpoints are involved).
  */
 
 const STATUS_STYLES = {
@@ -134,10 +134,9 @@ const PlanSupport = ({ onSwitchTab }) => {
     if (!message || sending || !selected?.id) return;
     setSending(true);
     try {
-      await api.post(`/admin/tickets/${selected.id}/reply`, { message });
+      const res = await api.post(`/admin/plan-inquiries/${selected.id}/reply`, { message });
       setReplyText('');
-      const res = await api.get(`/admin/plan-inquiries/${selected.id}`);
-      setSelected(res.data?.inquiry || null);
+      if (res.data?.inquiry) setSelected(res.data.inquiry);
       fetchList();
     } catch (err) {
       setError(err.response?.data?.error || 'Failed to send reply.');
@@ -149,9 +148,8 @@ const PlanSupport = ({ onSwitchTab }) => {
   const handleStatus = async (status) => {
     if (!selected?.id) return;
     try {
-      await api.patch(`/admin/tickets/${selected.id}/status`, { status });
-      const res = await api.get(`/admin/plan-inquiries/${selected.id}`);
-      setSelected(res.data?.inquiry || null);
+      const res = await api.patch(`/admin/plan-inquiries/${selected.id}/status`, { status });
+      if (res.data?.inquiry) setSelected(res.data.inquiry);
       fetchList();
     } catch (err) {
       setError(err.response?.data?.error || 'Failed to update status.');
@@ -194,6 +192,15 @@ const PlanSupport = ({ onSwitchTab }) => {
                 }}>
                   View Plan ↗
                 </a>
+              )}
+              {selected.convertedOrderId && (
+                <span title="This conversation converted into a purchase" style={{
+                  fontSize: '11px', fontWeight: '700', color: '#166534',
+                  border: '1px solid #bbf7d0', backgroundColor: '#dcfce7',
+                  padding: '6px 10px', borderRadius: '8px', whiteSpace: 'nowrap',
+                }}>
+                  ✓ Converted to Order
+                </span>
               )}
             </div>
             {/* Status control */}

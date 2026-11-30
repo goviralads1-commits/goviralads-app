@@ -23,6 +23,11 @@ const PlanChatModal = ({ plan, open, onClose }) => {
   const [error, setError] = useState('');
   const scrollRef = useRef(null);
   const inputRef = useRef(null);
+  // Mirror of `inquiry` for the poll callback. Reading it through a ref keeps
+  // `loadConversation` stable so the 8s interval is not torn down and recreated
+  // on every message update (which reset the timer and caused needless churn).
+  const inquiryRef = useRef(null);
+  useEffect(() => { inquiryRef.current = inquiry; }, [inquiry]);
 
   const loadConversation = useCallback(async () => {
     if (!planId) return;
@@ -31,9 +36,9 @@ const PlanChatModal = ({ plan, open, onClose }) => {
       setInquiry(res.data?.inquiry || null);
     } catch (err) {
       // A failed poll should not disrupt an ongoing conversation.
-      if (!inquiry) setError('Could not load the conversation. Please try again.');
+      if (!inquiryRef.current) setError('Could not load the conversation. Please try again.');
     }
-  }, [planId, inquiry]);
+  }, [planId]);
 
   // Initial load when the modal opens.
   useEffect(() => {

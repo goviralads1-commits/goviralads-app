@@ -3997,13 +3997,36 @@ router.post('/tickets/:ticketId/reply', async (req, res) => {
 // =============================================
 // PLAN SUPPORT CHAT (authenticated pre-purchase inquiries)
 // =============================================
-// Reuses the existing Ticket collection with category='PLAN_INQUIRY'. A plan is a
-// Task document with isListedInPlans=true, so relatedTaskId stores the plan's Task
-// _id — no new collection or chat engine. Ownership is enforced by always scoping
-// queries to { clientId: req.user.id } (set by authenticateJWT + requireClient),
-// so a client can never read or write another client's plan conversation.
+// Backed by the dedicated PlanInquiry collection (NOT the Ticket model). A Plan is a
+// shared, ownerless Task document (isListedInPlans=true, clientId=null), so a private
+// conversation can never live on the Plan itself. Each client gets exactly ONE thread
+// per Plan, identified by the compound key {clientId, planId} and enforced by a unique
+// index. clientId always comes from the authenticated JWT context (authenticateJWT +
+// requireClient) and every query is scoped to it, so a client can never read or write
+// another client's conversation. The message shape mirrors Task Chat (sender/text).
+const { PlanInquiry } = require('../models/PlanInquiry');
 
-// GET the client's active plan-inquiry conversation for a specific plan (or null).
+// Resolve planId to a real, publicly-listed Plan this client may view, reusing the
+// exact rules from GET /client/plans/:planId. Returns the plan doc or null.
+async function resolveVisiblePlan(planId, clientId) {
+  const plan = await Task.findOne({ _id: planId, isListedInPlans: true, clientId: null })
+    .select('_id title isActivePlan visibility allowedClients targetClients')
+    .exec();
+  if (!plan || !plan.isActivePlan) return null;
+  const visibility = plan.visibility || 'PUBLIC';
+  if (visibility === 'HIDDEN') return null;
+  if (visibility === 'SELECTED') {
+    const allowed = (plan.allowedClients || []).some(id => id.toString() === clientId);
+    if (!allowed) return null;
+  }
+  if (plan.targetClients && plan.targetClients.length > 0) {
+    const targeted = plan.targetClients.some(id => id.toString() === clientId);
+    if (!targeted) return null;
+  }
+  return plan;
+}
+
+// GET the client's plan-inquiry conversation for a specific plan (or null).
 router.get('/plan-inquiries/:planId', async (req, res) => {
   try {
     const clientId = req.user.id;
@@ -4013,15 +4036,9 @@ router.get('/plan-inquiries/:planId', async (req, res) => {
       return res.status(400).json({ error: 'Invalid plan id' });
     }
 
-    const inquiry = await Ticket.findOne({
-      clientId,
-      relatedTaskId: planId,
-      category: 'PLAN_INQUIRY',
-      isDeleted: { $ne: true },
-      status: { $ne: 'CLOSED' },
-    })
-      .sort({ updatedAt: -1 })
-      .populate('relatedTaskId', 'title')
+    // Ownership is enforced by scoping the query to the authenticated clientId.
+    const inquiry = await PlanInquiry.findOne({ clientId, planId })
+      .populate('planId', 'title')
       .exec();
 
     if (!inquiry) {
@@ -4063,146 +4080,108 @@ router.post('/plan-inquiries', async (req, res) => {
       }
     }
 
-    // The plan must be a live marketplace listing.
-    const plan = await Task.findOne({ _id: planId, isListedInPlans: true })
-      .select('_id title')
-      .exec();
+    // The plan must be a live, publicly-listed Plan this client may view.
+    const plan = await resolveVisiblePlan(planId, clientId);
     if (!plan) {
       return res.status(404).json({ error: 'Plan not found' });
     }
 
-    const bodyMessage = message || (attachments?.length ? '[Image]' : '');
+    const text = message || (attachments?.length ? '[Image]' : '');
+    const clientMessage = () => ({
+      sender: 'CLIENT',
+      senderId: clientId,
+      text,
+      attachments: attachments || [],
+      createdAt: new Date(),
+    });
 
-    let inquiry = await Ticket.findOne({
-      clientId,
-      relatedTaskId: planId,
-      category: 'PLAN_INQUIRY',
-      isDeleted: { $ne: true },
-      status: { $ne: 'CLOSED' },
-    })
-      .sort({ updatedAt: -1 })
-      .exec();
-
+    // Find-or-create on the compound identity {clientId, planId}.
+    let inquiry = await PlanInquiry.findOne({ clientId, planId: plan._id }).exec();
     let isNew = false;
+
     if (!inquiry) {
-      isNew = true;
-      inquiry = await Ticket.create({
-        clientId,
-        // Explicit, collision-resistant ticket number. The shared Ticket pre('save')
-        // hook derives TKT-<countDocuments()+1>, which collides (E11000 on the unique
-        // ticketNumber index) once the count falls behind the highest issued number.
-        // Supplying our own value makes the hook skip generation (it only assigns when
-        // ticketNumber is falsy) without changing Task Support ticket behaviour.
-        ticketNumber: `TKT-PLAN-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`.toUpperCase(),
-        subject: `Plan Inquiry: ${plan.title}`.substring(0, 200),
-        category: 'PLAN_INQUIRY',
-        priority: 'NORMAL',
-        relatedTaskId: plan._id,
-        messages: [{
-          senderId: clientId,
-          senderRole: 'CLIENT',
-          message: bodyMessage,
-          attachments: attachments || [],
-        }],
-        lastReplyAt: new Date(),
-        lastReplyBy: 'CLIENT',
-      });
-    } else {
-      inquiry.messages.push({
-        senderId: clientId,
-        senderRole: 'CLIENT',
-        message: bodyMessage,
-        attachments: attachments || [],
-      });
-      inquiry.lastReplyAt = new Date();
-      inquiry.lastReplyBy = 'CLIENT';
-      if (inquiry.status === 'AWAITING_CLIENT') inquiry.status = 'IN_PROGRESS';
-      await inquiry.save();
-    }
-
-    // Notify admins — reuse the existing ticket notification hooks unchanged.
-    try {
-      const admins = await User.find({ role: 'ADMIN', isDeleted: { $ne: true } }).select('_id').exec();
-      const clientUser = await User.findById(clientId).select('name email').exec();
-      const senderName = clientUser?.name || clientUser?.email || 'Client';
-      const preview = (message || (attachments?.length ? '[Image attachment]' : 'New plan inquiry')).substring(0, 200);
-
-      for (const admin of admins) {
-        await createNotification({
-          recipientId: admin._id,
-          type: isNew ? NOTIFICATION_TYPES.TICKET_CREATED : NOTIFICATION_TYPES.TICKET_REPLIED,
-          title: isNew ? `New Plan Inquiry: ${plan.title}` : `Plan Inquiry Reply: ${plan.title}`,
-          message: preview + (preview.length >= 200 ? '...' : ''),
-          relatedEntity: { entityType: ENTITY_TYPES.TICKET, entityId: inquiry._id },
+      try {
+        inquiry = await PlanInquiry.create({
+          clientId,
+          planId: plan._id,
+          messages: [clientMessage()],
+          lastMessageAt: new Date(),
         });
+        isNew = true;
+      } catch (createErr) {
+        // Concurrent sends can race past the findOne; the unique index then rejects
+        // the second insert with E11000. Recover by loading the winning document and
+        // appending to it, so no duplicate thread and no user-facing failure result.
+        if (createErr && createErr.code === 11000) {
+          inquiry = await PlanInquiry.findOne({ clientId, planId: plan._id }).exec();
+          if (!inquiry) throw createErr;
+        } else {
+          throw createErr;
+        }
       }
-
-      pushNotificationService.sendToRole('admin',
-        { title: `Plan Inquiry from ${senderName}`, body: preview.substring(0, 100) },
-        { type: 'PLAN_INQUIRY', ticketId: inquiry._id.toString(), url: '/support' }
-      ).then(result => {
-        console.log('[PUSH] Plan inquiry → Admins:', result?.successCount || 0, 'sent');
-      }).catch(err => console.error('[PUSH] Plan inquiry admin push failed:', err.message));
-    } catch (notifErr) {
-      console.error('[PLAN_INQUIRY] Notification error (non-blocking):', notifErr.message);
     }
 
-    const populated = await Ticket.findById(inquiry._id).populate('relatedTaskId', 'title').exec();
+    if (!isNew) {
+      // Atomic append (NOT push + save). Two concurrent sends from the same
+      // client (double-tap, retry, or two devices/tabs) each load the document;
+      // with push+save the second write would overwrite the first and lose a
+      // message. $push is applied server-side so no message can be lost, and it
+      // matches the atomic pattern already used by the admin reply endpoint.
+      await PlanInquiry.updateOne(
+        { _id: inquiry._id },
+        { $push: { messages: clientMessage() }, $set: { lastMessageAt: new Date() } }
+      );
+    }
+
+    // NOTE: Admin notifications for plan inquiries are intentionally deferred to the
+    // admin-integration phase. The Notifications/Reminders system is out of scope for
+    // this phase and must not be modified here.
+
+    const populated = await PlanInquiry.findById(inquiry._id).populate('planId', 'title').exec();
     return res.status(isNew ? 201 : 200).json({ inquiry: formatPlanInquiry(populated) });
   } catch (err) {
-    // TEMP DIAGNOSTIC (server-side only; the client response below is unchanged and
-    // exposes nothing sensitive). Captures the full error shape + non-sensitive request
-    // context so the real Plan Inquiry send failure can be identified from Render logs.
-    // Safe to remove once the root cause is fixed.
+    // Server-side log only; the client receives a generic message (no internals leak).
     console.error('[PLAN_INQUIRY] post failed:', {
       name: err?.name,
       message: err?.message,
       code: err?.code,
-      kind: err?.kind,
-      path: err?.path,
       keyValue: err?.keyValue,
-      validationErrors: err?.errors
-        ? Object.fromEntries(Object.entries(err.errors).map(([k, v]) => [k, v.message]))
-        : undefined,
-      stack: err?.stack,
-      ctx: {
-        planId: req.body?.planId,
-        hasClientId: Boolean(req.user?.id),
-        messageLength: typeof req.body?.message === 'string' ? req.body.message.length : null,
-      },
+      planId: req.body?.planId,
+      hasClientId: Boolean(req.user?.id),
     });
     if (err.name === 'ValidationError') {
       return res.status(400).json({ error: 'Validation failed' });
     }
-    // Defensive: a duplicate-key error on the unique ticketNumber index is retryable
-    // by the client and must not surface as an opaque 500.
+    // A unique-index race that could not be resolved inline is safely retryable.
     if (err.code === 11000) {
-      return res.status(409).json({ error: 'Ticket number collision, please try again' });
+      return res.status(409).json({ error: 'Conversation is being created, please try again' });
     }
     return res.status(500).json({ error: 'Failed to send plan inquiry' });
   }
 });
 
 // Shared serializer for plan-inquiry conversations sent to the client.
-function formatPlanInquiry(ticket) {
+// Storage uses the Task-Chat message shape (sender/text); the response keeps the
+// field names the existing PlanChatModal already consumes (senderRole/message) so no
+// frontend change is required.
+function formatPlanInquiry(inquiry) {
+  const planRef = inquiry.planId;
   return {
-    id: ticket._id.toString(),
-    ticketNumber: ticket.ticketNumber,
-    subject: ticket.subject,
-    status: ticket.status,
-    plan: ticket.relatedTaskId ? {
-      id: ticket.relatedTaskId._id.toString(),
-      title: ticket.relatedTaskId.title,
+    id: inquiry._id.toString(),
+    plan: planRef ? {
+      id: (planRef._id || planRef).toString(),
+      title: planRef.title || null,
     } : null,
-    messages: (ticket.messages || []).map(m => ({
+    messages: (inquiry.messages || []).map(m => ({
       id: m._id.toString(),
-      senderRole: m.senderRole,
-      message: m.message,
+      senderRole: m.sender,
+      message: m.text,
       attachments: m.attachments || [],
       createdAt: m.createdAt,
     })),
-    createdAt: ticket.createdAt,
-    updatedAt: ticket.updatedAt,
+    lastMessageAt: inquiry.lastMessageAt,
+    createdAt: inquiry.createdAt,
+    updatedAt: inquiry.updatedAt,
   };
 }
 
