@@ -28,6 +28,9 @@ const NOTIFICATION_TYPES = Object.freeze({
   TICKET_CREATED: 'TICKET_CREATED',
   TICKET_REPLIED: 'TICKET_REPLIED',
   TICKET_STATUS_CHANGED: 'TICKET_STATUS_CHANGED',
+  // Plan Support Chat (dedicated PlanInquiry conversations). Additive type —
+  // the existing Task/Ticket notification types and templates are untouched.
+  PLAN_MESSAGE: 'PLAN_MESSAGE',
   NEW_NOTICE: 'NEW_NOTICE',
   NEW_UPDATE: 'NEW_UPDATE',
   NEW_REQUIREMENT: 'NEW_REQUIREMENT',
@@ -54,6 +57,9 @@ const ENTITY_TYPES = Object.freeze({
   TASK: 'TASK',
   WALLET: 'WALLET',
   TICKET: 'TICKET',
+  // Plan Support Chat conversation entity. Frontend click handlers deep-link
+  // this to the Plan Chat (client) / Plan Support tab (admin).
+  PLAN_INQUIRY: 'PLAN_INQUIRY',
   NOTICE: 'NOTICE',
   ORDER: 'ORDER',
   SUBSCRIPTION: 'SUBSCRIPTION',

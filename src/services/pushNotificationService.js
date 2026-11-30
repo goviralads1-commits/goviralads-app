@@ -389,12 +389,78 @@ const sendApprovalNotification = async (recipientUserId, taskTitle, taskId, appr
   return sendToUser(recipientUserId, notification, data);
 };
 
+/**
+ * Send push notification to ALL admins for a new Plan Support Chat message.
+ * Mirrors sendMessageToAllAdmins (same delivery core, logo and title/body
+ * convention) but deep-links into the Admin Plan Support tab and opens the
+ * exact conversation via /support?tab=plan&inquiryId=<id>. Additive: the Task
+ * Chat helper above is untouched.
+ * @param {string} senderName - Client name
+ * @param {string} planTitle - Plan title
+ * @param {string} inquiryId - PlanInquiry id for deep linking
+ * @param {string} messagePreview - Short preview of the message
+ */
+const sendPlanMessageToAllAdmins = async (senderName, planTitle, inquiryId, messagePreview) => {
+  console.log('[Push] sendPlanMessageToAllAdmins called:', { senderName, planTitle, inquiryId });
+
+  const safePreview = (messagePreview || '[Attachment]').substring(0, 80);
+  const notification = {
+    title: 'New Plan Inquiry - Go Viral Ads',
+    body: `${senderName}: ${safePreview.length >= 80 ? safePreview.substring(0, 77) + '...' : safePreview}`
+  };
+
+  const logoUrl = await getAgencyLogoUrl();
+  const data = {
+    type: 'plan_chat',
+    entityType: 'PLAN_INQUIRY',
+    inquiryId: String(inquiryId),
+    planTitle: String(planTitle || ''),
+    url: `/support?tab=plan&inquiryId=${inquiryId}`,
+    icon: logoUrl
+  };
+
+  return sendToRole('admin', notification, data);
+};
+
+/**
+ * Send push notification to a client when an admin replies to their Plan
+ * Support Chat. Deep-links straight into the Plan Chat modal for that exact
+ * plan via /plans/<planId>?chat=1. Additive: Task Chat push is untouched.
+ * @param {string} clientUserId - Recipient client user id
+ * @param {string} planTitle - Plan title
+ * @param {string} planId - Plan (Task) id for deep linking
+ * @param {string} messagePreview - Short preview of the admin reply
+ */
+const sendPlanMessageToClient = async (clientUserId, planTitle, planId, messagePreview) => {
+  console.log('[Push] sendPlanMessageToClient called:', { clientUserId, planTitle, planId });
+
+  const safePreview = (messagePreview || 'Admin replied to your Plan inquiry').substring(0, 80);
+  const notification = {
+    title: 'Admin replied to your Plan inquiry',
+    body: `${planTitle ? planTitle + ': ' : ''}${safePreview.length >= 80 ? safePreview.substring(0, 77) + '...' : safePreview}`
+  };
+
+  const logoUrl = await getAgencyLogoUrl();
+  const data = {
+    type: 'plan_chat',
+    entityType: 'PLAN_INQUIRY',
+    planId: String(planId),
+    planTitle: String(planTitle || ''),
+    url: `/plans/${planId}?chat=1`,
+    icon: logoUrl
+  };
+
+  return sendToUser(clientUserId, notification, data);
+};
+
 module.exports = {
   sendToUser,
   sendToRole,
   sendMessageNotification,
   sendMessageToAllAdmins,
   sendApprovalNotification,
+  sendPlanMessageToAllAdmins,
+  sendPlanMessageToClient,
   isFirebaseReady,
   getTokenCounts
 };

@@ -4133,11 +4133,42 @@ router.post('/plan-inquiries', async (req, res) => {
       );
     }
 
-    // NOTE: Admin notifications for plan inquiries are intentionally deferred to the
-    // admin-integration phase. The Notifications/Reminders system is out of scope for
-    // this phase and must not be modified here.
-
     const populated = await PlanInquiry.findById(inquiry._id).populate('planId', 'title').exec();
+
+    // Notify admin(s) about the NEW client message, mirroring the working Task
+    // Chat client→admin flow: one in-app notification per admin (bell + push).
+    // This block runs ONLY here on message creation (POST) — the GET read/poll
+    // endpoints never reach it, so fetching or polling never notifies. Every
+    // recipient is an ADMIN; the inquiry id is the deep-link target. Fully
+    // non-blocking: a notification failure must never fail the send.
+    try {
+      const planTitle = populated?.planId?.title || 'a plan';
+      const sender = await User.findById(clientId)
+        .select('name email identifier profile.name')
+        .exec();
+      const senderName = sender?.profile?.name || sender?.name || sender?.identifier || sender?.email || 'A client';
+      const preview = text || '[Image attachment]';
+      const admins = await User.find({ role: 'ADMIN', isDeleted: { $ne: true } }).select('_id').exec();
+      for (const admin of admins) {
+        await createNotification({
+          recipientId: admin._id,
+          type: NOTIFICATION_TYPES.PLAN_MESSAGE,
+          title: `New Plan inquiry: ${senderName}`,
+          message: `${planTitle} — ${preview.substring(0, 200)}${preview.length > 200 ? '...' : ''}`,
+          relatedEntity: { entityType: ENTITY_TYPES.PLAN_INQUIRY, entityId: inquiry._id },
+          notifyByEmail: false,
+        });
+      }
+      pushNotificationService.sendPlanMessageToAllAdmins(
+        senderName,
+        planTitle,
+        inquiry._id.toString(),
+        preview
+      ).catch(err => console.error('[PLAN_INQUIRY] admin push failed (non-fatal):', err.message));
+    } catch (notifErr) {
+      console.error('[PLAN_INQUIRY] admin notification error (non-blocking):', notifErr.message);
+    }
+
     return res.status(isNew ? 201 : 200).json({ inquiry: formatPlanInquiry(populated) });
   } catch (err) {
     // Server-side log only; the client receives a generic message (no internals leak).

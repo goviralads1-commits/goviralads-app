@@ -79,6 +79,9 @@ const Notifications = () => {
       navigate(`/tasks/${entityId}?scrollToChat=true`);
     } else if (entityType === 'TICKET') {
       navigate('/tickets');
+    } else if (entityType === 'PLAN_INQUIRY') {
+      // Plan Support Chat: open the exact plan and auto-open its chat modal.
+      navigate(entityId ? `/plans/${encodeURIComponent(entityId)}?chat=1` : '/plans');
     } else if (entityType === 'WALLET' || notif.type?.includes('WALLET') || notif.type?.includes('RECHARGE')) {
       navigate('/wallet');
     } else if (notif.type?.includes('TASK')) {

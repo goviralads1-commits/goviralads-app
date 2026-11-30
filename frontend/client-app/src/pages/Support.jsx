@@ -53,6 +53,11 @@ const Support = () => {
   const isNearBottomRef = useRef(true);
   const [showNewMsgBadge, setShowNewMsgBadge] = useState(false);
   const [activeTaskId, setActiveTaskId] = useState(null);
+  // Support category chooser: 'task' = the existing Task Support conversations
+  // (rendered exactly as before); 'plan' = Plan Inquiries, which route to the
+  // plans catalog where each plan opens its own Plan Chat. Purely presentational
+  // — no new API calls and no change to task/plan chat behavior.
+  const [supportCategory, setSupportCategory] = useState('task');
 
   // CHAT MEDIA (Phase 2A): all media state lives here; text/image flows above are untouched
   const [mediaEnabled, setMediaEnabled] = useState(false);
@@ -1007,6 +1012,30 @@ const Support = () => {
           <p style={{ fontSize: '14px', color: '#64748b', margin: 0 }}>Your conversations</p>
         </div>
 
+        {/* Support category chooser: clearly separates Task Support (existing
+            conversations below) from Plan Inquiries (pre-purchase questions about
+            plans/packages). Reuses the same card styling as the rest of the screen. */}
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', marginBottom: '20px' }}>
+          <button
+            type="button"
+            onClick={() => setSupportCategory('task')}
+            style={{ textAlign: 'left', padding: '14px', borderRadius: '16px', border: supportCategory === 'task' ? '2px solid #22c55e' : '1px solid #e2e8f0', backgroundColor: supportCategory === 'task' ? '#f0fdf4' : '#fff', cursor: 'pointer', transition: 'all 0.2s' }}
+          >
+            <div style={{ fontSize: '20px', marginBottom: '6px' }}>💬</div>
+            <div style={{ fontSize: '14px', fontWeight: '700', color: '#0f172a', margin: '0 0 2px' }}>Task Support</div>
+            <div style={{ fontSize: '11.5px', color: '#64748b', lineHeight: 1.4 }}>Help with your existing tasks &amp; orders</div>
+          </button>
+          <button
+            type="button"
+            onClick={() => setSupportCategory('plan')}
+            style={{ textAlign: 'left', padding: '14px', borderRadius: '16px', border: supportCategory === 'plan' ? '2px solid #22c55e' : '1px solid #e2e8f0', backgroundColor: supportCategory === 'plan' ? '#f0fdf4' : '#fff', cursor: 'pointer', transition: 'all 0.2s' }}
+          >
+            <div style={{ fontSize: '20px', marginBottom: '6px' }}>📦</div>
+            <div style={{ fontSize: '14px', fontWeight: '700', color: '#0f172a', margin: '0 0 2px' }}>Plan Inquiries</div>
+            <div style={{ fontSize: '11.5px', color: '#64748b', lineHeight: 1.4 }}>Questions about plans before you buy</div>
+          </button>
+        </div>
+
         {/* Support Availability notice — informational only; ticket/chat functionality untouched */}
         <div style={{ backgroundColor: '#f0f9ff', border: '1px solid #bae6fd', borderRadius: '14px', padding: '12px 14px', marginBottom: '20px', display: 'flex', alignItems: 'flex-start', gap: '10px' }}>
           <span style={{ fontSize: '16px', lineHeight: 1.4 }}>🕐</span>
@@ -1020,6 +1049,8 @@ const Support = () => {
           </div>
         </div>
 
+        {supportCategory === 'task' && (
+        <>
         {loading && (
           <div style={{ textAlign: 'center', padding: '60px 20px' }}>
             <div style={{ width: '40px', height: '40px', borderRadius: '50%', border: '3px solid #e2e8f0', borderTopColor: '#22c55e', animation: 'spin 1s linear infinite', margin: '0 auto 16px' }} />
@@ -1078,6 +1109,25 @@ const Support = () => {
                 </div>
               );
             })}
+          </div>
+        )}
+        </>
+        )}
+
+        {supportCategory === 'plan' && (
+          <div style={{ backgroundColor: '#fff', borderRadius: '20px', border: '1px solid #e2e8f0', padding: '28px 24px', textAlign: 'center' }}>
+            <div style={{ fontSize: '44px', marginBottom: '12px' }}>📦</div>
+            <h3 style={{ fontSize: '18px', fontWeight: '700', color: '#0f172a', margin: '0 0 8px' }}>Plan Inquiries</h3>
+            <p style={{ fontSize: '13.5px', color: '#64748b', margin: '0 0 20px', lineHeight: 1.55 }}>
+              Thinking about a plan or package? Browse our plans and open a chat on any plan to ask your questions before you purchase. Our team will reply right in that chat.
+            </p>
+            <button
+              type="button"
+              onClick={() => navigate('/plans')}
+              style={{ backgroundColor: '#22c55e', color: '#fff', border: 'none', borderRadius: '12px', padding: '12px 24px', fontSize: '14px', fontWeight: '700', cursor: 'pointer' }}
+            >
+              Browse Plans
+            </button>
           </div>
         )}
       </div>

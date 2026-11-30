@@ -347,6 +347,9 @@ const Header = ({ title }) => {
       navigate(`/tasks/${entityId}?scrollToChat=true`);
     } else if (entityType === 'TICKET') {
       navigate(`/tickets/${entityId}`);
+    } else if (entityType === 'PLAN_INQUIRY') {
+      // Plan Support Chat: open the exact plan and auto-open its chat modal.
+      navigate(entityId ? `/plans/${encodeURIComponent(entityId)}?chat=1` : '/plans');
     } else if (entityType === 'RECHARGE_REQUEST' || notif.type?.includes('RECHARGE')) {
       navigate(`/wallet`);
     } else if (entityType === 'WALLET') {

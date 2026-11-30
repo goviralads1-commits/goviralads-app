@@ -6396,8 +6396,40 @@ router.post('/plan-inquiries/:inquiryId/reply', async (req, res) => {
       return res.status(404).json({ error: 'Plan inquiry not found' });
     }
 
-    // NOTE: Client notifications for plan-inquiry replies are intentionally out
-    // of scope — the Notifications/Reminders system must not be touched here.
+    // Notify the OWNING client about the admin reply, mirroring the working Task
+    // Chat admin→client flow (in-app notification + push). Runs ONLY here on
+    // reply creation (POST) — the GET poll and the status PATCH never notify, so
+    // reading or refreshing the conversation generates no notification. The
+    // recipient is always the inquiry's own clientId (from the document, never
+    // the request body), so a reply can only reach that conversation's owner;
+    // the deep link carries the planId to open the exact Plan Chat. Non-blocking.
+    try {
+      const clientRef = updated.clientId;
+      const planRef = updated.planId;
+      const recipientId = clientRef?._id || clientRef;
+      const planId = planRef?._id || planRef;
+      if (recipientId && planId) {
+        const planTitle = planRef?.title || 'your plan inquiry';
+        const preview = text || '[Image attachment]';
+        await createNotification({
+          recipientId,
+          type: NOTIFICATION_TYPES.PLAN_MESSAGE,
+          title: 'Admin replied to your Plan inquiry',
+          message: `${planTitle} — ${preview.substring(0, 200)}${preview.length > 200 ? '...' : ''}`,
+          relatedEntity: { entityType: ENTITY_TYPES.PLAN_INQUIRY, entityId: planId },
+          notifyByEmail: false,
+        });
+        pushNotificationService.sendPlanMessageToClient(
+          recipientId.toString(),
+          planTitle,
+          planId.toString(),
+          preview
+        ).catch(err => console.error('[PLAN_INQUIRY] client push failed (non-fatal):', err.message));
+      }
+    } catch (notifErr) {
+      console.error('[PLAN_INQUIRY] client notification error (non-blocking):', notifErr.message);
+    }
+
     return res.status(200).json({ inquiry: formatAdminPlanInquiry(updated) });
   } catch (err) {
     console.error('[PLAN_INQUIRY] admin reply failed:', err.message);

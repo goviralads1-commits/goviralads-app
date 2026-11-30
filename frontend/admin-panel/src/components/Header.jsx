@@ -186,6 +186,9 @@ const Header = ({ title }) => {
       navigate(`/tasks/${entityId}?scrollToChat=true`);
     } else if (entityType === 'TICKET') {
       navigate(`/tickets/${entityId}`);
+    } else if (entityType === 'PLAN_INQUIRY') {
+      // Plan Support Chat: open the Plan Support tab on the exact conversation.
+      navigate(entityId ? `/support?tab=plan&inquiryId=${encodeURIComponent(entityId)}` : '/support?tab=plan');
     } else if (entityType === 'RECHARGE_REQUEST') {
       navigate(`/recharges`);
     } else if (entityType === 'SUBSCRIPTION_REQUEST') {

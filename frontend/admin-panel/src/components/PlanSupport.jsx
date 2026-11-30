@@ -64,7 +64,7 @@ const StatusPill = ({ status }) => {
   );
 };
 
-const PlanSupport = ({ onSwitchTab }) => {
+const PlanSupport = ({ onSwitchTab, initialInquiryId, onConsumeInitialInquiry }) => {
   const [inquiries, setInquiries] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -73,6 +73,9 @@ const PlanSupport = ({ onSwitchTab }) => {
   const [replyText, setReplyText] = useState('');
   const [sending, setSending] = useState(false);
   const scrollRef = useRef(null);
+  // One-shot guard so a deep-linked conversation is auto-opened only once per
+  // mount (never re-triggered by list polling or a prop echo).
+  const openedInitialRef = useRef(false);
 
   const unreadCount = inquiries.filter((i) => i.unread).length;
 
@@ -112,6 +115,19 @@ const PlanSupport = ({ onSwitchTab }) => {
       setDetailLoading(false);
     }
   };
+
+  // Deep link: when opened from a plan-inquiry notification, select that exact
+  // conversation automatically (one-shot), then release the pending id so a
+  // later tab switch does not reopen it. Invalid/missing ids simply fall back to
+  // the normal list (openConversation handles the not-found case).
+  useEffect(() => {
+    if (initialInquiryId && !openedInitialRef.current) {
+      openedInitialRef.current = true;
+      openConversation(initialInquiryId);
+      if (onConsumeInitialInquiry) onConsumeInitialInquiry();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialInquiryId]);
 
   // Poll the open conversation for new client messages.
   useEffect(() => {

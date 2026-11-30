@@ -22,6 +22,9 @@ const Support = () => {
   const [selectedTask, setSelectedTask] = useState(null);
   const [chatLoading, setChatLoading] = useState(false);
   const [pendingTaskId, setPendingTaskId] = useState(null); // Store taskId to open after load
+  // Plan Support deep link: an inquiryId to auto-open once the Plan tab mounts
+  // (set from a plan-inquiry notification click). Cleared after it is consumed.
+  const [pendingInquiryId, setPendingInquiryId] = useState(null);
   
   // Chat state
   const [messageText, setMessageText] = useState('');
@@ -200,6 +203,23 @@ const Support = () => {
     fetchTasksWithMessages();
     console.log('[Support] =====================================');
   }, []);
+
+  // Plan Support deep link: /support?tab=plan&inquiryId=<id> switches to the
+  // Plan Support tab and auto-opens the exact conversation. Keyed on
+  // location.search so it also works when the admin is ALREADY on /support and
+  // clicks a plan-inquiry notification (the mount-only effect above would not
+  // re-run). Additive — the task deep-link path is untouched. The query is then
+  // cleared so a refresh returns to the normal Plan Support list.
+  useEffect(() => {
+    const params = new URLSearchParams(location.search);
+    const tab = params.get('tab');
+    const inquiryId = params.get('inquiryId');
+    if (tab === 'plan' || inquiryId) {
+      setSupportTab('plan');
+      if (inquiryId) setPendingInquiryId(inquiryId);
+      navigate('/support', { replace: true });
+    }
+  }, [location.search]);
   
   // Handle pending deep link after tasks are loaded - with FORCE retry
   useEffect(() => {
@@ -816,7 +836,13 @@ Status: ${status}
   // Rendered before the task views so Plan Support stays a fully separate feed.
   // Placed after every hook above, so hook order is never conditional.
   if (supportTab === 'plan') {
-    return <PlanSupport onSwitchTab={setSupportTab} />;
+    return (
+      <PlanSupport
+        onSwitchTab={setSupportTab}
+        initialInquiryId={pendingInquiryId}
+        onConsumeInitialInquiry={() => setPendingInquiryId(null)}
+      />
+    );
   }
 
   // ==================== LEVEL 3: CHAT VIEW ====================
