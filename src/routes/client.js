@@ -4150,7 +4150,27 @@ router.post('/plan-inquiries', async (req, res) => {
     const populated = await Ticket.findById(inquiry._id).populate('relatedTaskId', 'title').exec();
     return res.status(isNew ? 201 : 200).json({ inquiry: formatPlanInquiry(populated) });
   } catch (err) {
-    console.error('[PLAN_INQUIRY] post failed:', err.message);
+    // TEMP DIAGNOSTIC (server-side only; the client response below is unchanged and
+    // exposes nothing sensitive). Captures the full error shape + non-sensitive request
+    // context so the real Plan Inquiry send failure can be identified from Render logs.
+    // Safe to remove once the root cause is fixed.
+    console.error('[PLAN_INQUIRY] post failed:', {
+      name: err?.name,
+      message: err?.message,
+      code: err?.code,
+      kind: err?.kind,
+      path: err?.path,
+      keyValue: err?.keyValue,
+      validationErrors: err?.errors
+        ? Object.fromEntries(Object.entries(err.errors).map(([k, v]) => [k, v.message]))
+        : undefined,
+      stack: err?.stack,
+      ctx: {
+        planId: req.body?.planId,
+        hasClientId: Boolean(req.user?.id),
+        messageLength: typeof req.body?.message === 'string' ? req.body.message.length : null,
+      },
+    });
     if (err.name === 'ValidationError') {
       return res.status(400).json({ error: 'Validation failed' });
     }
