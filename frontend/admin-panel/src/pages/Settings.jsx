@@ -15,6 +15,7 @@ const Settings = () => {
     phoneNumber: '',
     websiteUrl: '',
     whatsappNumber: '',
+    planInquiryWhatsApp: '',
     socialLinks: { facebook: '', instagram: '', twitter: '', linkedin: '', youtube: '' },
     downloadApp: { enabled: false, url: '' },
     subscriptionReminders: {
@@ -59,6 +60,7 @@ const Settings = () => {
         phoneNumber: res.data.settings.phoneNumber || '',
         websiteUrl: res.data.settings.websiteUrl || '',
         whatsappNumber: res.data.settings.whatsappNumber || '',
+        planInquiryWhatsApp: res.data.settings.planInquiryWhatsApp || '',
         socialLinks: {
           facebook: res.data.settings.socialLinks?.facebook || '',
           instagram: res.data.settings.socialLinks?.instagram || '',
@@ -111,6 +113,11 @@ const Settings = () => {
   const handleSave = async () => {
     if (!isValidDownloadAppUrl(formData.downloadApp.url)) {
       setToast({ type: 'error', message: 'Download App URL must start with http:// or https://' });
+      return;
+    }
+    const inquiryDigits = String(formData.planInquiryWhatsApp || '').replace(/[^0-9]/g, '');
+    if (inquiryDigits.length < 7 || inquiryDigits.length > 15) {
+      setToast({ type: 'error', message: 'Plan Inquiry WhatsApp Number must be a valid phone number (7-15 digits)' });
       return;
     }
     try {
@@ -395,6 +402,27 @@ const Settings = () => {
                 outline: 'none', boxSizing: 'border-box'
               }}
             />
+          </div>
+
+          {/* Plan Inquiry WhatsApp Number — powers the marketplace "Inquire on WhatsApp" buttons */}
+          <div style={{ marginBottom: '24px' }}>
+            <label style={{ display: 'block', fontSize: '14px', fontWeight: '600', color: '#334155', marginBottom: '8px' }}>
+              Plan Inquiry WhatsApp Number
+            </label>
+            <input
+              type="tel"
+              value={formData.planInquiryWhatsApp}
+              onChange={(e) => handleChange('planInquiryWhatsApp', e.target.value)}
+              placeholder="9773643293"
+              style={{
+                width: '100%', padding: '14px 16px', fontSize: '14px',
+                border: '2px solid #e2e8f0', borderRadius: '12px',
+                outline: 'none', boxSizing: 'border-box'
+              }}
+            />
+            <p style={{ margin: '8px 0 0', fontSize: '12px', color: '#64748b', lineHeight: 1.5 }}>
+              Used by the “Inquire on WhatsApp” buttons on the public Plans list and Plan detail pages. Include the country code (digits only, e.g. 9773643293).
+            </p>
           </div>
 
           {/* Social Links */}

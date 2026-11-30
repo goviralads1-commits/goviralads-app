@@ -1,5 +1,10 @@
 const mongoose = require('mongoose');
 
+// Single source of truth for the default "Plan Inquiry" WhatsApp Business number.
+// Referenced by the schema default below and by the API fallbacks, so the number
+// is never hardcoded throughout the application.
+const DEFAULT_PLAN_INQUIRY_WHATSAPP = '9773643293';
+
 // Singleton settings document for agency/invoice branding
 const settingsSchema = new mongoose.Schema(
   {
@@ -51,6 +56,16 @@ const settingsSchema = new mongoose.Schema(
       type: String,
       trim: true,
       default: '',
+    },
+    // Dedicated WhatsApp Business number powering the "Plan Inquiry" click-to-chat
+    // buttons on the public marketplace (Plans list + Plan detail). Kept separate
+    // from `whatsappNumber` (the general agency contact shown on the login screen)
+    // so the two can be configured independently without changing existing
+    // behaviour. Admin-editable only; defaults to the business number.
+    planInquiryWhatsApp: {
+      type: String,
+      trim: true,
+      default: DEFAULT_PLAN_INQUIRY_WHATSAPP,
     },
     socialLinks: {
       facebook: { type: String, trim: true, default: '' },
@@ -134,5 +149,9 @@ settingsSchema.statics.updateSettings = async function (updates) {
 };
 
 const Settings = mongoose.model('Settings', settingsSchema);
+
+// Expose the default so API handlers can fall back to it for settings documents
+// created before this field existed (Mongoose defaults only apply on create).
+Settings.DEFAULT_PLAN_INQUIRY_WHATSAPP = DEFAULT_PLAN_INQUIRY_WHATSAPP;
 
 module.exports = Settings;

@@ -7676,6 +7676,7 @@ router.get('/settings', async (req, res) => {
         phoneNumber: settings.phoneNumber || '',
         websiteUrl: settings.websiteUrl || '',
         whatsappNumber: settings.whatsappNumber || '',
+        planInquiryWhatsApp: settings.planInquiryWhatsApp || Settings.DEFAULT_PLAN_INQUIRY_WHATSAPP || '',
         socialLinks: settings.socialLinks || { facebook: '', instagram: '', twitter: '', linkedin: '', youtube: '' },
         downloadApp: serializeDownloadApp(settings),
         subscriptionReminders: settings.subscriptionReminders || {
@@ -7701,7 +7702,7 @@ router.patch('/settings', async (req, res) => {
     const _caller = await User.findById(req.user.id).populate('customRole');
     if (!_caller || _caller.customRole) return res.status(403).json({ error: 'Forbidden' });
 
-    const { agencyName, agencyAddress, supportEmail, gstNumber, logoUrl, phoneNumber, websiteUrl, whatsappNumber, socialLinks, downloadApp, subscriptionReminders } = req.body || {};
+    const { agencyName, agencyAddress, supportEmail, gstNumber, logoUrl, phoneNumber, websiteUrl, whatsappNumber, planInquiryWhatsApp, socialLinks, downloadApp, subscriptionReminders } = req.body || {};
     
     const updates = {};
     if (agencyName !== undefined) updates.agencyName = agencyName.trim();
@@ -7712,6 +7713,18 @@ router.patch('/settings', async (req, res) => {
     if (phoneNumber !== undefined) updates.phoneNumber = phoneNumber.trim();
     if (websiteUrl !== undefined) updates.websiteUrl = websiteUrl.trim();
     if (whatsappNumber !== undefined) updates.whatsappNumber = whatsappNumber.trim();
+    // Plan Inquiry WhatsApp Number — powers the marketplace click-to-chat buttons.
+    // Validated as an international phone number (7-15 digits after stripping
+    // formatting). Empty is not allowed here because the public button relies on
+    // it; the schema default keeps a valid value in place.
+    if (planInquiryWhatsApp !== undefined) {
+      const normalizedInquiry = String(planInquiryWhatsApp).trim();
+      const inquiryDigits = normalizedInquiry.replace(/[^0-9]/g, '');
+      if (inquiryDigits.length < 7 || inquiryDigits.length > 15) {
+        return res.status(400).json({ error: 'Plan Inquiry WhatsApp Number must be a valid phone number (7-15 digits)' });
+      }
+      updates.planInquiryWhatsApp = normalizedInquiry;
+    }
     if (socialLinks !== undefined && typeof socialLinks === 'object') {
       updates.socialLinks = {};
       if (socialLinks.facebook !== undefined) updates.socialLinks.facebook = String(socialLinks.facebook || '').trim();
@@ -7800,6 +7813,7 @@ router.patch('/settings', async (req, res) => {
         phoneNumber: settings.phoneNumber,
         websiteUrl: settings.websiteUrl,
         whatsappNumber: settings.whatsappNumber || '',
+        planInquiryWhatsApp: settings.planInquiryWhatsApp || Settings.DEFAULT_PLAN_INQUIRY_WHATSAPP || '',
         socialLinks: settings.socialLinks || {},
         downloadApp: serializeDownloadApp(settings),
         subscriptionReminders: settings.subscriptionReminders || {

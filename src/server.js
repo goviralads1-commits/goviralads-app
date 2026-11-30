@@ -561,6 +561,7 @@ app.get('/public/agency-info', async (_req, res) => {
       supportEmail: settings.supportEmail || '',
       phoneNumber: settings.phoneNumber || '',
       whatsappNumber: settings.whatsappNumber || '',
+      planInquiryWhatsApp: settings.planInquiryWhatsApp || Settings.DEFAULT_PLAN_INQUIRY_WHATSAPP || '',
       websiteUrl: settings.websiteUrl || '',
       logoUrl: settings.logoUrl || '',
       socialLinks: settings.socialLinks || {},
