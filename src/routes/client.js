@@ -4088,6 +4088,12 @@ router.post('/plan-inquiries', async (req, res) => {
       isNew = true;
       inquiry = await Ticket.create({
         clientId,
+        // Explicit, collision-resistant ticket number. The shared Ticket pre('save')
+        // hook derives TKT-<countDocuments()+1>, which collides (E11000 on the unique
+        // ticketNumber index) once the count falls behind the highest issued number.
+        // Supplying our own value makes the hook skip generation (it only assigns when
+        // ticketNumber is falsy) without changing Task Support ticket behaviour.
+        ticketNumber: `TKT-PLAN-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`.toUpperCase(),
         subject: `Plan Inquiry: ${plan.title}`.substring(0, 200),
         category: 'PLAN_INQUIRY',
         priority: 'NORMAL',
@@ -4147,6 +4153,11 @@ router.post('/plan-inquiries', async (req, res) => {
     console.error('[PLAN_INQUIRY] post failed:', err.message);
     if (err.name === 'ValidationError') {
       return res.status(400).json({ error: 'Validation failed' });
+    }
+    // Defensive: a duplicate-key error on the unique ticketNumber index is retryable
+    // by the client and must not surface as an opaque 500.
+    if (err.code === 11000) {
+      return res.status(409).json({ error: 'Ticket number collision, please try again' });
     }
     return res.status(500).json({ error: 'Failed to send plan inquiry' });
   }
