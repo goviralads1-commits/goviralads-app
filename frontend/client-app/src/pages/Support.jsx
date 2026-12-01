@@ -4,6 +4,7 @@ import Header from '../components/Header';
 import ApprovalBox from '../components/ApprovalBox';
 import PlanChatModal from '../components/PlanChatModal';
 import api from '../services/api';
+import { isAuthenticated } from '../services/authService';
 import AttachSheet from '../components/chat/AttachSheet';
 import MediaBubble from '../components/chat/MediaBubble';
 import VoiceRecorder, { isRecordingSupported } from '../components/chat/VoiceRecorder';
@@ -100,7 +101,9 @@ const Support = () => {
 
   // Load the client's own plan inquiries on demand. The endpoint is scoped
   // server-side to the authenticated client, so no other client's conversations
-  // can appear here. Reloaded after a chat closes to refresh list previews.
+  // can appear here. Guests never call it (they see the auth-required card
+  // instead), so a logged-out visit cannot surface a 401 loading error.
+  // Reloaded after a chat closes to refresh list previews.
   const loadPlanInquiries = useCallback(async () => {
     setPlanInquiriesLoading(true);
     setPlanInquiriesError('');
@@ -116,7 +119,7 @@ const Support = () => {
   }, []);
 
   useEffect(() => {
-    if (supportCategory === 'plan') loadPlanInquiries();
+    if (supportCategory === 'plan' && isAuthenticated()) loadPlanInquiries();
   }, [supportCategory, loadPlanInquiries]);
 
   // Incremental polling: fetch only NEW messages using 'since' param — avoids re-downloading entire conversation
@@ -1163,7 +1166,35 @@ const Support = () => {
         </>
         )}
 
-        {supportCategory === 'plan' && (
+        {/* Plan Inquiries is client-scoped: guests get a login/sign-up prompt
+            instead of the conversation list or a loading error. */}
+        {supportCategory === 'plan' && !isAuthenticated() && (
+          <div style={{ backgroundColor: '#fff', borderRadius: '20px', border: '1px solid #e2e8f0', padding: '32px 24px', textAlign: 'center' }}>
+            <div style={{ fontSize: '40px', marginBottom: '12px' }}>🔒</div>
+            <h3 style={{ fontSize: '18px', fontWeight: '700', color: '#0f172a', margin: '0 0 8px' }}>Login or Sign Up Required</h3>
+            <p style={{ fontSize: '13.5px', color: '#64748b', margin: '0 auto 22px', lineHeight: 1.55, maxWidth: '360px' }}>
+              Please log in or create an account to view your plan inquiries and conversations.
+            </p>
+            <div style={{ display: 'flex', gap: '10px', justifyContent: 'center', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                onClick={() => navigate('/login')}
+                style={{ backgroundColor: '#22c55e', color: '#fff', border: 'none', borderRadius: '12px', padding: '12px 28px', fontSize: '14px', fontWeight: '700', cursor: 'pointer' }}
+              >
+                Login
+              </button>
+              <button
+                type="button"
+                onClick={() => navigate('/register')}
+                style={{ backgroundColor: '#fff', color: '#0f172a', border: '1px solid #cbd5e1', borderRadius: '12px', padding: '12px 28px', fontSize: '14px', fontWeight: '700', cursor: 'pointer' }}
+              >
+                Sign Up
+              </button>
+            </div>
+          </div>
+        )}
+
+        {supportCategory === 'plan' && isAuthenticated() && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
             {planInquiriesLoading && (
               <div style={{ textAlign: 'center', padding: '40px 20px' }}>
