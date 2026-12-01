@@ -4026,6 +4026,59 @@ async function resolveVisiblePlan(planId, clientId) {
   return plan;
 }
 
+// List the client's OWN plan-inquiry conversations (newest activity first).
+// Scoped to the authenticated clientId, so it can never return another client's
+// conversations. Uses the same light aggregation shape as the admin list (latest
+// message + count instead of the full threads) and the client reuses the existing
+// per-plan GET/POST endpoints when a conversation is opened.
+router.get('/plan-inquiries', async (req, res) => {
+  try {
+    const clientId = new mongoose.Types.ObjectId(req.user.id);
+
+    const rows = await PlanInquiry.aggregate([
+      { $match: { clientId } },
+      { $sort: { lastMessageAt: -1, updatedAt: -1 } },
+      { $lookup: { from: 'tasks', localField: 'planId', foreignField: '_id', as: 'planArr' } },
+      { $unwind: { path: '$planArr', preserveNullAndEmptyArrays: true } },
+      { $project: {
+          planId: 1,
+          status: 1,
+          lastMessageAt: 1,
+          createdAt: 1,
+          updatedAt: 1,
+          messageCount: { $size: { $ifNull: ['$messages', []] } },
+          latestMessage: { $arrayElemAt: ['$messages', -1] },
+          planRef: '$planArr._id',
+          planTitle: '$planArr.title',
+      } },
+    ]);
+
+    return res.status(200).json({
+      inquiries: rows.map(r => ({
+        id: r._id.toString(),
+        planId: r.planId ? r.planId.toString() : null,
+        plan: r.planRef ? {
+          id: r.planRef.toString(),
+          title: r.planTitle || null,
+        } : null,
+        latestMessage: r.latestMessage ? {
+          senderRole: r.latestMessage.sender,
+          message: r.latestMessage.text,
+          createdAt: r.latestMessage.createdAt,
+        } : null,
+        messageCount: r.messageCount || 0,
+        lastMessageAt: r.lastMessageAt,
+        status: r.status || 'OPEN',
+        createdAt: r.createdAt,
+        updatedAt: r.updatedAt,
+      })),
+    });
+  } catch (err) {
+    console.error('[PLAN_INQUIRY] client list failed:', err.message);
+    return res.status(500).json({ error: 'Failed to load plan inquiries' });
+  }
+});
+
 // GET the client's plan-inquiry conversation for a specific plan (or null).
 router.get('/plan-inquiries/:planId', async (req, res) => {
   try {

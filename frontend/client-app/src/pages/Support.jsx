@@ -2,6 +2,7 @@ import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from
 import { useLocation, useNavigate } from 'react-router-dom';
 import Header from '../components/Header';
 import ApprovalBox from '../components/ApprovalBox';
+import PlanChatModal from '../components/PlanChatModal';
 import api from '../services/api';
 import AttachSheet from '../components/chat/AttachSheet';
 import MediaBubble from '../components/chat/MediaBubble';
@@ -12,6 +13,16 @@ import { readCache, cachedFetch } from '../services/smartCache';
 // Support conversations reuse the per-task detail cache written by TaskDetail so
 // opening a previously viewed conversation shows its message history instantly.
 const supportDetailKey = (taskId) => `client::taskdetail::v1::${taskId}`;
+
+// Support Availability notice visibility in India time (Asia/Kolkata).
+// The team is active 10:00 AM – 6:00 PM IST, so the notice is shown only outside
+// that window (before 10:00 AM or from 6:00 PM), regardless of the device timezone.
+const isOutsideSupportHoursIST = () => {
+  const hour = Number(new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Kolkata', hour: '2-digit', hour12: false,
+  }).format(new Date()));
+  return hour >= 18 || hour < 10;
+};
 
 const Support = () => {
   const location = useLocation();
@@ -54,10 +65,19 @@ const Support = () => {
   const [showNewMsgBadge, setShowNewMsgBadge] = useState(false);
   const [activeTaskId, setActiveTaskId] = useState(null);
   // Support category chooser: 'task' = the existing Task Support conversations
-  // (rendered exactly as before); 'plan' = Plan Inquiries, which route to the
-  // plans catalog where each plan opens its own Plan Chat. Purely presentational
-  // — no new API calls and no change to task/plan chat behavior.
+  // (rendered exactly as before); 'plan' = the client's own existing Plan
+  // Inquiries, loaded from the scoped client endpoint and opened in the existing
+  // PlanChatModal. Task Support behavior is untouched.
   const [supportCategory, setSupportCategory] = useState('task');
+  // Plan Inquiries: the client's own existing conversations. Opening one reuses
+  // PlanChatModal, which already owns the per-plan chat load/send/poll logic.
+  const [planInquiries, setPlanInquiries] = useState([]);
+  const [planInquiriesLoading, setPlanInquiriesLoading] = useState(true);
+  const [planInquiriesError, setPlanInquiriesError] = useState('');
+  const [activePlanChat, setActivePlanChat] = useState(null);
+  // Notice is refreshed every minute so a long-open screen hides/shows it at the
+  // 10:00 AM and 6:00 PM IST boundaries.
+  const [showAvailabilityNotice, setShowAvailabilityNotice] = useState(isOutsideSupportHoursIST);
 
   // CHAT MEDIA (Phase 2A): all media state lives here; text/image flows above are untouched
   const [mediaEnabled, setMediaEnabled] = useState(false);
@@ -71,6 +91,33 @@ const Support = () => {
   useEffect(() => {
     selectedTaskRef.current = selectedTask;
   }, [selectedTask]);
+
+  // India-time gate for the Support Availability notice.
+  useEffect(() => {
+    const timer = setInterval(() => setShowAvailabilityNotice(isOutsideSupportHoursIST()), 60000);
+    return () => clearInterval(timer);
+  }, []);
+
+  // Load the client's own plan inquiries on demand. The endpoint is scoped
+  // server-side to the authenticated client, so no other client's conversations
+  // can appear here. Reloaded after a chat closes to refresh list previews.
+  const loadPlanInquiries = useCallback(async () => {
+    setPlanInquiriesLoading(true);
+    setPlanInquiriesError('');
+    try {
+      const res = await api.get('/client/plan-inquiries');
+      setPlanInquiries(res.data?.inquiries || []);
+    } catch (err) {
+      console.error('[Support] Plan inquiries load error:', err);
+      setPlanInquiriesError('Could not load your plan inquiries. Please try again.');
+    } finally {
+      setPlanInquiriesLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (supportCategory === 'plan') loadPlanInquiries();
+  }, [supportCategory, loadPlanInquiries]);
 
   // Incremental polling: fetch only NEW messages using 'since' param — avoids re-downloading entire conversation
   useEffect(() => {
@@ -1036,18 +1083,20 @@ const Support = () => {
           </button>
         </div>
 
-        {/* Support Availability notice — informational only; ticket/chat functionality untouched */}
-        <div style={{ backgroundColor: '#f0f9ff', border: '1px solid #bae6fd', borderRadius: '14px', padding: '12px 14px', marginBottom: '20px', display: 'flex', alignItems: 'flex-start', gap: '10px' }}>
-          <span style={{ fontSize: '16px', lineHeight: 1.4 }}>🕐</span>
-          <div>
-            <p style={{ fontSize: '13px', fontWeight: '700', color: '#0c4a6e', margin: '0 0 3px 0' }}>Support Availability</p>
-            <p style={{ fontSize: '12.5px', color: '#075985', margin: 0, lineHeight: 1.55 }}>
-              Our support team is mostly active during working hours, Monday to Friday.
-              Messages received outside working hours, on weekends, or during declared holidays may be responded to on the next working day.
-              We appreciate your patience and will get back to you as soon as possible.
-            </p>
+        {/* Support Availability notice — shown only outside team hours (6:00 PM–10:00 AM IST) */}
+        {showAvailabilityNotice && (
+          <div style={{ backgroundColor: '#f0f9ff', border: '1px solid #bae6fd', borderRadius: '14px', padding: '12px 14px', marginBottom: '20px', display: 'flex', alignItems: 'flex-start', gap: '10px' }}>
+            <span style={{ fontSize: '16px', lineHeight: 1.4 }}>🕐</span>
+            <div>
+              <p style={{ fontSize: '13px', fontWeight: '700', color: '#0c4a6e', margin: '0 0 3px 0' }}>Support Availability</p>
+              <p style={{ fontSize: '12.5px', color: '#075985', margin: 0, lineHeight: 1.55 }}>
+                Our support team is mostly active during working hours, Monday to Friday.
+                Messages received outside working hours, on weekends, or during declared holidays may be responded to on the next working day.
+                We appreciate your patience and will get back to you as soon as possible.
+              </p>
+            </div>
           </div>
-        </div>
+        )}
 
         {supportCategory === 'task' && (
         <>
@@ -1115,22 +1164,95 @@ const Support = () => {
         )}
 
         {supportCategory === 'plan' && (
-          <div style={{ backgroundColor: '#fff', borderRadius: '20px', border: '1px solid #e2e8f0', padding: '28px 24px', textAlign: 'center' }}>
-            <div style={{ fontSize: '44px', marginBottom: '12px' }}>📦</div>
-            <h3 style={{ fontSize: '18px', fontWeight: '700', color: '#0f172a', margin: '0 0 8px' }}>Plan Inquiries</h3>
-            <p style={{ fontSize: '13.5px', color: '#64748b', margin: '0 0 20px', lineHeight: 1.55 }}>
-              Thinking about a plan or package? Browse our plans and open a chat on any plan to ask your questions before you purchase. Our team will reply right in that chat.
-            </p>
-            <button
-              type="button"
-              onClick={() => navigate('/plans')}
-              style={{ backgroundColor: '#22c55e', color: '#fff', border: 'none', borderRadius: '12px', padding: '12px 24px', fontSize: '14px', fontWeight: '700', cursor: 'pointer' }}
-            >
-              Browse Plans
-            </button>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+            {planInquiriesLoading && (
+              <div style={{ textAlign: 'center', padding: '40px 20px' }}>
+                <div style={{ width: '40px', height: '40px', borderRadius: '50%', border: '3px solid #e2e8f0', borderTopColor: '#22c55e', animation: 'spin 1s linear infinite', margin: '0 auto 16px' }} />
+                <p style={{ fontSize: '14px', color: '#64748b', margin: 0 }}>Loading conversations...</p>
+                <style>{`@keyframes spin { to { transform: rotate(360deg); } }`}</style>
+              </div>
+            )}
+
+            {!planInquiriesLoading && planInquiriesError && (
+              <div style={{ backgroundColor: '#fff', borderRadius: '20px', border: '1px solid #e2e8f0', padding: '28px 24px', textAlign: 'center' }}>
+                <p style={{ fontSize: '13.5px', color: '#b91c1c', margin: '0 0 16px' }}>{planInquiriesError}</p>
+                <button
+                  type="button"
+                  onClick={loadPlanInquiries}
+                  style={{ backgroundColor: '#22c55e', color: '#fff', border: 'none', borderRadius: '12px', padding: '12px 24px', fontSize: '14px', fontWeight: '700', cursor: 'pointer' }}
+                >
+                  Try Again
+                </button>
+              </div>
+            )}
+
+            {!planInquiriesLoading && !planInquiriesError && planInquiries.length === 0 && (
+              <div style={{ backgroundColor: '#fff', borderRadius: '20px', border: '1px solid #e2e8f0', padding: '28px 24px', textAlign: 'center' }}>
+                <div style={{ fontSize: '44px', marginBottom: '12px' }}>📦</div>
+                <h3 style={{ fontSize: '18px', fontWeight: '700', color: '#0f172a', margin: '0 0 8px' }}>Plan Inquiries</h3>
+                <p style={{ fontSize: '13.5px', color: '#64748b', margin: '0 0 20px', lineHeight: 1.55 }}>
+                  Thinking about a plan or package? Browse our plans and open a chat on any plan to ask your questions before you purchase. Our team will reply right in that chat.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => navigate('/plans')}
+                  style={{ backgroundColor: '#22c55e', color: '#fff', border: 'none', borderRadius: '12px', padding: '12px 24px', fontSize: '14px', fontWeight: '700', cursor: 'pointer' }}
+                >
+                  Browse Plans
+                </button>
+              </div>
+            )}
+
+            {!planInquiriesLoading && !planInquiriesError && planInquiries.length > 0 && (
+              <>
+                {planInquiries.map((inquiry) => {
+                  const planId = inquiry.plan?.id || inquiry.planId;
+                  return (
+                    <div
+                      key={inquiry.id}
+                      onClick={() => planId && setActivePlanChat({ _id: planId, title: inquiry.plan?.title || 'this plan' })}
+                      style={{ backgroundColor: '#fff', borderRadius: '16px', padding: '16px', border: '1px solid #e2e8f0', cursor: planId ? 'pointer' : 'default', transition: 'all 0.2s' }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '14px' }}>
+                        <div style={{ width: '44px', height: '44px', borderRadius: '12px', backgroundColor: '#f0fdf4', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+                          <span style={{ fontSize: '20px' }}>📦</span>
+                        </div>
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+                            <h3 style={{ fontSize: '15px', fontWeight: '600', color: '#0f172a', margin: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              {inquiry.plan?.title || 'Plan'}
+                            </h3>
+                            <span style={{ fontSize: '12px', color: '#94a3b8', flexShrink: 0 }}>{formatTime(inquiry.lastMessageAt)}</span>
+                          </div>
+                          <p style={{ fontSize: '12.5px', color: '#64748b', margin: '6px 0 0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {inquiry.latestMessage?.message
+                              ? `${inquiry.latestMessage.senderRole === 'ADMIN' ? 'Support' : 'You'}: ${inquiry.latestMessage.message}`
+                              : 'No messages yet'}
+                          </p>
+                        </div>
+                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#94a3b8" strokeWidth="2"><path d="M9 18l6-6-6-6" strokeLinecap="round" strokeLinejoin="round" /></svg>
+                      </div>
+                    </div>
+                  );
+                })}
+                <button
+                  type="button"
+                  onClick={() => navigate('/plans')}
+                  style={{ backgroundColor: '#fff', color: '#334155', border: '1px solid #e2e8f0', borderRadius: '12px', padding: '12px 24px', fontSize: '14px', fontWeight: '600', cursor: 'pointer' }}
+                >
+                  Browse Plans
+                </button>
+              </>
+            )}
           </div>
         )}
       </div>
+
+      <PlanChatModal
+        plan={activePlanChat}
+        open={!!activePlanChat}
+        onClose={() => { setActivePlanChat(null); loadPlanInquiries(); }}
+      />
     </div>
   );
 };
