@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
 import api from '../services/api';
 
 /**
@@ -12,7 +12,14 @@ import api from '../services/api';
  *
  * It intentionally does NOT touch task-embedded chat or the Task Support feed.
  */
-const PlanChatModal = ({ plan, open, onClose }) => {
+const PlanChatModal = ({
+  plan,
+  open,
+  onClose,
+  // Clearance for the minimized bar. Defaults to sitting just above the 64px
+  // mobile bottom nav; Plan View passes extra room for its sticky action bar.
+  minimizedBottomOffset = 'calc(76px + env(safe-area-inset-bottom))',
+}) => {
   const planId = plan?._id || plan?.id;
   const planTitle = plan?.title || 'this plan';
 
@@ -21,13 +28,46 @@ const PlanChatModal = ({ plan, open, onClose }) => {
   const [sending, setSending] = useState(false);
   const [text, setText] = useState('');
   const [error, setError] = useState('');
+  // Minimize and maximize only change how the same mounted sheet is presented;
+  // they never unmount it, so conversation, draft and scroll state are kept.
+  const [minimized, setMinimized] = useState(false);
+  const [maximized, setMaximized] = useState(false);
   const scrollRef = useRef(null);
   const inputRef = useRef(null);
+  // Screen position to restore after the minimized bar is clicked.
+  const savedScrollRef = useRef(0);
+  const restoreScrollRef = useRef(false);
   // Mirror of `inquiry` for the poll callback. Reading it through a ref keeps
   // `loadConversation` stable so the 8s interval is not torn down and recreated
   // on every message update (which reset the timer and caused needless churn).
   const inquiryRef = useRef(null);
   useEffect(() => { inquiryRef.current = inquiry; }, [inquiry]);
+
+  // A fresh open always starts as the normal sheet.
+  useEffect(() => {
+    if (!open) {
+      setMinimized(false);
+      setMaximized(false);
+    }
+  }, [open]);
+
+  // Restore the exact conversation scroll offset before the browser paints the
+  // sheet again, so finding the previous message never jumps.
+  useLayoutEffect(() => {
+    if (minimized || !restoreScrollRef.current) return;
+    restoreScrollRef.current = false;
+    if (scrollRef.current) scrollRef.current.scrollTop = savedScrollRef.current;
+  }, [minimized]);
+
+  const handleMinimize = () => {
+    savedScrollRef.current = scrollRef.current?.scrollTop || 0;
+    setMinimized(true);
+  };
+
+  const handleRestore = () => {
+    restoreScrollRef.current = true;
+    setMinimized(false);
+  };
 
   const loadConversation = useCallback(async () => {
     if (!planId) return;
@@ -126,26 +166,88 @@ const PlanChatModal = ({ plan, open, onClose }) => {
     }
   };
 
+  // Share one style across the maximize/minimize/close header controls.
+  const headerIconBtn = {
+    background: 'rgba(255,255,255,0.2)', border: 'none', color: '#fff',
+    width: '34px', height: '34px', borderRadius: '50%', cursor: 'pointer',
+    lineHeight: 1, display: 'flex', alignItems: 'center', justifyContent: 'center',
+    flexShrink: 0,
+  };
+
+  const lastMessage = messages.length
+    ? String(messages[messages.length - 1].message || '').trim()
+    : '';
+  const minibarPreview = lastMessage
+    ? (lastMessage.length > 60 ? `${lastMessage.slice(0, 60)}…` : lastMessage)
+    : 'Tap to reopen your conversation';
+
   return (
-    <div
-      onClick={onClose}
-      style={{
-        position: 'fixed', inset: 0, backgroundColor: 'rgba(0,0,0,0.5)',
-        zIndex: 2000, display: 'flex', alignItems: 'flex-end', justifyContent: 'center',
-      }}
-    >
+    <>
+      {/* Minimized floating bar. The offset is supplied by the host page so it
+          always clears the fixed bottom layers (mobile nav, and on Plan View the
+          sticky Chat Now / Book Now bar) instead of covering them. */}
+      {minimized && (
+        <button
+          type="button"
+          onClick={handleRestore}
+          aria-label={`Restore Plan Support chat about ${planTitle}`}
+          title="Restore chat"
+          style={{
+            position: 'fixed', left: '50%', transform: 'translateX(-50%)',
+            bottom: minimizedBottomOffset,
+            zIndex: 1500, width: 'min(92vw, 420px)',
+            display: 'flex', alignItems: 'center', gap: '10px',
+            padding: '10px 14px', textAlign: 'left', cursor: 'pointer',
+            backgroundColor: '#fff', border: '1px solid rgba(102,126,234,0.35)',
+            borderRadius: '16px', boxShadow: '0 12px 32px rgba(15,23,42,0.22)',
+          }}
+        >
+          <span style={{
+            width: '34px', height: '34px', borderRadius: '50%', flexShrink: 0,
+            background: 'linear-gradient(135deg, #667eea 0%, #764ba2 100%)',
+            display: 'flex', alignItems: 'center', justifyContent: 'center',
+          }}>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="#fff" aria-hidden="true">
+              <path d="M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2z" />
+            </svg>
+          </span>
+          <span style={{ flex: 1, minWidth: 0 }}>
+            <span style={{ display: 'block', fontSize: '10px', fontWeight: '800', letterSpacing: '0.06em', textTransform: 'uppercase', color: '#667eea' }}>
+              Plan Support
+            </span>
+            <span style={{ display: 'block', fontSize: '13px', color: '#1a1a2e', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+              {minibarPreview}
+            </span>
+          </span>
+          <span style={{ fontSize: '11px', fontWeight: '700', color: '#667eea', flexShrink: 0 }}>Restore</span>
+        </button>
+      )}
+
+      {/* The sheet stays mounted while minimized (display: none) so the draft,
+          scroll offset, polling and conversation are all preserved. */}
+      <div
+        onClick={onClose}
+        style={{
+          position: 'fixed', inset: 0, backgroundColor: 'rgba(0,0,0,0.5)',
+          zIndex: 2000, display: minimized ? 'none' : 'flex',
+          alignItems: 'flex-end', justifyContent: 'center',
+        }}
+      >
       <div
         onClick={(e) => e.stopPropagation()}
         style={{
-          width: '100%', maxWidth: '520px', height: '80vh', maxHeight: '720px',
-          backgroundColor: '#fff', borderRadius: '20px 20px 0 0',
+          width: '100%', maxWidth: '520px',
+          height: maximized ? '100dvh' : '80vh',
+          maxHeight: maximized ? '100dvh' : '720px',
+          backgroundColor: '#fff', borderRadius: maximized ? 0 : '20px 20px 0 0',
           display: 'flex', flexDirection: 'column', overflow: 'hidden',
           boxShadow: '0 -8px 40px rgba(0,0,0,0.25)',
         }}
       >
         {/* Header */}
         <div style={{
-          padding: '16px 18px', borderBottom: '1px solid #eef0f2',
+          padding: '16px 18px', paddingTop: maximized ? 'calc(16px + env(safe-area-inset-top))' : '16px',
+          borderBottom: '1px solid #eef0f2',
           display: 'flex', alignItems: 'center', gap: '12px',
           background: 'linear-gradient(135deg, #667eea 0%, #764ba2 100%)', color: '#fff',
         }}>
@@ -158,17 +260,48 @@ const PlanChatModal = ({ plan, open, onClose }) => {
               {planTitle}
             </div>
           </div>
-          <button
-            onClick={onClose}
-            aria-label="Close chat"
-            style={{
-              background: 'rgba(255,255,255,0.2)', border: 'none', color: '#fff',
-              width: '34px', height: '34px', borderRadius: '50%', cursor: 'pointer',
-              fontSize: '18px', lineHeight: 1, display: 'flex', alignItems: 'center', justifyContent: 'center',
-            }}
-          >
-            ×
-          </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
+            {/* Maximize / Restore — expands the same sheet to the full viewport. */}
+            <button
+              type="button"
+              onClick={() => setMaximized((prev) => !prev)}
+              aria-label={maximized ? 'Restore chat size' : 'Maximize chat'}
+              title={maximized ? 'Restore' : 'Maximize'}
+              style={headerIconBtn}
+            >
+              {maximized ? (
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M8 3v3a2 2 0 01-2 2H3m18 0h-3a2 2 0 01-2-2V3M3 16h3a2 2 0 012 2v3m8 0v-3a2 2 0 012-2h3" />
+                </svg>
+              ) : (
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M8 3H5a2 2 0 00-2 2v3m18 0V5a2 2 0 00-2-2h-3M3 16v3a2 2 0 002 2h3m8 0h3a2 2 0 002-2v-3" />
+                </svg>
+              )}
+            </button>
+            {/* Minimize — collapses to the floating bar; chat stays mounted. */}
+            <button
+              type="button"
+              onClick={handleMinimize}
+              aria-label="Minimize chat"
+              title="Minimize"
+              style={headerIconBtn}
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" aria-hidden="true">
+                <path d="M5 12h14" />
+              </svg>
+            </button>
+            {/* Close — unchanged behavior: ends the chat session via onClose. */}
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close chat"
+              title="Close"
+              style={headerIconBtn}
+            >
+              ×
+            </button>
+          </div>
         </div>
 
         {/* Messages */}
@@ -225,7 +358,9 @@ const PlanChatModal = ({ plan, open, onClose }) => {
 
         {/* Composer */}
         <div style={{
-          padding: '12px 14px', borderTop: '1px solid #eef0f2', display: 'flex',
+          padding: '12px 14px',
+          paddingBottom: maximized ? 'calc(12px + env(safe-area-inset-bottom))' : '12px',
+          borderTop: '1px solid #eef0f2', display: 'flex',
           alignItems: 'flex-end', gap: '10px', backgroundColor: '#fff',
         }}>
           <textarea
@@ -260,6 +395,7 @@ const PlanChatModal = ({ plan, open, onClose }) => {
         </div>
       </div>
     </div>
+    </>
   );
 };
 

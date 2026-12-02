@@ -9,6 +9,7 @@ import { readCache, readCacheEntry, cachedFetch, invalidate } from '../services/
 import { planDetailCacheKey, PLAN_DETAIL_FRESH_MS } from '../services/planCache';
 import { buildPlanInquiryLink } from '../utils/whatsappInquiry';
 import PlanChatModal from '../components/PlanChatModal';
+import MediaFrame, { planMediaFit } from '../components/MediaFrame';
 
 // Fixed process copy for the plan workflow. These are generic steps, not
 // delivery commitments; all delivery/revision values come from admin data.
@@ -229,8 +230,8 @@ const PlanDetail = () => {
     return (
       <div style={{ minHeight: '100vh', backgroundColor: '#f8f9fa' }}>
         <Header />
-        <div style={{ maxWidth: '680px', margin: '0 auto', padding: '20px 16px', paddingBottom: '220px' }}>
-          <div style={{ width: '100%', aspectRatio: '4/3', backgroundColor: '#e9ecef', borderRadius: '24px', animation: 'shimmer 1.5s infinite', marginBottom: '20px' }} />
+        <div style={{ maxWidth: '680px', margin: '0 auto', padding: '20px 16px', paddingBottom: 'calc(240px + env(safe-area-inset-bottom))' }}>
+          <div style={{ width: '100%', aspectRatio: '16/9', backgroundColor: '#e9ecef', borderRadius: '24px', animation: 'shimmer 1.5s infinite', marginBottom: '20px' }} />
           <div style={{ backgroundColor: '#fff', borderRadius: '24px', padding: '24px' }}>
             <div style={{ width: '40%', height: '28px', backgroundColor: '#e9ecef', borderRadius: '8px', animation: 'shimmer 1.5s infinite', marginBottom: '16px' }} />
             <div style={{ width: '80%', height: '32px', backgroundColor: '#e9ecef', borderRadius: '8px', animation: 'shimmer 1.5s infinite', marginBottom: '16px' }} />
@@ -292,7 +293,11 @@ const PlanDetail = () => {
   const alreadyInCart = addedToCart || isInCart(plan._id || plan.id || planId);
 
   return (
-    <div style={{ minHeight: '100vh', backgroundColor: '#f8f9fa', paddingBottom: 'calc(190px + env(safe-area-inset-bottom))' }}>
+    // Bottom spacing must clear BOTH fixed layers — the 64px bottom nav plus the
+    // ~77px action bar sitting above it — then leave real breathing room, so the
+    // last section (Work Samples) always scrolls fully above the bar. The
+    // safe-area inset is added on top for notched devices.
+    <div style={{ minHeight: '100vh', backgroundColor: '#f8f9fa', paddingBottom: 'calc(240px + env(safe-area-inset-bottom))' }}>
       <Header />
       
       {/* Toast */}
@@ -331,7 +336,8 @@ const PlanDetail = () => {
           backgroundColor: '#fff', borderRadius: '24px', overflow: 'hidden', 
           boxShadow: '0 4px 20px rgba(0,0,0,0.08)', marginBottom: '20px' 
         }}>
-          <div style={{ position: 'relative', width: '100%', aspectRatio: '4/3', backgroundColor: '#f8f9fa' }}>
+          {/* Same 16:9 frame as the Plan List and the admin preview */}
+          <MediaFrame>
             {orderedMedia.length > 0 ? (
               <>
                 {currentMedia?.type === 'video' && !currentVideoFailed ? (
@@ -355,20 +361,20 @@ const PlanDetail = () => {
                         controls
                         preload="metadata"
                         onError={() => setFailedVideoUrl(currentMedia.url)}
-                        style={{ width: '100%', height: '100%', objectFit: 'cover', backgroundColor: '#000' }}
+                        style={planMediaFit}
                       />
                     );
                   })()
                 ) : currentVideoFailed && posterImage && posterImage !== currentMedia?.url ? (
                   // Video failed to load/play — graceful fallback to the existing image
-                  <img src={posterImage} alt={plan.title} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                  <img src={posterImage} alt={plan.title} style={planMediaFit} />
                 ) : currentVideoFailed ? (
                   // Video failed and no separate image exists — keep the placeholder, never a broken box
                   <div style={{ width: '100%', height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', backgroundColor: '#e9ecef' }}>
                     <span style={{ fontSize: '80px', opacity: 0.4 }}>📦</span>
                   </div>
                 ) : (
-                  <img src={orderedMedia[currentMediaIdx]?.url} alt={plan.title} style={{ width: '100%', height: '100%', objectFit: 'cover' }} loading="lazy" />
+                  <img src={orderedMedia[currentMediaIdx]?.url} alt={plan.title} style={planMediaFit} loading="lazy" />
                 )}
                 
                 {/* Navigation Arrows */}
@@ -433,7 +439,7 @@ const PlanDetail = () => {
                 )}
               </>
             ) : plan.featureImage ? (
-              <img src={plan.featureImage} alt={plan.title} style={{ width: '100%', height: '100%', objectFit: 'cover' }} loading="lazy" />
+              <img src={plan.featureImage} alt={plan.title} style={planMediaFit} loading="lazy" />
             ) : (
               <div style={{ width: '100%', height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', backgroundColor: '#e9ecef' }}>
                 <span style={{ fontSize: '80px', opacity: 0.4 }}>📦</span>
@@ -453,7 +459,7 @@ const PlanDetail = () => {
                 🔥 {countdown}
               </div>
             )}
-          </div>
+          </MediaFrame>
         </div>
 
         {/* Main Plan Information */}
@@ -729,7 +735,7 @@ const PlanDetail = () => {
               )}
             </div>
 
-            <div style={{ position: 'relative', width: '100%', aspectRatio: '16/10', borderRadius: '18px', overflow: 'hidden', backgroundColor: '#0f172a' }}>
+            <MediaFrame style={{ borderRadius: '18px' }}>
               {activeSample && (activeSample.type === 'video' ? (() => {
                 const embedUrl = getVideoEmbedUrl(activeSample.url);
                 if (embedUrl?.includes('embed') || embedUrl?.includes('player.vimeo')) {
@@ -744,11 +750,11 @@ const PlanDetail = () => {
                     playsInline
                     muted
                     preload="metadata"
-                    style={{ width: '100%', height: '100%', objectFit: 'cover', backgroundColor: '#000' }}
+                    style={planMediaFit}
                   />
                 );
               })() : (
-                <img src={activeSample.url} alt={`${plan.title} work sample`} style={{ width: '100%', height: '100%', objectFit: 'cover' }} loading="lazy" />
+                <img src={activeSample.url} alt={`${plan.title} work sample`} style={planMediaFit} loading="lazy" />
               ))}
 
               {sampleMedia.length > 1 && (
@@ -775,7 +781,7 @@ const PlanDetail = () => {
                   </button>
                 </>
               )}
-            </div>
+            </MediaFrame>
 
             {sampleMedia.length > 1 && (
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px', marginTop: '14px' }}>
@@ -1038,6 +1044,9 @@ const PlanDetail = () => {
         plan={{ id: plan._id || plan.id || planId, title: plan.title }}
         open={chatOpen}
         onClose={() => setChatOpen(false)}
+        // 64px bottom nav + ~76px fixed action bar + gap; keeps the minimized
+        // chat bar clear of Chat Now / Book Now on every screen size.
+        minimizedBottomOffset="calc(152px + env(safe-area-inset-bottom))"
       />
     </div>
   );

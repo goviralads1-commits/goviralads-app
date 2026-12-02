@@ -4,6 +4,7 @@ import Header from '../components/Header';
 import api from '../services/api';
 import ReactQuill from 'react-quill';
 import 'react-quill/dist/quill.snow.css';
+import MediaFrame, { planMediaFit, PLAN_MEDIA_HINT, PLAN_MEDIA_BACKGROUND } from '../components/MediaFrame';
 
 // Plan content lists are edited as one item per line; blank lines are ignored.
 const parsePlanList = (value) => String(value || '')
@@ -530,14 +531,14 @@ const PlanDetail = () => {
               </button>
             </div>
             <p style={{ fontSize: '11px', color: '#94a3b8', margin: '-8px 0 16px 0', lineHeight: 1.5 }}>
-              Video recommended: 1280×960 (4:3 landscape) • H.264 MP4 • 24–30 FPS • 60–90 sec • 15–30 MB • Max 50MB. Keep an image too — it's used as the video poster/fallback.
+              {PLAN_MEDIA_HINT} • Video: H.264 MP4 • 24–30 FPS • 60–90 sec • 15–30 MB • Max 50MB. Keep an image too — it's used as the video poster/fallback.
             </p>
             
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(200px, 1fr))', gap: '16px' }}>
               {formData.planMedia.map((media, idx) => (
                 <div key={idx} style={{ border: '2px solid #e9ecef', borderRadius: '16px', overflow: 'hidden' }}>
-                  {/* Preview */}
-                  <div style={{ height: '120px', backgroundColor: '#f8fafc', position: 'relative' }}>
+                  {/* Preview — same 16:9 frame clients see in the Plan List/View */}
+                  <MediaFrame>
                     {media.url ? (
                       media.type === 'video' ? (
                         (() => {
@@ -547,12 +548,12 @@ const PlanDetail = () => {
                           }
                           // Direct mp4/webm/Cloudinary video — inline muted preview (metadata only)
                           if (/\.(mp4|webm)(\?.*)?$/i.test(media.url || '') || /\/video\/upload\//.test(media.url || '')) {
-                            return <video src={media.url} muted playsInline preload="metadata" style={{ width: '100%', height: '100%', objectFit: 'cover', backgroundColor: '#1e293b' }} />;
+                            return <video src={media.url} muted playsInline preload="metadata" style={planMediaFit} />;
                           }
-                          return <div style={{ width: '100%', height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', backgroundColor: '#1e293b', color: '#fff', fontSize: '24px' }}>🎬</div>;
+                          return <div style={{ width: '100%', height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', backgroundColor: PLAN_MEDIA_BACKGROUND, color: '#64748b', fontSize: '24px' }}>🎬</div>;
                         })()
                       ) : (
-                        <img src={media.url} alt={`Media ${idx + 1}`} style={{ width: '100%', height: '100%', objectFit: 'cover' }} onError={(e) => { e.target.style.display = 'none'; }} />
+                        <img src={media.url} alt={`Media ${idx + 1}`} style={planMediaFit} onError={(e) => { e.target.style.display = 'none'; }} />
                       )
                     ) : (
                       <div style={{ width: '100%', height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#cbd5e1' }}>
@@ -564,7 +565,7 @@ const PlanDetail = () => {
                       </div>
                     )}
                     <button onClick={() => handleRemoveMedia(idx)} style={{ position: 'absolute', top: '8px', right: '8px', width: '24px', height: '24px', borderRadius: '50%', backgroundColor: '#ef4444', color: '#fff', border: 'none', cursor: 'pointer', fontSize: '14px', fontWeight: '700' }}>×</button>
-                  </div>
+                  </MediaFrame>
                   
                   {/* Controls */}
                   <div style={{ padding: '12px' }}>

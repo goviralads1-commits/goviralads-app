@@ -1,5 +1,6 @@
 import React, { useState, useRef } from 'react';
 import api from '../services/api';
+import MediaFrame, { planMediaFit, PLAN_MEDIA_HINT, PLAN_MEDIA_BACKGROUND } from './MediaFrame';
 
 /**
  * MediaUploader Component
@@ -240,7 +241,7 @@ const MediaUploader = ({
       {media.length > 0 && (
         <div style={{
           display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fill, minmax(120px, 1fr))',
+          gridTemplateColumns: 'repeat(auto-fill, minmax(160px, 1fr))',
           gap: '12px',
           marginBottom: '16px'
         }}>
@@ -252,13 +253,13 @@ const MediaUploader = ({
               overflow: 'hidden',
               backgroundColor: '#f8fafc'
             }}>
-              {/* Preview */}
-              <div style={{ aspectRatio: '1', position: 'relative' }}>
+              {/* Preview — one shared 16:9 frame, identical to the client Plan List/View */}
+              <MediaFrame>
                 {item.type === 'image' ? (
                   <img 
                     src={item.url} 
                     alt="" 
-                    style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+                    style={planMediaFit}
                     onError={(e) => e.target.style.display = 'none'}
                   />
                 ) : isDirectVideoUrl(item.url) ? (
@@ -267,7 +268,7 @@ const MediaUploader = ({
                     muted
                     playsInline
                     preload="metadata"
-                    style={{ width: '100%', height: '100%', objectFit: 'cover', backgroundColor: '#0f172a' }}
+                    style={planMediaFit}
                   />
                 ) : (
                   <div style={{
@@ -276,11 +277,12 @@ const MediaUploader = ({
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'center',
-                    background: 'linear-gradient(135deg, #1e293b, #0f172a)',
+                    backgroundColor: PLAN_MEDIA_BACKGROUND,
                     backgroundImage: getYouTubeThumbnail(item.url) 
                       ? `url(${getYouTubeThumbnail(item.url)})` 
                       : 'none',
-                    backgroundSize: 'cover',
+                    backgroundSize: 'contain',
+                    backgroundRepeat: 'no-repeat',
                     backgroundPosition: 'center'
                   }}>
                     <div style={{
@@ -314,7 +316,7 @@ const MediaUploader = ({
                 }}>
                   {item.type}
                 </span>
-              </div>
+              </MediaFrame>
 
               {/* Remove button */}
               <button
@@ -425,7 +427,7 @@ const MediaUploader = ({
                 margin: '10px 0 0 0',
                 textAlign: 'center'
               }}>
-                JPG, PNG, WebP • Max 5MB
+                JPG, PNG, WebP • Max 5MB • 16:9 recommended (1920 × 1080); 1280 × 720 accepted
               </p>
             </>
           ) : (
@@ -474,7 +476,7 @@ const MediaUploader = ({
                 textAlign: 'center',
                 lineHeight: 1.5
               }}>
-                Recommended: 1280×960 (4:3 landscape) • H.264 MP4 • 24–30 FPS • 60–90 sec • ~3–4 Mbps (15–30 MB) • Max 50MB
+                {PLAN_MEDIA_HINT} • H.264 MP4 • 24–30 FPS • 60–90 sec • ~3–4 Mbps (15–30 MB) • Max 50MB
               </p>
 
               <div style={{ marginBottom: '12px' }}>
@@ -514,17 +516,9 @@ const MediaUploader = ({
                       <span style={{ animation: 'pulse 1s infinite' }}>Validating image...</span>
                     </div>
                   ) : mediaType === 'image' ? (
-                    <img 
-                      src={previewUrl} 
-                      alt="Preview" 
-                      style={{ 
-                        maxWidth: '100%', 
-                        maxHeight: '150px', 
-                        borderRadius: '8px',
-                        display: 'block',
-                        margin: '0 auto'
-                      }}
-                    />
+                    <MediaFrame style={{ borderRadius: '8px' }}>
+                      <img src={previewUrl} alt="Preview" style={planMediaFit} />
+                    </MediaFrame>
                   ) : (
                     <div style={{
                       display: 'flex',

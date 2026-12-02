@@ -9,6 +9,7 @@ import { readCache, cachedFetch } from '../services/smartCache';
 import { prefetchPlan } from '../services/planCache';
 import { buildPlanInquiryLink } from '../utils/whatsappInquiry';
 import PlanChatModal from '../components/PlanChatModal';
+import MediaFrame, { planMediaFit, PLAN_MEDIA_BACKGROUND } from '../components/MediaFrame';
 
 // Helper: Extract video thumbnail URL
 const getVideoThumbnail = (url) => {
@@ -300,7 +301,7 @@ const Plans = () => {
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '16px' }}>
             {[1, 2, 3, 4, 5, 6].map(i => (
               <div key={i} style={{ backgroundColor: '#fff', borderRadius: '20px', overflow: 'hidden', boxShadow: '0 2px 12px rgba(0,0,0,0.06)' }}>
-                <div style={{ width: '100%', aspectRatio: '1/1', backgroundColor: '#e9ecef', animation: 'shimmer 1.5s infinite' }} />
+                <div style={{ width: '100%', aspectRatio: '16/9', backgroundColor: '#e9ecef', animation: 'shimmer 1.5s infinite' }} />
                 <div style={{ padding: '16px' }}>
                   <div style={{ width: '80%', height: '16px', backgroundColor: '#e9ecef', borderRadius: '8px', marginBottom: '10px', animation: 'shimmer 1.5s infinite' }} />
                   <div style={{ width: '50%', height: '20px', backgroundColor: '#e9ecef', borderRadius: '8px', marginBottom: '12px', animation: 'shimmer 1.5s infinite' }} />
@@ -665,14 +666,11 @@ const Plans = () => {
                   }}
                   onPointerDown={() => prefetchPlan(plan.id || plan._id)}
                 >  
-                  {/* Image Section - 1:1 Aspect Ratio */}
-                  <div style={{ 
+                  {/* Media — every plan image/video thumbnail/GIF uses the same 16:9
+                      frame in grid and list mode, so card heights stay consistent. */}
+                  <MediaFrame style={{
                     width: viewMode === 'list' ? '160px' : '100%',
-                    aspectRatio: viewMode === 'list' ? undefined : '1/1',
-                    height: viewMode === 'list' ? '160px' : undefined,
-                    background: displayUrl ? '#f1f5f9' : fallbackGradient, 
-                    position: 'relative',
-                    overflow: 'hidden',
+                    background: displayUrl ? PLAN_MEDIA_BACKGROUND : fallbackGradient,
                     flexShrink: 0
                   }}>
                     {displayUrl ? (
@@ -680,7 +678,7 @@ const Plans = () => {
                         <img 
                           src={displayUrl} 
                           alt={plan.title} 
-                          style={{ width: '100%', height: '100%', objectFit: 'cover' }} 
+                          style={planMediaFit}
                           loading="lazy"
                           onError={(e) => { e.target.style.display = 'none'; e.target.nextSibling && (e.target.nextSibling.style.display = 'flex'); }}
                         />
@@ -815,7 +813,7 @@ const Plans = () => {
                         {plan.categoryName}
                       </div>
                     )}
-                  </div>
+                  </MediaFrame>
 
                   {/* Content Section - Compact Typography */}
                   <div style={{ padding: viewMode === 'list' ? '16px' : '14px', flex: 1 }}>
