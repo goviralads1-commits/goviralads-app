@@ -89,6 +89,21 @@ const taskSchema = new mongoose.Schema(
       default: '',
       trim: true,
     },
+    // PLAN MARKETPLACE CONTENT: admin-configured client-facing scope.
+    // Every field is optional so legacy plans keep rendering unchanged.
+    planIncluded: {
+      type: [String],
+      default: [],
+    },
+    planExcluded: {
+      type: [String],
+      default: [],
+    },
+    planRevisions: {
+      type: Number,
+      default: null,
+      min: 0,
+    },
     internalNotes: {
       type: String,
       default: '',

@@ -2067,6 +2067,12 @@ router.get('/plans/:planId', async (req, res) => {
         categoryIcon: plan.categoryId ? plan.categoryId.icon : null,
         categoryColor: plan.categoryId ? plan.categoryId.color : null,
         publicNotes: plan.publicNotes,
+        // PLAN CONTENT: admin-configured delivery/scope/revision data. All are
+        // optional; legacy plans return empty values and the UI hides them.
+        deliveryDuration: plan.deliveryDuration ?? null,
+        planIncluded: plan.planIncluded || [],
+        planExcluded: plan.planExcluded || [],
+        planRevisions: plan.planRevisions ?? null,
         createdAt: plan.createdAt,
         requireLink: plan.requireLink || false,
         requireCustomInput: plan.requireCustomInput || false,

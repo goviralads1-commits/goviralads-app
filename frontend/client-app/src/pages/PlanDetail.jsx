@@ -5,20 +5,67 @@ import api from '../services/api';
 import DOMPurify from 'dompurify';
 import { useCart } from '../context/CartContext';
 import { isAuthenticated } from '../services/authService';
-import { readCache, cachedFetch } from '../services/smartCache';
+import { readCache, readCacheEntry, cachedFetch, invalidate } from '../services/smartCache';
+import { planDetailCacheKey, PLAN_DETAIL_FRESH_MS } from '../services/planCache';
 import { buildPlanInquiryLink } from '../utils/whatsappInquiry';
 import PlanChatModal from '../components/PlanChatModal';
+
+// Fixed process copy for the plan workflow. These are generic steps, not
+// delivery commitments; all delivery/revision values come from admin data.
+const HOW_IT_WORKS_STEPS = [
+  {
+    title: 'Book Your Plan',
+    description: 'Choose the plan that fits your goals and add it to your cart.',
+    icon: (
+      <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+        <circle cx="9" cy="21" r="1" />
+        <circle cx="20" cy="21" r="1" />
+        <path d="M1 1h4l2.68 13.39a2 2 0 002 1.61h9.72a2 2 0 002-1.61L23 6H6" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+    ),
+  },
+  {
+    title: 'Submit Requirements & Content',
+    description: 'Share your brief, brand details and content after booking.',
+    icon: (
+      <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+        <path d="M12 16V4m0 0L8 8m4-4l4 4M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+    ),
+  },
+  {
+    title: 'Task Assignment',
+    description: 'Our team is assigned and your task workflow is set up.',
+    icon: (
+      <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+        <path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2M9 7a4 4 0 100 8 4 4 0 000-8" strokeLinecap="round" strokeLinejoin="round" />
+        <path d="M23 21v-2a4 4 0 00-3-3.87M16 3.13a4 4 0 010 7.75" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+    ),
+  },
+  {
+    title: 'Work & Final Delivery',
+    description: 'Track progress and receive the final delivery in your workspace.',
+    icon: (
+      <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+        <path d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+    ),
+  },
+];
 
 const PlanDetail = () => {
   const { planId } = useParams();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { addToCart, isInCart, cartCount } = useCart();
+  const { addToCart, isInCart } = useCart();
   const [plan, setPlan] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [toast, setToast] = useState(null);
   const [currentMediaIdx, setCurrentMediaIdx] = useState(0);
+  // Independent index for the Outcome / Work Samples carousel (same media).
+  const [sampleIdx, setSampleIdx] = useState(0);
   const [addedToCart, setAddedToCart] = useState(false);
   // URL of a video that failed to load/play — falls back to the image (no retries)
   const [failedVideoUrl, setFailedVideoUrl] = useState(null);
@@ -46,9 +93,11 @@ const PlanDetail = () => {
 
   const fetchPlan = useCallback(async () => {
     // Smart Data Persistence: cache each plan detail by id + auth scope so a
-    // revisit opens instantly while the server copy is revalidated.
+    // revisit opens instantly while the server copy is revalidated. The key is
+    // shared with the listing's prefetch (services/planCache), so a warm entry
+    // is reused and an in-flight prefetch is shared instead of duplicated.
     const authed = isAuthenticated();
-    const key = `client::plandetail::v1::${authed ? 'auth' : 'guest'}::${planId}`;
+    const key = planDetailCacheKey(planId, authed);
     const endpoint = authed ? `/client/plans/${planId}` : `/public/plans/${planId}`;
     const buildPlanPayload = async () => {
       const response = await api.get(endpoint);
@@ -62,10 +111,25 @@ const PlanDetail = () => {
 
     const cached = readCache(key);
     if (cached) { applyPlanPayload(cached); setLoading(false); }
+    // A prefetch from the listing may have just produced this entry. Serving it
+    // avoids an immediate duplicate request; older entries still revalidate.
+    const entry = readCacheEntry(key);
+    if (entry && Date.now() - entry.ts < PLAN_DETAIL_FRESH_MS) {
+      setLoading(false);
+      return;
+    }
     try {
       const fresh = await cachedFetch(key, buildPlanPayload);
       applyPlanPayload(fresh);
     } catch (err) {
+      // Unlisted or removed plans answer 404: drop the cached copy so a stale,
+      // no-longer-bookable plan is never shown again.
+      if (err.response?.status === 404) {
+        invalidate(key);
+        setPlan(null);
+        setError(err.response?.data?.error || 'This plan is no longer available.');
+        return;
+      }
       if (cached) {
         setToast({ type: 'error', message: 'Showing saved plan — could not refresh.' });
         setTimeout(() => setToast(null), 3000);
@@ -165,7 +229,7 @@ const PlanDetail = () => {
     return (
       <div style={{ minHeight: '100vh', backgroundColor: '#f8f9fa' }}>
         <Header />
-        <div style={{ maxWidth: '680px', margin: '0 auto', padding: '20px 16px', paddingBottom: '120px' }}>
+        <div style={{ maxWidth: '680px', margin: '0 auto', padding: '20px 16px', paddingBottom: '220px' }}>
           <div style={{ width: '100%', aspectRatio: '4/3', backgroundColor: '#e9ecef', borderRadius: '24px', animation: 'shimmer 1.5s infinite', marginBottom: '20px' }} />
           <div style={{ backgroundColor: '#fff', borderRadius: '24px', padding: '24px' }}>
             <div style={{ width: '40%', height: '28px', backgroundColor: '#e9ecef', borderRadius: '8px', animation: 'shimmer 1.5s infinite', marginBottom: '16px' }} />
@@ -212,8 +276,23 @@ const PlanDetail = () => {
   const saveAmount = hasDiscount ? (plan.creditCost - plan.offerPrice) : 0;
   const displayPrice = plan.offerPrice || plan.creditCost || 0;
 
+  // Admin-configured plan content. Empty values hide their sections entirely;
+  // nothing is defaulted or invented for legacy plans.
+  const includedItems = (Array.isArray(plan.planIncluded) ? plan.planIncluded : []).filter(Boolean);
+  const excludedItems = (Array.isArray(plan.planExcluded) ? plan.planExcluded : []).filter(Boolean);
+  const deliveryDays = Number.isInteger(plan.deliveryDuration) && plan.deliveryDuration > 0
+    ? plan.deliveryDuration
+    : null;
+  const revisionCount = Number.isInteger(plan.planRevisions) && plan.planRevisions >= 0
+    ? plan.planRevisions
+    : null;
+  const sampleMedia = mediaArray.filter(m => m && m.url);
+  const activeSampleIndex = sampleMedia[sampleIdx] ? sampleIdx : 0;
+  const activeSample = sampleMedia[activeSampleIndex] || null;
+  const alreadyInCart = addedToCart || isInCart(plan._id || plan.id || planId);
+
   return (
-    <div style={{ minHeight: '100vh', backgroundColor: '#f8f9fa', paddingBottom: '100px' }}>
+    <div style={{ minHeight: '100vh', backgroundColor: '#f8f9fa', paddingBottom: 'calc(190px + env(safe-area-inset-bottom))' }}>
       <Header />
       
       {/* Toast */}
@@ -377,90 +456,92 @@ const PlanDetail = () => {
           </div>
         </div>
 
-        {/* Content Card */}
-        <div style={{ backgroundColor: '#fff', borderRadius: '24px', padding: '28px', boxShadow: '0 4px 20px rgba(0,0,0,0.08)', marginBottom: '20px' }}>
-          
-          {/* Category Badge */}
-          {plan.categoryName && (
-            <div style={{ 
-              display: 'inline-flex', alignItems: 'center', gap: '8px', 
-              padding: '8px 16px', backgroundColor: plan.categoryColor || '#28a745', color: '#fff', 
-              borderRadius: '12px', fontSize: '13px', fontWeight: '600', marginBottom: '16px' 
-            }}>
-              {plan.categoryIcon && <span style={{ fontSize: '16px' }}>{plan.categoryIcon}</span>}
-              {plan.categoryName}
-            </div>
-          )}
+        {/* Main Plan Information */}
+        <div style={{ backgroundColor: '#fff', borderRadius: '24px', padding: '26px', boxShadow: '0 4px 20px rgba(0,0,0,0.08)', marginBottom: '20px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '10px', marginBottom: '16px' }}>
+            {plan.categoryName && (
+              <div style={{ 
+                display: 'inline-flex', alignItems: 'center', gap: '8px', 
+                padding: '8px 15px', backgroundColor: plan.categoryColor || '#28a745', color: '#fff', 
+                borderRadius: '999px', fontSize: '13px', fontWeight: '600' 
+              }}>
+                {plan.categoryIcon && <span style={{ fontSize: '15px' }}>{plan.categoryIcon}</span>}
+                {plan.categoryName}
+              </div>
+            )}
+            {plan.quantity && plan.showQuantityToClient && (
+              <div style={{ 
+                display: 'inline-flex', alignItems: 'center', gap: '7px', 
+                padding: '8px 14px', backgroundColor: '#eef2ff', color: '#4338ca', 
+                borderRadius: '999px', fontSize: '13px', fontWeight: '600' 
+              }}>
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                  <path d="M21 16V8a2 2 0 00-1-1.73l-7-4a2 2 0 00-2 0l-7 4A2 2 0 003 8v8a2 2 0 001 1.73l7 4a2 2 0 002 0l7-4A2 2 0 0021 16z" strokeLinecap="round" strokeLinejoin="round" />
+                  <path d="M3.27 6.96L12 12.01l8.73-5.05M12 22.08V12" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+                Quantity: {plan.quantity}
+              </div>
+            )}
+          </div>
 
-          <h1 style={{ fontSize: 'clamp(18px, 5vw, 26px)', fontWeight: '800', color: '#1a1a2e', margin: '0 0 12px', lineHeight: 1.3, letterSpacing: '-0.02em' }}>
+          <h1 style={{ fontSize: 'clamp(22px, 4.5vw, 30px)', fontWeight: '800', color: '#1a1a2e', margin: '0 0 14px', lineHeight: 1.25, letterSpacing: '-0.02em' }}>
             {plan.title}
           </h1>
 
           {plan.description && (
             <div 
               className="plan-description"
-              style={{ fontSize: '16px', color: '#495057', margin: '0 0 24px', lineHeight: 1.7 }}
+              style={{ fontSize: '15.5px', color: '#495057', margin: '0 0 22px', lineHeight: 1.7 }}
               dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(plan.description) }}
             />
           )}
 
-          {/* Quantity Badge - Client-safe info only */}
-          {plan.quantity && plan.showQuantityToClient && (
-            <div style={{ 
-              display: 'inline-flex', alignItems: 'center', gap: '8px', 
-              padding: '12px 18px', backgroundColor: '#e8f5e9', borderRadius: '14px', 
-              fontSize: '14px', fontWeight: '600', color: '#2e7d32', marginBottom: '24px' 
-            }}>
-              📦 Quantity: {plan.quantity}
-            </div>
-          )}
-
           {/* Pricing Block */}
           <div style={{ 
-            padding: '24px', backgroundColor: '#f8f9fa', borderRadius: '20px', 
-            marginBottom: '20px' 
+            padding: '20px 22px', backgroundColor: '#f8fafc', border: '1px solid #eef2f7', 
+            borderRadius: '18px', display: 'flex', alignItems: 'flex-end', justifyContent: 'space-between', 
+            flexWrap: 'wrap', gap: '12px' 
           }}>
-            <div style={{ fontSize: '13px', color: '#6c757d', marginBottom: '10px', fontWeight: '600', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-              Price
-            </div>
-            {plan.offerPrice ? (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap' }}>
-                  {plan.creditCost && plan.offerPrice < plan.creditCost && (
-                    <span style={{ fontSize: '22px', color: '#adb5bd', textDecoration: 'line-through', fontWeight: '500' }}>
-                      {plan.creditCost} credits
-                    </span>
-                  )}
-                  <span style={{ fontSize: 'clamp(24px, 8vw, 40px)', fontWeight: '800', color: '#28a745' }}>
-                    {plan.offerPrice} credits
-                  </span>
-                  {hasDiscount && (
-                    <span style={{ 
-                      padding: '6px 14px', backgroundColor: '#dc3545', color: '#fff', 
-                      borderRadius: '10px', fontSize: '14px', fontWeight: '800' 
-                    }}>
-                      {discountPercent}% OFF
-                    </span>
-                  )}
-                </div>
-                {saveAmount > 0 && (
-                  <span style={{ fontSize: '14px', color: '#16a34a', fontWeight: '600' }}>
-                    You save {saveAmount} credits
-                  </span>
-                )}
+            <div>
+              <div style={{ fontSize: '12px', color: '#6c757d', marginBottom: '8px', fontWeight: '700', textTransform: 'uppercase', letterSpacing: '0.06em' }}>
+                Price
               </div>
-            ) : plan.showCreditsToClient !== false ? (
-              <span style={{ fontSize: 'clamp(24px, 8vw, 40px)', fontWeight: '800', color: '#28a745' }}>
-                {plan.creditCost || 0} credits
-              </span>
-            ) : null}
+              {plan.offerPrice ? (
+                <>
+                  <div style={{ display: 'flex', alignItems: 'baseline', gap: '10px', flexWrap: 'wrap' }}>
+                    <span style={{ fontSize: 'clamp(26px, 7vw, 36px)', fontWeight: '800', color: '#16a34a', lineHeight: 1.1 }}>
+                      {plan.offerPrice} <span style={{ fontSize: '15px', fontWeight: '600', color: '#15803d' }}>credits</span>
+                    </span>
+                    {plan.creditCost && plan.offerPrice < plan.creditCost && (
+                      <span style={{ fontSize: '16px', color: '#94a3b8', textDecoration: 'line-through', fontWeight: '500' }}>
+                        {plan.creditCost}
+                      </span>
+                    )}
+                  </div>
+                  {saveAmount > 0 && (
+                    <div style={{ fontSize: '13px', color: '#16a34a', fontWeight: '600', marginTop: '6px' }}>
+                      You save {saveAmount} credits
+                    </div>
+                  )}
+                </>
+              ) : plan.showCreditsToClient !== false ? (
+                <span style={{ fontSize: 'clamp(26px, 7vw, 36px)', fontWeight: '800', color: '#16a34a' }}>
+                  {plan.creditCost || 0} <span style={{ fontSize: '15px', fontWeight: '600', color: '#15803d' }}>credits</span>
+                </span>
+              ) : null}
+            </div>
+            {hasDiscount && (
+              <div style={{ padding: '8px 14px', backgroundColor: '#fee2e2', color: '#b91c1c', borderRadius: '12px', fontSize: '13px', fontWeight: '800' }}>
+                {discountPercent}% OFF
+              </div>
+            )}
           </div>
 
-          {/* Public Notes / What's Included */}
+          {/* Legacy public notes stay visible without duplicating the structured list */}
           {plan.publicNotes && (
-            <div style={{ marginBottom: '20px' }}>
-              <div style={{ fontSize: '13px', color: '#6c757d', marginBottom: '10px', fontWeight: '600', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                What's Included
+            <div style={{ marginTop: '22px' }}>
+              <div style={{ fontSize: '12px', color: '#6c757d', marginBottom: '8px', fontWeight: '700', textTransform: 'uppercase', letterSpacing: '0.06em' }}>
+                {includedItems.length > 0 ? 'Plan Notes' : "What's Included"}
               </div>
               <p style={{ fontSize: '15px', color: '#495057', lineHeight: 1.7, margin: 0, whiteSpace: 'pre-wrap' }}>
                 {plan.publicNotes}
@@ -469,116 +550,403 @@ const PlanDetail = () => {
           )}
         </div>
 
-        {/* Plan Support Chat — primary inquiry channel (authenticated clients) */}
-        <button
-          onClick={handleOpenChat}
-          className="plan-chat-btn"
-          title="Chat with us about this plan"
-          style={{
-            width: '100%', padding: '16px 20px', marginBottom: '12px',
-            backgroundColor: '#667eea', color: '#fff',
-            fontSize: '15px', fontWeight: '700', borderRadius: '16px',
-            border: 'none', cursor: 'pointer',
-            display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '10px',
-            boxShadow: '0 2px 12px rgba(102,126,234,0.25)', transition: 'all 0.2s'
-          }}
-        >
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-            <path d="M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2z" />
-          </svg>
-          Chat with Us
-        </button>
+        {/* Included / Excluded — rendered only from admin-entered values */}
+        {(includedItems.length > 0 || excludedItems.length > 0) && (
+          <div style={{ 
+            display: 'grid', 
+            gridTemplateColumns: (includedItems.length > 0 && excludedItems.length > 0) ? 'repeat(auto-fit, minmax(260px, 1fr))' : '1fr', 
+            gap: '14px', marginBottom: '20px' 
+          }}>
+            {includedItems.length > 0 && (
+              <div style={{ backgroundColor: '#fff', borderRadius: '20px', padding: '22px', boxShadow: '0 4px 20px rgba(0,0,0,0.06)', borderTop: '4px solid #22c55e' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '16px' }}>
+                  <div style={{ width: '36px', height: '36px', borderRadius: '11px', backgroundColor: '#dcfce7', color: '#16a34a', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+                    <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+                      <path d="M20 6L9 17l-5-5" strokeLinecap="round" strokeLinejoin="round" />
+                    </svg>
+                  </div>
+                  <h2 style={{ fontSize: '16px', fontWeight: '800', color: '#14532d', margin: 0 }}>What's Included</h2>
+                </div>
+                <ul style={{ listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: '11px' }}>
+                  {includedItems.map((item, idx) => (
+                    <li key={idx} style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', fontSize: '14.5px', color: '#334155', lineHeight: 1.55 }}>
+                      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#16a34a" strokeWidth="2.5" style={{ flexShrink: 0, marginTop: '2px' }}>
+                        <path d="M20 6L9 17l-5-5" strokeLinecap="round" strokeLinejoin="round" />
+                      </svg>
+                      <span>{item}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
 
-        {/* WhatsApp plan inquiry — hidden by default; shown only when an admin enabled it */}
-        {whatsappEnabled && inquiryNumber && (() => {
-          const waLink = buildPlanInquiryLink(inquiryNumber, plan);
-          if (!waLink) return null;
-          return (
+            {excludedItems.length > 0 && (
+              <div style={{ backgroundColor: '#fff', borderRadius: '20px', padding: '22px', boxShadow: '0 4px 20px rgba(0,0,0,0.06)', borderTop: '4px solid #ef4444' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '16px' }}>
+                  <div style={{ width: '36px', height: '36px', borderRadius: '11px', backgroundColor: '#fee2e2', color: '#dc2626', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+                      <path d="M18 6L6 18M6 6l12 12" strokeLinecap="round" strokeLinejoin="round" />
+                    </svg>
+                  </div>
+                  <h2 style={{ fontSize: '16px', fontWeight: '800', color: '#7f1d1d', margin: 0 }}>Not Included</h2>
+                </div>
+                <ul style={{ listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: '11px' }}>
+                  {excludedItems.map((item, idx) => (
+                    <li key={idx} style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', fontSize: '14.5px', color: '#475569', lineHeight: 1.55 }}>
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#ef4444" strokeWidth="2.5" style={{ flexShrink: 0, marginTop: '2px' }}>
+                        <path d="M18 6L6 18M6 6l12 12" strokeLinecap="round" strokeLinejoin="round" />
+                      </svg>
+                      <span>{item}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Delivery Time & Revisions — only confirmed, admin-configured values */}
+        {(deliveryDays !== null || revisionCount !== null) && (
+          <div style={{ 
+            backgroundColor: '#fff', borderRadius: '20px', padding: '20px 22px', marginBottom: '20px', 
+            boxShadow: '0 4px 20px rgba(0,0,0,0.06)', display: 'grid', 
+            gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '18px' 
+          }}>
+            {deliveryDays !== null && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: '13px' }}>
+                <div style={{ width: '46px', height: '46px', borderRadius: '14px', backgroundColor: '#eef2ff', color: '#4f46e5', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+                  <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                    <circle cx="12" cy="12" r="9" />
+                    <path d="M12 7v5l3 2" strokeLinecap="round" strokeLinejoin="round" />
+                  </svg>
+                </div>
+                <div>
+                  <div style={{ fontSize: '12px', fontWeight: '700', color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Delivery Time</div>
+                  <div style={{ fontSize: '16px', fontWeight: '800', color: '#1a1a2e', marginTop: '2px' }}>
+                    {deliveryDays} working day{deliveryDays === 1 ? '' : 's'}
+                  </div>
+                </div>
+              </div>
+            )}
+            {revisionCount !== null && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: '13px' }}>
+                <div style={{ width: '46px', height: '46px', borderRadius: '14px', backgroundColor: '#f0fdf4', color: '#16a34a', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+                  <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                    <path d="M23 4v6h-6M1 20v-6h6" strokeLinecap="round" strokeLinejoin="round" />
+                    <path d="M3.51 9a9 9 0 0114.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0020.49 15" strokeLinecap="round" strokeLinejoin="round" />
+                  </svg>
+                </div>
+                <div>
+                  <div style={{ fontSize: '12px', fontWeight: '700', color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Revisions</div>
+                  <div style={{ fontSize: '16px', fontWeight: '800', color: '#1a1a2e', marginTop: '2px' }}>
+                    {revisionCount === 0 ? 'No revisions' : `${revisionCount} revision${revisionCount === 1 ? '' : 's'}`}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Talk to Our Team — reuses the existing Plan Inquiry chat */}
+        <div style={{ 
+          position: 'relative', overflow: 'hidden', borderRadius: '24px', padding: '32px 24px', marginBottom: '20px', 
+          background: 'linear-gradient(135deg, #4f46e5 0%, #6d28d9 60%, #7c3aed 100%)', 
+          boxShadow: '0 12px 32px rgba(79,70,229,0.28)', textAlign: 'center', color: '#fff' 
+        }}>
+          <div style={{ position: 'absolute', top: '-60px', right: '-40px', width: '160px', height: '160px', borderRadius: '50%', backgroundColor: 'rgba(255,255,255,0.08)', pointerEvents: 'none' }} />
+          <div style={{ position: 'absolute', bottom: '-70px', left: '-30px', width: '150px', height: '150px', borderRadius: '50%', backgroundColor: 'rgba(255,255,255,0.07)', pointerEvents: 'none' }} />
+          <div style={{ position: 'relative' }}>
+            <h2 style={{ fontSize: 'clamp(20px, 5vw, 26px)', fontWeight: '800', margin: '0 0 10px', letterSpacing: '-0.02em' }}>
+              Have questions before booking?
+            </h2>
+            <p style={{ fontSize: '15px', lineHeight: 1.6, color: 'rgba(255,255,255,0.88)', margin: '0 auto 22px', maxWidth: '440px' }}>
+              Talk to our team about your goals, scope and timelines. We'll help you choose the right plan.
+            </p>
             <button
-              onClick={() => window.open(waLink, '_blank', 'noopener,noreferrer')}
-              className="wa-inquiry-btn"
-              title="Inquire on WhatsApp"
-              style={{
-                width: '100%', padding: '16px 20px', marginBottom: '20px',
-                backgroundColor: '#fff', color: '#128C7E',
-                fontSize: '15px', fontWeight: '700', borderRadius: '16px',
-                border: '1px solid #d1fae5', cursor: 'pointer',
-                display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '10px',
-                boxShadow: '0 2px 12px rgba(0,0,0,0.05)', transition: 'all 0.2s'
-              }}
+              onClick={handleOpenChat}
+              className="plan-cta-primary"
+              title="Chat with us about this plan"
             >
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="#25d366" aria-hidden="true">
-                <path d="M17.472 14.382c-.297-.149-1.758-.867-2.03-.967-.273-.099-.471-.148-.67.15-.197.297-.767.966-.94 1.164-.173.199-.347.223-.644.075-.297-.15-1.255-.463-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.298-.347.446-.52.149-.174.198-.298.298-.497.099-.198.05-.371-.025-.52-.075-.149-.669-1.612-.916-2.207-.242-.579-.487-.5-.669-.51-.173-.008-.371-.01-.57-.01-.198 0-.52.074-.792.372-.272.297-1.04 1.016-1.04 2.479 0 1.462 1.065 2.875 1.213 3.074.149.198 2.096 3.2 5.077 4.487.709.306 1.262.489 1.694.625.712.227 1.36.195 1.871.118.571-.085 1.758-.719 2.006-1.413.248-.694.248-1.289.173-1.413-.074-.124-.272-.198-.57-.347m-5.421 7.403h-.004a9.87 9.87 0 01-5.031-1.378l-.361-.214-3.741.982.998-3.648-.235-.374a9.86 9.86 0 01-1.51-5.26c.001-5.45 4.436-9.884 9.888-9.884 2.64 0 5.122 1.03 6.988 2.898a9.825 9.825 0 012.893 6.994c-.003 5.45-4.437 9.884-9.885 9.884m8.413-18.297A11.815 11.815 0 0012.05 0C5.495 0 .16 5.335.157 11.892c0 2.096.547 4.142 1.588 5.945L.057 24l6.305-1.654a11.882 11.882 0 005.683 1.448h.005c6.554 0 11.89-5.335 11.893-11.893a11.821 11.821 0 00-3.48-8.413z"/>
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2z" />
               </svg>
-              Inquire on WhatsApp
+              Talk to Our Team
             </button>
-          );
-        })()}
+            {whatsappEnabled && inquiryNumber && (() => {
+              const waLink = buildPlanInquiryLink(inquiryNumber, plan);
+              if (!waLink) return null;
+              return (
+                <button
+                  onClick={() => window.open(waLink, '_blank', 'noopener,noreferrer')}
+                  className="plan-cta-wa"
+                  title="Inquire on WhatsApp"
+                >
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <path d="M17.472 14.382c-.297-.149-1.758-.867-2.03-.967-.273-.099-.471-.148-.67.15-.197.297-.767.966-.94 1.164-.173.199-.347.223-.644.075-.297-.15-1.255-.463-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.298-.347.446-.52.149-.174.198-.298.298-.497.099-.198.05-.371-.025-.52-.075-.149-.669-1.612-.916-2.207-.242-.579-.487-.5-.669-.51-.173-.008-.371-.01-.57-.01-.198 0-.52.074-.792.372-.272.297-1.04 1.016-1.04 2.479 0 1.462 1.065 2.875 1.213 3.074.149.198 2.096 3.2 5.077 4.487.709.306 1.262.489 1.694.625.712.227 1.36.195 1.871.118.571-.085 1.758-.719 2.006-1.413.248-.694.248-1.289.173-1.413-.074-.124-.272-.198-.57-.347m-5.421 7.403h-.004a9.87 9.87 0 01-5.031-1.378l-.361-.214-3.741.982.998-3.648-.235-.374a9.86 9.86 0 01-1.51-5.26c.001-5.45 4.436-9.884 9.888-9.884 2.64 0 5.122 1.03 6.988 2.898a9.825 9.825 0 012.893 6.994c-.003 5.45-4.437 9.884-9.885 9.884m8.413-18.297A11.815 11.815 0 0012.05 0C5.495 0 .16 5.335.157 11.892c0 2.096.547 4.142 1.588 5.945L.057 24l6.305-1.654a11.882 11.882 0 005.683 1.448h.005c6.554 0 11.89-5.335 11.893-11.893a11.821 11.821 0 00-3.48-8.413z"/>
+                  </svg>
+                  Prefer WhatsApp?
+                </button>
+              );
+            })()}
+          </div>
+        </div>
+
+        {/* How It Works */}
+        <div style={{ backgroundColor: '#fff', borderRadius: '24px', padding: '28px 22px', marginBottom: '20px', boxShadow: '0 4px 20px rgba(0,0,0,0.06)' }}>
+          <div style={{ textAlign: 'center', marginBottom: '26px' }}>
+            <div style={{ fontSize: '12px', fontWeight: '800', letterSpacing: '0.08em', textTransform: 'uppercase', color: '#6366f1', marginBottom: '6px' }}>Simple Process</div>
+            <h2 style={{ fontSize: 'clamp(20px, 4.5vw, 25px)', fontWeight: '800', color: '#1a1a2e', margin: 0, letterSpacing: '-0.02em' }}>How It Works</h2>
+          </div>
+          <div className="how-it-works">
+            <div className="how-it-works-line" aria-hidden="true" />
+            {HOW_IT_WORKS_STEPS.map((step, idx) => (
+              <div key={step.title} className="how-step">
+                <div className="how-step-icon">
+                  {step.icon}
+                  <span className="how-step-number">{idx + 1}</span>
+                </div>
+                <div className="how-step-text">
+                  <h3>{step.title}</h3>
+                  <p>{step.description}</p>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* Outcome / Work Samples — reuses the existing plan gallery media */}
+        {sampleMedia.length > 0 && (
+          <div style={{ backgroundColor: '#fff', borderRadius: '24px', padding: '24px 20px', marginBottom: '20px', boxShadow: '0 4px 20px rgba(0,0,0,0.06)' }}>
+            <div style={{ display: 'flex', alignItems: 'flex-end', justifyContent: 'space-between', gap: '12px', marginBottom: '16px' }}>
+              <div>
+                <div style={{ fontSize: '12px', fontWeight: '800', letterSpacing: '0.08em', textTransform: 'uppercase', color: '#6366f1', marginBottom: '6px' }}>Outcome</div>
+                <h2 style={{ fontSize: 'clamp(19px, 4.5vw, 24px)', fontWeight: '800', color: '#1a1a2e', margin: 0, letterSpacing: '-0.02em' }}>Work Samples</h2>
+              </div>
+              {sampleMedia.length > 1 && (
+                <span style={{ fontSize: '12px', fontWeight: '700', color: '#64748b', backgroundColor: '#f1f5f9', padding: '6px 11px', borderRadius: '999px', whiteSpace: 'nowrap' }}>
+                  {activeSampleIndex + 1} / {sampleMedia.length}
+                </span>
+              )}
+            </div>
+
+            <div style={{ position: 'relative', width: '100%', aspectRatio: '16/10', borderRadius: '18px', overflow: 'hidden', backgroundColor: '#0f172a' }}>
+              {activeSample && (activeSample.type === 'video' ? (() => {
+                const embedUrl = getVideoEmbedUrl(activeSample.url);
+                if (embedUrl?.includes('embed') || embedUrl?.includes('player.vimeo')) {
+                  return <iframe src={embedUrl} title={`${plan.title} work sample`} style={{ width: '100%', height: '100%', border: 'none' }} allowFullScreen />;
+                }
+                return (
+                  <video
+                    key={embedUrl}
+                    src={embedUrl}
+                    poster={posterImage || undefined}
+                    controls
+                    playsInline
+                    muted
+                    preload="metadata"
+                    style={{ width: '100%', height: '100%', objectFit: 'cover', backgroundColor: '#000' }}
+                  />
+                );
+              })() : (
+                <img src={activeSample.url} alt={`${plan.title} work sample`} style={{ width: '100%', height: '100%', objectFit: 'cover' }} loading="lazy" />
+              ))}
+
+              {sampleMedia.length > 1 && (
+                <>
+                  <button
+                    type="button"
+                    className="plan-sample-arrow plan-sample-arrow-left"
+                    onClick={() => setSampleIdx(prev => (prev > 0 ? prev - 1 : sampleMedia.length - 1))}
+                    aria-label="Previous work sample"
+                  >
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#1a1a2e" strokeWidth="2.5">
+                      <path d="M15 18l-6-6 6-6" strokeLinecap="round" strokeLinejoin="round" />
+                    </svg>
+                  </button>
+                  <button
+                    type="button"
+                    className="plan-sample-arrow plan-sample-arrow-right"
+                    onClick={() => setSampleIdx(prev => (prev < sampleMedia.length - 1 ? prev + 1 : 0))}
+                    aria-label="Next work sample"
+                  >
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#1a1a2e" strokeWidth="2.5">
+                      <path d="M9 18l6-6-6-6" strokeLinecap="round" strokeLinejoin="round" />
+                    </svg>
+                  </button>
+                </>
+              )}
+            </div>
+
+            {sampleMedia.length > 1 && (
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px', marginTop: '14px' }}>
+                {sampleMedia.map((_, idx) => (
+                  <button
+                    key={idx}
+                    type="button"
+                    onClick={() => setSampleIdx(idx)}
+                    aria-label={`Show work sample ${idx + 1}`}
+                    style={{
+                      width: idx === activeSampleIndex ? '22px' : '8px', height: '8px', borderRadius: '999px',
+                      border: 'none', cursor: 'pointer', padding: 0, transition: 'all 0.2s',
+                      backgroundColor: idx === activeSampleIndex ? '#6366f1' : '#cbd5e1'
+                    }}
+                  />
+                ))}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
-      {/* Fixed Bottom CTA - positioned above nav bar */}
-      <div style={{ 
-        position: 'fixed', bottom: '64px', left: 0, right: 0, 
-        backgroundColor: '#fff', 
-        padding: '16px 20px',
-        boxShadow: '0 -4px 24px rgba(0,0,0,0.1)',
-        zIndex: 100
-      }}>
-        <div style={{ maxWidth: '680px', margin: '0 auto', display: 'flex', alignItems: 'center', gap: '16px' }}>
-          <div style={{ flex: 1 }}>
-            <div style={{ fontSize: '13px', color: '#6c757d', marginBottom: '2px' }}>Total Price</div>
-            <div style={{ fontSize: '24px', fontWeight: '800', color: '#28a745' }}>{displayPrice} credits</div>
+      {/* Fixed Bottom Action Bar — exactly two actions: Chat Now + Book Now */}
+      <div className="plan-sticky-bar">
+        <div className="plan-sticky-inner">
+          <div className="plan-bar-price">
+            <div style={{ fontSize: '11px', color: '#64748b', fontWeight: '600', marginBottom: '2px' }}>Total Price</div>
+            <div style={{ fontSize: '20px', fontWeight: '800', color: '#16a34a', lineHeight: 1.1, whiteSpace: 'nowrap' }}>
+              {displayPrice} <span style={{ fontSize: '12px', fontWeight: '600', color: '#15803d' }}>credits</span>
+            </div>
           </div>
-          {addedToCart || isInCart(plan._id || plan.id || planId) ? (
-            <button
-              onClick={() => navigate('/cart')}
-              style={{
-                flex: 1.5, padding: '18px 24px', 
-                backgroundColor: '#6366f1', 
-                color: '#fff',
-                fontSize: '16px', fontWeight: '700', borderRadius: '16px', border: 'none',
-                cursor: 'pointer', 
-                display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '10px',
-                boxShadow: '0 6px 20px rgba(99,102,241,0.4)',
-                transition: 'all 0.2s'
-              }}
-            >
-              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
-                <circle cx="9" cy="21" r="1" />
-                <circle cx="20" cy="21" r="1" />
-                <path d="M1 1h4l2.68 13.39a2 2 0 002 1.61h9.72a2 2 0 002-1.61L23 6H6" strokeLinecap="round" strokeLinejoin="round" />
-              </svg>
-              Go to Cart {cartCount > 0 && `(${cartCount})`}
-            </button>
-          ) : (
-            <button
-              onClick={handleAddToCart}
-              style={{
-                flex: 1.5, padding: '18px 24px', 
-                backgroundColor: '#28a745', 
-                color: '#fff',
-                fontSize: '16px', fontWeight: '700', borderRadius: '16px', border: 'none',
-                cursor: 'pointer', 
-                display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '10px',
-                boxShadow: '0 6px 20px rgba(40,167,69,0.4)',
-                transition: 'all 0.2s'
-              }}
-            >
-              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
-                <circle cx="9" cy="21" r="1" />
-                <circle cx="20" cy="21" r="1" />
-                <path d="M1 1h4l2.68 13.39a2 2 0 002 1.61h9.72a2 2 0 002-1.61L23 6H6" strokeLinecap="round" strokeLinejoin="round" />
-              </svg>
-              Add to Cart
-            </button>
-          )}
+
+          <button
+            type="button"
+            className="plan-bar-btn plan-bar-chat"
+            onClick={handleOpenChat}
+            title="Chat with us about this plan"
+          >
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2z" />
+            </svg>
+            Chat Now
+          </button>
+
+          <button
+            type="button"
+            className="plan-bar-btn plan-bar-book"
+            onClick={alreadyInCart ? () => navigate('/cart') : handleAddToCart}
+          >
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" aria-hidden="true">
+              <circle cx="9" cy="21" r="1" />
+              <circle cx="20" cy="21" r="1" />
+              <path d="M1 1h4l2.68 13.39a2 2 0 002 1.61h9.72a2 2 0 002-1.61L23 6H6" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+            Book Now
+          </button>
         </div>
       </div>
 
       <style>{`
         @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
-        .wa-inquiry-btn:hover { background-color: #f0fdf4 !important; border-color: #25d366 !important; }
-        .wa-inquiry-btn:active { transform: scale(0.98); }
+
+        /* Talk to Our Team CTA */
+        .plan-cta-primary {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          gap: 9px;
+          width: 100%;
+          max-width: 340px;
+          min-height: 52px;
+          padding: 0 24px;
+          border: none;
+          border-radius: 16px;
+          background: #fff;
+          color: #4338ca;
+          font-size: 15px;
+          font-weight: 800;
+          cursor: pointer;
+          box-shadow: 0 8px 22px rgba(15,23,42,0.18);
+          transition: transform 0.2s, box-shadow 0.2s;
+        }
+        .plan-cta-primary:hover { transform: translateY(-1px); box-shadow: 0 10px 26px rgba(15,23,42,0.24); }
+        .plan-cta-primary:active { transform: scale(0.98); }
+        .plan-cta-wa {
+          margin-top: 14px;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          gap: 7px;
+          padding: 10px 18px;
+          border-radius: 12px;
+          border: 1px solid rgba(255,255,255,0.4);
+          background: rgba(255,255,255,0.1);
+          color: #fff;
+          font-size: 13px;
+          font-weight: 600;
+          cursor: pointer;
+          transition: background 0.2s;
+        }
+        .plan-cta-wa:hover { background: rgba(255,255,255,0.18); }
+
+        /* How It Works */
+        .how-it-works { position: relative; display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+        .how-it-works-line {
+          position: absolute; top: 26px; left: 12%; right: 12%; height: 2px;
+          background: linear-gradient(90deg, #c7d2fe, #a5b4fc, #c7d2fe); z-index: 0;
+        }
+        .how-step { position: relative; z-index: 1; text-align: center; padding: 0 4px; }
+        .how-step-icon {
+          position: relative; width: 52px; height: 52px; margin: 0 auto 12px;
+          border-radius: 16px; background: linear-gradient(135deg, #eef2ff, #e0e7ff); color: #4f46e5;
+          display: flex; align-items: center; justify-content: center;
+          border: 2px solid #fff; box-shadow: 0 4px 12px rgba(79,70,229,0.16);
+        }
+        .how-step-number {
+          position: absolute; top: -6px; right: -6px; width: 20px; height: 20px; border-radius: 50%;
+          background: #4f46e5; color: #fff; font-size: 11px; font-weight: 700;
+          display: flex; align-items: center; justify-content: center;
+        }
+        .how-step h3 { font-size: 14px; font-weight: 700; color: #1a1a2e; margin: 0 0 6px; line-height: 1.35; }
+        .how-step p { font-size: 12.5px; color: #64748b; line-height: 1.5; margin: 0; }
+
+        /* Work Samples carousel */
+        .plan-sample-arrow {
+          position: absolute; top: 50%; transform: translateY(-50%);
+          width: 40px; height: 40px; border-radius: 50%; border: none; cursor: pointer;
+          background: rgba(255,255,255,0.95); box-shadow: 0 4px 16px rgba(0,0,0,0.2);
+          display: flex; align-items: center; justify-content: center;
+        }
+        .plan-sample-arrow-left { left: 12px; }
+        .plan-sample-arrow-right { right: 12px; }
+
+        /* Fixed action bar sits above the 64px app bottom nav */
+        .plan-sticky-bar {
+          position: fixed; left: 0; right: 0;
+          bottom: calc(64px + env(safe-area-inset-bottom));
+          z-index: 100; padding: 12px 16px;
+          background: rgba(255,255,255,0.98);
+          backdrop-filter: blur(16px);
+          -webkit-backdrop-filter: blur(16px);
+          border-top: 1px solid rgba(15,23,42,0.08);
+          box-shadow: 0 -8px 28px rgba(15,23,42,0.12);
+        }
+        .plan-sticky-inner { max-width: 680px; margin: 0 auto; display: flex; align-items: center; gap: 10px; }
+        .plan-bar-price { flex-shrink: 0; padding-right: 4px; }
+        .plan-bar-btn {
+          display: flex; align-items: center; justify-content: center; gap: 8px;
+          min-height: 52px; padding: 0 18px; border-radius: 16px;
+          font-size: 15px; font-weight: 700; cursor: pointer; transition: transform 0.15s, box-shadow 0.2s;
+        }
+        .plan-bar-btn:active { transform: scale(0.98); }
+        .plan-bar-chat { flex: 0 0 auto; background: #eef2ff; color: #4338ca; border: 1px solid #c7d2fe; }
+        .plan-bar-book {
+          flex: 1; min-width: 0; border: none; color: #fff;
+          background: linear-gradient(135deg, #22c55e, #16a34a);
+          box-shadow: 0 6px 18px rgba(22,163,74,0.3);
+        }
+
+        @media (max-width: 640px) {
+          .how-it-works { grid-template-columns: 1fr; gap: 18px; }
+          .how-it-works-line { display: none; }
+          .how-step { display: flex; align-items: flex-start; gap: 14px; text-align: left; padding: 0; }
+          .how-step-icon { margin: 0; flex-shrink: 0; }
+          .how-step h3 { margin-bottom: 4px; }
+        }
+        @media (max-width: 420px) {
+          .plan-bar-price { display: none; }
+          .plan-bar-btn { font-size: 14px; padding: 0 14px; }
+          .plan-bar-chat { flex: 1; }
+        }
         
         /* Rich Text Description Styling */
         .plan-description {

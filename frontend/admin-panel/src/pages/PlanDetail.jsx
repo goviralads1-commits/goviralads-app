@@ -5,6 +5,13 @@ import api from '../services/api';
 import ReactQuill from 'react-quill';
 import 'react-quill/dist/quill.snow.css';
 
+// Plan content lists are edited as one item per line; blank lines are ignored.
+const parsePlanList = (value) => String(value || '')
+  .split('\n')
+  .map(item => item.trim())
+  .filter(Boolean)
+  .slice(0, 30);
+
 const PlanDetail = () => {
   const { planId } = useParams();
   const navigate = useNavigate();
@@ -48,6 +55,9 @@ const PlanDetail = () => {
     countdownEndDate: '',
     // WORKING-DAY DEADLINE SYSTEM: plan Delivery Time (working days)
     deliveryDuration: '',
+    planIncludedText: '',
+    planExcludedText: '',
+    planRevisions: '',
     // Default copied only to newly-created Tasks; existing Tasks stay unchanged.
     allowAssignedMilestoneEdit: false,
     // Section assignments
@@ -122,6 +132,9 @@ const PlanDetail = () => {
         countdownEndDate: planData.countdownEndDate ? planData.countdownEndDate.split('T')[0] : '',
         // WORKING-DAY DEADLINE SYSTEM: plan Delivery Time (working days)
         deliveryDuration: planData.deliveryDuration ?? '',
+        planIncludedText: (planData.planIncluded || []).join('\n'),
+        planExcludedText: (planData.planExcluded || []).join('\n'),
+        planRevisions: planData.planRevisions ?? '',
         // Default copied only to new Tasks created from this Plan.
         allowAssignedMilestoneEdit: planData.allowAssignedMilestoneEdit === true,
         // Section assignments
@@ -318,6 +331,11 @@ const PlanDetail = () => {
       setTimeout(() => setToast(null), 3000);
       return;
     }
+    if (formData.planRevisions !== '' && (!Number.isInteger(Number(formData.planRevisions)) || Number(formData.planRevisions) < 0)) {
+      setToast({ type: 'error', message: 'Revisions must be a whole number of zero or more' });
+      setTimeout(() => setToast(null), 3000);
+      return;
+    }
 
     setSaving(true);
     try {
@@ -341,6 +359,9 @@ const PlanDetail = () => {
         // WORKING-DAY DEADLINE SYSTEM: Delivery Time — positive whole working
         // days, or null to clear (backend validates and normalizes)
         deliveryDuration: formData.deliveryDuration === '' ? null : Number(formData.deliveryDuration),
+        planIncluded: parsePlanList(formData.planIncludedText),
+        planExcluded: parsePlanList(formData.planExcludedText),
+        planRevisions: formData.planRevisions === '' ? null : Number(formData.planRevisions),
         // This is a Plan default only. Existing Task overrides are never edited.
         allowAssignedMilestoneEdit: formData.allowAssignedMilestoneEdit === true,
         // Section assignments
@@ -709,6 +730,54 @@ const PlanDetail = () => {
                 <span style={{ position: 'absolute', right: '14px', top: '50%', transform: 'translateY(-50%)', fontSize: '13px', fontWeight: '600', color: '#64748b', whiteSpace: 'nowrap', pointerEvents: 'none', userSelect: 'none' }}>Working Days</span>
               </div>
               <p style={{ fontSize: '12px', color: '#94a3b8', margin: '6px 0 0' }}>Deadlines for purchased tasks are auto-calculated using the office's configured working days (Mon–Fri by default; holidays always skipped), landing at 6:00 PM on the last working day. Leave empty for no automatic deadline.</p>
+            </div>
+
+            {/* PLAN CONTENT: client-facing Included / Excluded / Revisions */}
+            <div style={{ gridColumn: '1 / -1', padding: '18px', backgroundColor: '#f8fafc', borderRadius: '14px', border: '1px solid #e2e8f0' }}>
+              <h4 style={{ fontSize: '15px', fontWeight: '700', color: '#0f172a', margin: '0 0 4px' }}>Plan Content & Revisions</h4>
+              <p style={{ fontSize: '12px', color: '#64748b', margin: '0 0 16px', lineHeight: 1.5 }}>Shown on the client Plan View. Leave any field empty to hide that section — no default values are shown to clients.</p>
+
+              <div style={{ display: 'grid', gap: '14px' }}>
+                <div>
+                  <label style={{ display: 'block', fontSize: '13px', fontWeight: '600', color: '#0f172a', marginBottom: '6px' }}>Included</label>
+                  <textarea
+                    value={formData.planIncludedText}
+                    onChange={(e) => handleInputChange('planIncludedText', e.target.value)}
+                    placeholder={'One item per line, e.g.\nDedicated account manager\nMonthly performance report'}
+                    rows={4}
+                    style={{ width: '100%', boxSizing: 'border-box', padding: '12px 14px', fontSize: '14px', border: '2px solid #e2e8f0', borderRadius: '12px', outline: 'none', resize: 'vertical', backgroundColor: '#fff' }}
+                  />
+                </div>
+                <div>
+                  <label style={{ display: 'block', fontSize: '13px', fontWeight: '600', color: '#0f172a', marginBottom: '6px' }}>Excluded</label>
+                  <textarea
+                    value={formData.planExcludedText}
+                    onChange={(e) => handleInputChange('planExcludedText', e.target.value)}
+                    placeholder={'One item per line, e.g.\nPaid ad spend\nThird-party tools'}
+                    rows={4}
+                    style={{ width: '100%', boxSizing: 'border-box', padding: '12px 14px', fontSize: '14px', border: '2px solid #e2e8f0', borderRadius: '12px', outline: 'none', resize: 'vertical', backgroundColor: '#fff' }}
+                  />
+                </div>
+                <div>
+                  <label style={{ display: 'block', fontSize: '13px', fontWeight: '600', color: '#0f172a', marginBottom: '6px' }}>Revisions</label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="1"
+                    inputMode="numeric"
+                    value={formData.planRevisions}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      if (v === '' || (Number.isInteger(Number(v)) && Number(v) >= 0)) {
+                        handleInputChange('planRevisions', v);
+                      }
+                    }}
+                    placeholder="e.g. 2"
+                    style={{ width: '100%', boxSizing: 'border-box', padding: '12px 16px', fontSize: '15px', border: '2px solid #e2e8f0', borderRadius: '12px', outline: 'none', backgroundColor: '#fff' }}
+                  />
+                  <p style={{ fontSize: '12px', color: '#94a3b8', margin: '6px 0 0' }}>Number of revisions included in this plan. Leave empty to hide.</p>
+                </div>
+              </div>
             </div>
 
             {/* Assigned-user milestone policy — a Plan default copied only to

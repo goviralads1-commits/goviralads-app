@@ -7,6 +7,13 @@ import 'react-quill/dist/quill.snow.css';
 import DOMPurify from 'dompurify';
 import MediaUploader from '../components/MediaUploader';
 
+// Plan content lists are edited as one item per line; blank lines are ignored.
+const parsePlanList = (value) => String(value || '')
+  .split('\n')
+  .map(item => item.trim())
+  .filter(Boolean)
+  .slice(0, 30);
+
 // Helper: Extract video thumbnail URL
 const getVideoThumbnail = (url) => {
   if (!url) return null;
@@ -82,6 +89,9 @@ const Plans = () => {
     progressTarget: 100,
     quantity: '',
     deliveryDuration: '',
+    planIncludedText: '',
+    planExcludedText: '',
+    planRevisions: '',
     allowAssignedMilestoneEdit: false,
     showQuantityToClient: true,
     showCreditsToClient: true,
@@ -166,6 +176,7 @@ const Plans = () => {
       title: '', description: '', creditCost: '', offerPrice: '', originalPrice: '',
       categoryId: '', progressTarget: 100, quantity: '', deliveryDuration: '', allowAssignedMilestoneEdit: false, showQuantityToClient: true,
       showCreditsToClient: true, isActivePlan: true, publicNotes: '', planMedia: [],
+      planIncludedText: '', planExcludedText: '', planRevisions: '',
       isFeatured: false, isPopular: false, isNew: false, visibility: 'PUBLIC', allowedClients: [],
       requireClientContent: false,
       requireLink: false,
@@ -200,6 +211,11 @@ const Plans = () => {
       setTimeout(() => setToast(null), 3000);
       return;
     }
+    if (formData.planRevisions !== '' && (!Number.isInteger(Number(formData.planRevisions)) || Number(formData.planRevisions) < 0)) {
+      setToast({ type: 'error', message: 'Revisions must be a whole number of zero or more' });
+      setTimeout(() => setToast(null), 3000);
+      return;
+    }
 
     setCreating(true);
     try {
@@ -215,6 +231,9 @@ const Plans = () => {
         categoryId: formData.categoryId || null,
         quantity: formData.quantity ? Number(formData.quantity) : undefined,
         deliveryDuration: formData.deliveryDuration === '' ? null : Number(formData.deliveryDuration),
+        planIncluded: parsePlanList(formData.planIncludedText),
+        planExcluded: parsePlanList(formData.planExcludedText),
+        planRevisions: formData.planRevisions === '' ? null : Number(formData.planRevisions),
         allowAssignedMilestoneEdit: formData.allowAssignedMilestoneEdit === true,
         showQuantityToClient: formData.showQuantityToClient,
         showCreditsToClient: formData.showCreditsToClient,
@@ -938,6 +957,54 @@ const Plans = () => {
                   <span style={{ position: 'absolute', right: '14px', top: '50%', transform: 'translateY(-50%)', fontSize: '13px', fontWeight: '600', color: '#64748b', whiteSpace: 'nowrap', pointerEvents: 'none', userSelect: 'none' }}>Working Days</span>
                 </div>
                 <p style={{ fontSize: '12px', color: '#94a3b8', margin: '6px 0 0' }}>Deadlines for purchased tasks are auto-calculated using the office's configured working days (Mon–Fri by default; holidays always skipped), landing at 6:00 PM on the last working day. Leave empty for no automatic deadline.</p>
+              </div>
+
+              {/* PLAN CONTENT: client-facing Included / Excluded / Revisions */}
+              <div style={{ marginBottom: '20px', padding: '18px', backgroundColor: '#f8fafc', borderRadius: '14px', border: '1px solid #e2e8f0' }}>
+                <h4 style={{ fontSize: '15px', fontWeight: '700', color: '#0f172a', margin: '0 0 4px' }}>Plan Content & Revisions</h4>
+                <p style={{ fontSize: '12px', color: '#64748b', margin: '0 0 16px', lineHeight: 1.5 }}>Shown on the client Plan View. Leave any field empty to hide that section — no default values are shown to clients.</p>
+
+                <div style={{ display: 'grid', gap: '14px' }}>
+                  <div>
+                    <label style={{ display: 'block', fontSize: '13px', fontWeight: '600', color: '#0f172a', marginBottom: '6px' }}>Included</label>
+                    <textarea
+                      value={formData.planIncludedText}
+                      onChange={(e) => handleInputChange('planIncludedText', e.target.value)}
+                      placeholder={'One item per line, e.g.\nDedicated account manager\nMonthly performance report'}
+                      rows={4}
+                      style={{ width: '100%', boxSizing: 'border-box', padding: '12px 14px', fontSize: '14px', border: '2px solid #e2e8f0', borderRadius: '12px', outline: 'none', resize: 'vertical', backgroundColor: '#fff' }}
+                    />
+                  </div>
+                  <div>
+                    <label style={{ display: 'block', fontSize: '13px', fontWeight: '600', color: '#0f172a', marginBottom: '6px' }}>Excluded</label>
+                    <textarea
+                      value={formData.planExcludedText}
+                      onChange={(e) => handleInputChange('planExcludedText', e.target.value)}
+                      placeholder={'One item per line, e.g.\nPaid ad spend\nThird-party tools'}
+                      rows={4}
+                      style={{ width: '100%', boxSizing: 'border-box', padding: '12px 14px', fontSize: '14px', border: '2px solid #e2e8f0', borderRadius: '12px', outline: 'none', resize: 'vertical', backgroundColor: '#fff' }}
+                    />
+                  </div>
+                  <div>
+                    <label style={{ display: 'block', fontSize: '13px', fontWeight: '600', color: '#0f172a', marginBottom: '6px' }}>Revisions</label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="1"
+                      inputMode="numeric"
+                      value={formData.planRevisions}
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        if (v === '' || (Number.isInteger(Number(v)) && Number(v) >= 0)) {
+                          handleInputChange('planRevisions', v);
+                        }
+                      }}
+                      placeholder="e.g. 2"
+                      style={{ width: '100%', boxSizing: 'border-box', padding: '12px 16px', fontSize: '15px', border: '2px solid #e2e8f0', borderRadius: '12px', outline: 'none', backgroundColor: '#fff' }}
+                    />
+                    <p style={{ fontSize: '12px', color: '#94a3b8', margin: '6px 0 0' }}>Number of revisions included in this plan. Leave empty to hide.</p>
+                  </div>
+                </div>
               </div>
 
               {/* Visibility Controls */}

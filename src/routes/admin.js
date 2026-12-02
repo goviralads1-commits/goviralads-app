@@ -1489,6 +1489,10 @@ router.get('/tasks/:taskId', async (req, res) => {
         } : null,
         // WORKING-DAY DEADLINE SYSTEM: plan delivery duration (null for legacy plans)
         deliveryDuration: task.deliveryDuration ?? null,
+        // PLAN CONTENT: admin-configured scope and revision commitment
+        planIncluded: task.planIncluded || [],
+        planExcluded: task.planExcluded || [],
+        planRevisions: task.planRevisions ?? null,
       }
     });
   } catch (err) {
@@ -1672,6 +1676,32 @@ router.patch('/tasks/:taskId', async (req, res) => {
         }
         updates.deliveryDuration = dd;
         updates.deliveryDurationUnit = 'WORKING_DAYS';
+      }
+    }
+
+    // PLAN CONTENT: normalize the optional Included/Excluded lists and the
+    // revision count. Clearing a field is always allowed (legacy-safe).
+    if (updates.planIncluded !== undefined) {
+      if (!Array.isArray(updates.planIncluded)) {
+        return res.status(400).json({ error: 'VALIDATION FAILED: Included must be a list of items.' });
+      }
+      updates.planIncluded = updates.planIncluded.map(item => String(item || '').trim()).filter(Boolean).slice(0, 30);
+    }
+    if (updates.planExcluded !== undefined) {
+      if (!Array.isArray(updates.planExcluded)) {
+        return res.status(400).json({ error: 'VALIDATION FAILED: Excluded must be a list of items.' });
+      }
+      updates.planExcluded = updates.planExcluded.map(item => String(item || '').trim()).filter(Boolean).slice(0, 30);
+    }
+    if (updates.planRevisions !== undefined) {
+      if (updates.planRevisions === null || updates.planRevisions === '') {
+        updates.planRevisions = null;
+      } else {
+        const rev = Number(updates.planRevisions);
+        if (!Number.isInteger(rev) || rev < 0) {
+          return res.status(400).json({ error: 'VALIDATION FAILED: Revisions must be a whole number of zero or more.' });
+        }
+        updates.planRevisions = rev;
       }
     }
 
@@ -2543,7 +2573,11 @@ router.post('/tasks/assign', async (req, res) => {
       // Plan default copied only to newly created task instances.
       allowAssignedMilestoneEdit,
       // WORKING-DAY DEADLINE SYSTEM: plan Delivery Time (working days)
-      deliveryDuration
+      deliveryDuration,
+      // PLAN CONTENT: client-facing scope and revision commitment
+      planIncluded,
+      planExcluded,
+      planRevisions
     } = payload;
 
     // --- HARD BRANCH: PLAN (PRODUCT LISTING) ---
@@ -2598,6 +2632,23 @@ router.post('/tasks/assign', async (req, res) => {
         }
       }
 
+      // 2f. Validate the optional plan content lists and revision count. These
+      // are informational only, never purchase commitments; empty stays empty
+      // so existing plans keep working without invented values.
+      const normalizePlanItems = (value) => (Array.isArray(value) ? value : [])
+        .map(item => String(item || '').trim())
+        .filter(Boolean)
+        .slice(0, 30);
+      const planIncludedItems = normalizePlanItems(planIncluded);
+      const planExcludedItems = normalizePlanItems(planExcluded);
+      let planRevisionCount = null;
+      if (planRevisions !== undefined && planRevisions !== null && planRevisions !== '') {
+        planRevisionCount = Number(planRevisions);
+        if (!Number.isInteger(planRevisionCount) || planRevisionCount < 0) {
+          return res.status(400).json({ error: 'PLAN VALIDATION FAILED: Revisions must be a whole number of zero or more.' });
+        }
+      }
+
       // 3. Create Plan
       const plan = await Task.create({
         clientId: null,
@@ -2646,7 +2697,11 @@ router.post('/tasks/assign', async (req, res) => {
         ...(defaultCostBreakdown ? { defaultCostBreakdown } : {}),
         // WORKING-DAY DEADLINE SYSTEM: plan delivery duration (null = legacy, no auto deadline)
         deliveryDuration: planDeliveryDuration,
-        deliveryDurationUnit: 'WORKING_DAYS'
+        deliveryDurationUnit: 'WORKING_DAYS',
+        // PLAN CONTENT: admin-entered scope and revision commitment (empty by default)
+        planIncluded: planIncludedItems,
+        planExcluded: planExcludedItems,
+        planRevisions: planRevisionCount
       });
 
       console.log('[FORENSIC] ========== PLAN CREATED ==========');

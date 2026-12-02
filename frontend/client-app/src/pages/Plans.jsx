@@ -6,6 +6,7 @@ import DOMPurify from 'dompurify';
 import { useCart } from '../context/CartContext';
 import { isAuthenticated } from '../services/authService';
 import { readCache, cachedFetch } from '../services/smartCache';
+import { prefetchPlan } from '../services/planCache';
 import { buildPlanInquiryLink } from '../utils/whatsappInquiry';
 import PlanChatModal from '../components/PlanChatModal';
 
@@ -185,6 +186,22 @@ const Plans = () => {
     setLoading(true);
     fetchData();
   }, [fetchData]);
+
+  // Warm the Plan View for the first few cards while the browser is idle, so the
+  // first tap opens instantly. Intent prefetching (hover/touch below) covers the
+  // rest. Uses the existing SWR cache and never downloads full media.
+  useEffect(() => {
+    if (loading || !plans.length) return;
+    const warm = () => {
+      plans.slice(0, 3).forEach((p) => prefetchPlan(p.id || p._id));
+    };
+    if (typeof window.requestIdleCallback === 'function') {
+      const idleId = window.requestIdleCallback(warm, { timeout: 2500 });
+      return () => window.cancelIdleCallback?.(idleId);
+    }
+    const timer = setTimeout(warm, 1200);
+    return () => clearTimeout(timer);
+  }, [loading, plans]);
 
   // Restore scroll position after plans load (from back navigation)
   const scrollRestored = useRef(false);
@@ -638,6 +655,7 @@ const Plans = () => {
                     border: '1px solid rgba(0,0,0,0.06)'
                   }}
                   onMouseEnter={(e) => { 
+                    prefetchPlan(plan.id || plan._id);
                     e.currentTarget.style.transform = 'translateY(-8px)';
                     e.currentTarget.style.boxShadow = '0 24px 48px rgba(0,0,0,0.15)';
                   }}
@@ -645,6 +663,7 @@ const Plans = () => {
                     e.currentTarget.style.transform = 'translateY(0)';
                     e.currentTarget.style.boxShadow = '0 2px 16px rgba(0,0,0,0.08)';
                   }}
+                  onPointerDown={() => prefetchPlan(plan.id || plan._id)}
                 >  
                   {/* Image Section - 1:1 Aspect Ratio */}
                   <div style={{ 
