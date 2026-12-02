@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import api from '../services/api';
 
 /**
@@ -16,6 +16,10 @@ const PlanChatModal = ({
   plan,
   open,
   onClose,
+  // Bumped by the host on every "Chat Now" click. Re-requesting the plan whose
+  // chat is already minimized re-surfaces that conversation in place instead of
+  // leaving the floating bar behind (and never mounts a second modal).
+  openNonce = 0,
   // Clearance for the minimized bar. Defaults to sitting just above the 64px
   // mobile bottom nav; Plan View passes extra room for its sticky action bar.
   minimizedBottomOffset = 'calc(76px + env(safe-area-inset-bottom))',
@@ -24,6 +28,9 @@ const PlanChatModal = ({
   const planTitle = plan?.title || 'this plan';
 
   const [inquiry, setInquiry] = useState(null);
+  // Which plan the loaded `inquiry` belongs to. A conversation is only rendered
+  // for its own plan, so Plan A's messages can never appear under Plan B.
+  const [inquiryPlanId, setInquiryPlanId] = useState(null);
   const [loading, setLoading] = useState(false);
   const [sending, setSending] = useState(false);
   const [text, setText] = useState('');
@@ -34,61 +41,138 @@ const PlanChatModal = ({
   const [maximized, setMaximized] = useState(false);
   const scrollRef = useRef(null);
   const inputRef = useRef(null);
-  // Screen position to restore after the minimized bar is clicked.
-  const savedScrollRef = useRef(0);
-  const restoreScrollRef = useRef(false);
+  // One session per plan (draft, sheet size, scroll offset), keyed by planId.
+  // A minimized chat only ever belongs to its own plan and cannot block another.
+  const sessionsRef = useRef(new Map());
+  // The plan currently rendered in the sheet.
+  const activePlanRef = useRef(planId || null);
+  // Offset waiting to be re-applied once the owning plan's messages are rendered.
+  const pendingScrollRef = useRef(null);
+  // Last "Chat Now" request handled, so a plan switch is not mistaken for a
+  // second request for the same plan.
+  const lastNonceRef = useRef(0);
   // Mirror of `inquiry` for the poll callback. Reading it through a ref keeps
   // `loadConversation` stable so the 8s interval is not torn down and recreated
   // on every message update (which reset the timer and caused needless churn).
   const inquiryRef = useRef(null);
   useEffect(() => { inquiryRef.current = inquiry; }, [inquiry]);
 
-  // A fresh open always starts as the normal sheet.
+  const rememberSession = useCallback((id, patch) => {
+    if (!id) return;
+    sessionsRef.current.set(id, { ...(sessionsRef.current.get(id) || {}), ...patch });
+  }, []);
+
+  // Switching plans saves the outgoing session and restores the incoming one.
+  // The selected plan always gets a visible sheet, so a minimized Plan A can
+  // never swallow (or show its messages inside) a newly opened Plan B.
+  useEffect(() => {
+    if (!planId || activePlanRef.current === planId) return;
+
+    const previousPlanId = activePlanRef.current;
+    if (previousPlanId) {
+      // While minimized (or closed) the sheet is not laid out, so its live
+      // scrollTop is not trustworthy - keep the offset saved with the session.
+      const liveScroll = scrollRef.current?.scrollTop;
+      rememberSession(previousPlanId, {
+        text,
+        maximized,
+        scrollTop: (minimized || liveScroll == null)
+          ? (sessionsRef.current.get(previousPlanId)?.scrollTop || 0)
+          : liveScroll,
+      });
+    }
+    activePlanRef.current = planId;
+    // This switch has already surfaced the incoming plan's sheet.
+    lastNonceRef.current = openNonce;
+
+    const saved = sessionsRef.current.get(planId);
+    // Drop the previous plan's conversation until this plan's own load lands.
+    setInquiry(null);
+    setInquiryPlanId(null);
+    setError('');
+    setText(saved?.text || '');
+    setMaximized(Boolean(saved?.maximized));
+    setMinimized(false);
+    pendingScrollRef.current = saved ? { planId, scrollTop: saved.scrollTop || 0 } : null;
+    // text/maximized above intentionally describe the plan being left behind.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [planId]);
+
+  // Close is its own action: it ends the session but keeps this plan's draft and
+  // scroll in `sessionsRef`, so reopening the same plan resumes where it left off.
+  const handleClose = () => {
+    rememberSession(planId, {
+      text,
+      maximized,
+      scrollTop: scrollRef.current?.scrollTop
+        ?? sessionsRef.current.get(planId)?.scrollTop
+        ?? 0,
+    });
+    onClose();
+  };
+
+  // Closing resets only the presentation. The plan's session stays in
+  // `sessionsRef`, so its draft and scroll survive until it is opened again.
   useEffect(() => {
     if (!open) {
       setMinimized(false);
       setMaximized(false);
+      pendingScrollRef.current = null;
     }
   }, [open]);
 
-  // Restore the exact conversation scroll offset before the browser paints the
-  // sheet again, so finding the previous message never jumps.
-  useLayoutEffect(() => {
-    if (minimized || !restoreScrollRef.current) return;
-    restoreScrollRef.current = false;
-    if (scrollRef.current) scrollRef.current.scrollTop = savedScrollRef.current;
-  }, [minimized]);
-
   const handleMinimize = () => {
-    savedScrollRef.current = scrollRef.current?.scrollTop || 0;
+    rememberSession(planId, {
+      text,
+      maximized,
+      scrollTop: scrollRef.current?.scrollTop || 0,
+    });
     setMinimized(true);
   };
 
   const handleRestore = () => {
-    restoreScrollRef.current = true;
+    const saved = sessionsRef.current.get(planId);
+    pendingScrollRef.current = { planId, scrollTop: saved?.scrollTop || 0 };
     setMinimized(false);
   };
 
   const loadConversation = useCallback(async () => {
     if (!planId) return;
+    const requestedPlanId = planId;
     try {
-      const res = await api.get(`/client/plan-inquiries/${planId}`);
+      const res = await api.get(`/client/plan-inquiries/${requestedPlanId}`);
+      // Ignore a response that lands after the user switched plans.
+      if (activePlanRef.current !== requestedPlanId) return;
       setInquiry(res.data?.inquiry || null);
+      setInquiryPlanId(requestedPlanId);
     } catch (err) {
+      if (activePlanRef.current !== requestedPlanId) return;
       // A failed poll should not disrupt an ongoing conversation.
       if (!inquiryRef.current) setError('Could not load the conversation. Please try again.');
     }
   }, [planId]);
 
-  // Initial load when the modal opens.
+  // Initial load when the modal opens (and whenever the plan changes).
   useEffect(() => {
     if (!open) return;
+    const requestedPlanId = planId;
     setLoading(true);
     setError('');
-    api.get(`/client/plan-inquiries/${planId}`)
-      .then((res) => setInquiry(res.data?.inquiry || null))
-      .catch(() => setError('Could not load the conversation. Please try again.'))
-      .finally(() => setLoading(false));
+    api.get(`/client/plan-inquiries/${requestedPlanId}`)
+      .then((res) => {
+        if (activePlanRef.current !== requestedPlanId) return;
+        setInquiry(res.data?.inquiry || null);
+        setInquiryPlanId(requestedPlanId);
+      })
+      .catch(() => {
+        if (activePlanRef.current !== requestedPlanId) return;
+        setError('Could not load the conversation. Please try again.');
+        // Nothing to position against, so do not hold future auto-scroll back.
+        pendingScrollRef.current = null;
+      })
+      .finally(() => {
+        if (activePlanRef.current === requestedPlanId) setLoading(false);
+      });
   }, [open, planId]);
 
   // Poll for admin replies while open (light 8s interval).
@@ -98,12 +182,24 @@ const PlanChatModal = ({
     return () => clearInterval(timer);
   }, [open, loadConversation]);
 
-  // Keep the newest message in view.
+  // Keep the newest message in view, unless a saved offset is about to be
+  // restored for this plan.
   useEffect(() => {
+    if (pendingScrollRef.current) return;
     if (scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
   }, [inquiry, loading]);
+
+  // Restore the saved offset once this plan's own messages are in the sheet.
+  // While minimized the sheet is display:none, so the offset waits for restore.
+  useEffect(() => {
+    const pending = pendingScrollRef.current;
+    if (!pending || pending.planId !== planId) return;
+    if (minimized || loading || inquiryPlanId !== planId) return;
+    pendingScrollRef.current = null;
+    if (scrollRef.current) scrollRef.current.scrollTop = pending.scrollTop;
+  }, [planId, minimized, loading, inquiryPlanId, inquiry]);
 
   useEffect(() => {
     if (open && inputRef.current) {
@@ -113,13 +209,28 @@ const PlanChatModal = ({
     return undefined;
   }, [open]);
 
+  // Clicking "Chat Now" again for the plan already on screen restores its
+  // minimized conversation. A click for a different plan is handled by the
+  // plan-switch effect above (which consumes the nonce), so the paths never overlap.
+  useEffect(() => {
+    if (!openNonce || openNonce === lastNonceRef.current) return;
+    lastNonceRef.current = openNonce;
+    if (!open || !planId || planId !== activePlanRef.current || !minimized) return;
+    handleRestore();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openNonce]);
+
   if (!open) return null;
 
-  const messages = inquiry?.messages || [];
+  // Only ever render the conversation that belongs to the plan on screen.
+  const messages = inquiryPlanId === planId ? (inquiry?.messages || []) : [];
 
   const handleSend = async () => {
     const message = text.trim();
     if (!message || sending) return;
+    // Pin the send to the plan it was typed for, even if the sheet is switched
+    // or closed while the request is in flight.
+    const sendPlanId = planId;
     setSending(true);
     setError('');
     // Optimistic echo so the client sees their message immediately.
@@ -131,14 +242,20 @@ const PlanChatModal = ({
     };
     setInquiry((prev) => ({
       id: prev?.id || null,
-      plan: prev?.plan || { id: planId, title: planTitle },
+      plan: prev?.plan || { id: sendPlanId, title: planTitle },
       messages: [...(prev?.messages || []), optimistic],
     }));
+    setInquiryPlanId(sendPlanId);
     setText('');
     try {
-      const res = await api.post('/client/plan-inquiries', { planId, message });
-      setInquiry(res.data?.inquiry || null);
+      const res = await api.post('/client/plan-inquiries', { planId: sendPlanId, message });
+      if (activePlanRef.current === sendPlanId) {
+        setInquiry(res.data?.inquiry || null);
+        setInquiryPlanId(sendPlanId);
+      }
     } catch (err) {
+      // Never roll back into another plan's sheet or overwrite its draft.
+      if (activePlanRef.current !== sendPlanId) return;
       setError(err.response?.data?.error || 'Failed to send message. Please try again.');
       // Roll back the optimistic message on failure.
       setInquiry((prev) => prev ? {
@@ -226,7 +343,7 @@ const PlanChatModal = ({
       {/* The sheet stays mounted while minimized (display: none) so the draft,
           scroll offset, polling and conversation are all preserved. */}
       <div
-        onClick={onClose}
+        onClick={handleClose}
         style={{
           position: 'fixed', inset: 0, backgroundColor: 'rgba(0,0,0,0.5)',
           zIndex: 2000, display: minimized ? 'none' : 'flex',
@@ -291,10 +408,11 @@ const PlanChatModal = ({
                 <path d="M5 12h14" />
               </svg>
             </button>
-            {/* Close — unchanged behavior: ends the chat session via onClose. */}
+            {/* Close ends the session via onClose; this plan's draft and scroll
+                stay in its session for a later reopen. */}
             <button
               type="button"
-              onClick={onClose}
+              onClick={handleClose}
               aria-label="Close chat"
               title="Close"
               style={headerIconBtn}

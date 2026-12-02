@@ -107,7 +107,9 @@ const Plans = () => {
   const handleOpenChat = (plan) => {
     const id = plan.id || plan._id;
     if (isAuthenticated()) {
-      setChatPlan({ id, title: plan.title });
+      // Reuse the single modal instance; bumping the nonce re-surfaces this
+      // plan's conversation when it is already minimized (no duplicate modal).
+      setChatPlan((prev) => ({ id, title: plan.title, openNonce: (prev?.openNonce || 0) + 1 }));
     } else {
       sessionStorage.setItem('plans_category', selectedCategory);
       sessionStorage.setItem('intendedUrl', `/plans/${id}?chat=1`);
@@ -737,36 +739,6 @@ const Plans = () => {
                       </div>
                     )}
                     
-                    {/* Discount Badge - Premium */}
-                    {hasDiscount && (
-                      <div style={{
-                        position: 'absolute', top: '12px', left: '12px',
-                        background: 'linear-gradient(135deg, #ef4444 0%, #dc2626 100%)', color: '#fff',
-                        padding: '6px 14px', borderRadius: '20px',
-                        fontSize: '11px', fontWeight: '700', letterSpacing: '0.02em',
-                        boxShadow: '0 4px 14px rgba(239,68,68,0.4)'
-                      }}>
-                        {discountPercent}% OFF
-                      </div>
-                    )}
-                    
-                    {/* Countdown Badge - Premium */}
-                    {countdown && (
-                      <div style={{
-                        position: 'absolute', top: '12px', right: '12px',
-                        background: 'linear-gradient(135deg, #f97316 0%, #ea580c 100%)', color: '#fff',
-                        padding: '6px 12px', borderRadius: '20px',
-                        fontSize: '10px', fontWeight: '700',
-                        display: 'flex', alignItems: 'center', gap: '4px',
-                        boxShadow: '0 4px 14px rgba(249,115,22,0.4)'
-                      }}>
-                        <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor">
-                          <path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10 10-4.5 10-10S17.5 2 12 2zm0 18c-4.4 0-8-3.6-8-8s3.6-8 8-8 8 3.6 8 8-3.6 8-8 8zm.5-13H11v6l5.2 3.2.8-1.3-4.5-2.7V7z"/>
-                        </svg>
-                        {countdown}
-                      </div>
-                    )}
-                    
                     {/* Media Dots */}
                     {mediaArray.length > 1 && viewMode === 'grid' && (
                       <div style={{ 
@@ -797,26 +769,58 @@ const Plans = () => {
                         ))}
                       </div>
                     )}
-                    
-                    {/* Category Badge - Premium */}
-                    {plan.categoryName && displayUrl && (
-                      <div style={{
-                        position: 'absolute', bottom: '12px', right: '12px',
-                        backgroundColor: 'rgba(255,255,255,0.95)', color: categoryColor,
-                        padding: '6px 12px', borderRadius: '20px',
-                        fontSize: '10px', fontWeight: '700',
-                        display: 'flex', alignItems: 'center', gap: '5px',
-                        boxShadow: '0 4px 12px rgba(0,0,0,0.15)',
-                        backdropFilter: 'blur(8px)'
-                      }}>
-                        {plan.categoryIcon && <span style={{ fontSize: '12px' }}>{plan.categoryIcon}</span>}
-                        {plan.categoryName}
-                      </div>
-                    )}
                   </MediaFrame>
 
                   {/* Content Section - Compact Typography */}
                   <div style={{ padding: viewMode === 'list' ? '16px' : '14px', flex: 1 }}>
+                    {/* Category, discount and countdown live beside the title,
+                        so the 16:9 thumbnail stays completely free of badges. */}
+                    {(plan.categoryName || hasDiscount || countdown) && (
+                      <div style={{
+                        display: 'flex', alignItems: 'center', flexWrap: 'wrap',
+                        gap: '6px', marginBottom: '8px'
+                      }}>
+                        {plan.categoryName && (
+                          <span style={{
+                            display: 'inline-flex', alignItems: 'center', gap: '4px',
+                            padding: '3px 9px', borderRadius: '999px',
+                            backgroundColor: '#f1f5f9', border: '1px solid #e2e8f0',
+                            color: categoryColor, fontSize: '10px', fontWeight: '700',
+                            letterSpacing: '0.02em', lineHeight: 1.5, maxWidth: '100%'
+                          }}>
+                            {plan.categoryIcon && <span style={{ fontSize: '11px' }}>{plan.categoryIcon}</span>}
+                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              {plan.categoryName}
+                            </span>
+                          </span>
+                        )}
+                        {hasDiscount && (
+                          <span style={{
+                            display: 'inline-flex', alignItems: 'center',
+                            padding: '3px 9px', borderRadius: '999px',
+                            background: 'linear-gradient(135deg, #ef4444 0%, #dc2626 100%)',
+                            color: '#fff', fontSize: '10px', fontWeight: '700',
+                            letterSpacing: '0.02em', lineHeight: 1.5
+                          }}>
+                            {discountPercent}% OFF
+                          </span>
+                        )}
+                        {countdown && (
+                          <span style={{
+                            display: 'inline-flex', alignItems: 'center', gap: '4px',
+                            padding: '3px 9px', borderRadius: '999px',
+                            backgroundColor: '#fff7ed', border: '1px solid #fed7aa',
+                            color: '#c2410c', fontSize: '10px', fontWeight: '700',
+                            letterSpacing: '0.02em', lineHeight: 1.5
+                          }}>
+                            <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                              <path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10 10-4.5 10-10S17.5 2 12 2zm0 18c-4.4 0-8-3.6-8-8s3.6-8 8-8 8 3.6 8 8-3.6 8-8 8zm.5-13H11v6l5.2 3.2.8-1.3-4.5-2.7V7z"/>
+                            </svg>
+                            {countdown}
+                          </span>
+                        )}
+                      </div>
+                    )}
                     <h3 style={{ 
                       fontSize: viewMode === 'list' ? '16px' : '15px', 
                       fontWeight: '600', 
@@ -1155,6 +1159,7 @@ const Plans = () => {
         plan={chatPlan}
         open={Boolean(chatPlan)}
         onClose={() => setChatPlan(null)}
+        openNonce={chatPlan?.openNonce || 0}
       />
     </div>
   );
