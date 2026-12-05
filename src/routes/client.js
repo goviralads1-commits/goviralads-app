@@ -36,7 +36,7 @@ const EarningsConfig = require('../models/EarningsConfig');
 const EarningsRedeemRequest = require('../models/EarningsRedeemRequest');
 const { computeCreditDelta } = require('../utils/transactionHelpers');
 const mediaStorage = require('../services/mediaStorageService');
-const { validateOrderInputs, orderContentFiles } = require('../utils/orderContent');
+const { orderContentFiles } = require('../utils/orderContent');
 // COMMISSION SETTLEMENT: shared completion settlement — the SAME calculation
 // and ledger writer as the admin completion paths. projectUserCommission is
 // the read-only pre-completion preview of that SAME calculation (display-only).
@@ -241,8 +241,9 @@ async function notifyAdminPlanCheckoutStarted(intent, clientId) {
       title: 'UPI Checkout Started – Plan Order',
       message: `Client: ${clientLabel} · Payable: ₹${claimed.amount} · Reference: ${claimed.reference} · Event status: UPI checkout started – payment NOT attempted yet. No order exists and no credits were deducted.`,
       notifyByPush: true,
-      // No Order exists yet, so this opens the order queue rather than one order.
-      pushUrl: '/orders',
+      // No Order exists yet, so this opens the Plan Requests queue in Wallet
+      // Management, where plan payment requests are reviewed.
+      pushUrl: '/wallet?tab=planRequests',
     });
   } catch (err) {
     console.error('[UPI CHECKOUT STARTED] Admin notification failed:', err.message);
@@ -250,10 +251,11 @@ async function notifyAdminPlanCheckoutStarted(intent, clientId) {
 }
 
 // Validates the cart and builds the exact order items the client is paying for.
-// This deliberately runs BEFORE a QR is issued, so a plan that went inactive (or
-// content the client did not provide) can never be paid for. It never touches the
-// wallet, the plans or any order — the wallet checkout keeps its own endpoint
-// and its own atomic deduction path untouched.
+// This deliberately runs BEFORE a QR is issued, so a plan that went inactive can
+// never be paid for. It never touches the wallet, the plans or any order — the
+// wallet checkout keeps its own endpoint and its own atomic deduction path
+// untouched. Plan purchases collect no content at checkout: the link, the
+// instructions and the files are collected in the Task View chat after approval.
 async function buildPlanPurchaseDraft(rawItems, clientId) {
   if (!Array.isArray(rawItems) || rawItems.length === 0) {
     return { error: 'items array is required', status: 400 };
@@ -288,8 +290,6 @@ async function buildPlanPurchaseDraft(rawItems, clientId) {
       if (!isTargeted) return { error: `You are not eligible for ${plan.title}`, status: 403 };
     }
   }
-
-  const validatedInputs = await validateOrderInputs(rawItems, clientId, mediaStorage.validateOrderAttachment);
 
   const orderItems = [];
   let totalPrice = 0;
@@ -332,7 +332,8 @@ async function buildPlanPurchaseDraft(rawItems, clientId) {
         commissionBaseAmount: plan.commissionBaseAmount || null,
         deliveryDuration: plan.deliveryDuration || null,
       },
-      inputs: validatedInputs[index] || [],
+      // Plan purchases start empty: content is collected in the Task View chat.
+      inputs: [],
     });
   });
 
@@ -836,8 +837,9 @@ const recordPaymentAttempt = async (req, res) => {
             relatedEntity: { entityType: ENTITY_TYPES.ORDER, entityId: order._id },
             notifyByEmail: true,
             notifyByPush: true,
-            // Admin push opens the order queue for this exact order.
-            pushUrl: `/orders?orderId=${order._id}`,
+            // Admin push opens Wallet Management -> Plan Requests on this exact
+            // plan payment request, never a recharge queue.
+            pushUrl: `/wallet?tab=planRequests&orderId=${order._id}`,
           });
         }
         // Preserve the existing client confirmation notification for orders.
@@ -972,8 +974,9 @@ const recordPaymentAttempt = async (req, res) => {
           },
           notifyByEmail: true,
           notifyByPush: true,
-          // Admin push opens the Recharge Requests queue, not a client page.
-          pushUrl: '/recharges',
+          // Admin push opens Wallet Management on its Recharge Requests tab, with
+          // this request id kept so the matching card is highlighted.
+          pushUrl: `/wallet?tab=rechargeRequests&requestId=${rechargeRequest._id}`,
         });
       }
     } catch (notifErr) {
@@ -5575,9 +5578,10 @@ router.post('/purchase-cart', async (req, res) => {
       }
     }
 
-    // 3b. Validate required client inputs (per-quantity)
-    const validatedInputs = await validateOrderInputs(items, clientId, mediaStorage.validateOrderAttachment);
-    items = items.map((item, index) => ({ ...item, inputs: validatedInputs[index] }));
+    // 3b. Plan purchases collect no content at checkout. The client shares the
+    // link, the instructions and the files in the Task View chat after approval,
+    // so checkout never blocks on missing content.
+    items = items.map(item => ({ ...item, inputs: [] }));
 
     // 4. Build order items and calculate total price
     const orderItems = [];
@@ -5638,10 +5642,14 @@ router.post('/purchase-cart', async (req, res) => {
     console.log('Order items count:', orderItems.length);
 
     // 5. DUPLICATE ORDER PROTECTION (before wallet deduction)
-    // Check if same client has a PENDING_APPROVAL order within last 30 seconds with same totalAmount
+    // Check if same client has a wallet-paid PENDING_APPROVAL order within the
+    // last 30 seconds with the same totalAmount. The payment method is part of
+    // the filter: a UPI order of the same amount is a different payment path and
+    // must not block a legitimate wallet checkout (it is never deducted twice).
     const thirtySecondsAgo = new Date(Date.now() - 30 * 1000);
     const duplicateOrder = await Order.findOne({
       clientId: clientId,
+      paymentMethod: 'WALLET',
       orderStatus: ORDER_STATUS.PENDING_APPROVAL,
       totalAmount: totalPrice,
       createdAt: { $gte: thirtySecondsAgo },
@@ -5704,14 +5712,24 @@ router.post('/purchase-cart', async (req, res) => {
       if (subDeduct > 0) incUpdate.subscriptionCredits = -subDeduct;
       if (walletDeduct > 0) incUpdate.walletCredits = -walletDeduct;
 
+      // A concurrent checkout can change the balance between the read above and
+      // this write. $inc bypasses min: 0, so the predicate (not the earlier
+      // check) is what makes the deduction safe: if the balance dropped, this
+      // matches nothing and the transaction is aborted instead of overdrawing.
+      const balanceGuard = {};
+      if (subDeduct > 0) balanceGuard.subscriptionCredits = { $gte: subDeduct };
+      if (walletDeduct > 0) balanceGuard.walletCredits = { $gte: walletDeduct };
+
       const walletUpdate = await Wallet.findOneAndUpdate(
-        { _id: wallet._id },
+        { _id: wallet._id, ...balanceGuard },
         { $inc: incUpdate },
         { new: true, session }
       );
 
       if (!walletUpdate) {
-        throw new Error('Failed to update wallet');
+        const conflict = new Error('Your credit balance changed while placing this order. Please review your cart and try again.');
+        conflict.status = 409;
+        throw conflict;
       }
 
       console.log('Wallet credits after deduction:', { walletCredits: walletUpdate.walletCredits, subscriptionCredits: walletUpdate.subscriptionCredits });
@@ -5723,6 +5741,9 @@ router.post('/purchase-cart', async (req, res) => {
         subtotal: totalPrice,
         discount: 0,
         totalAmount: totalPrice,
+        // Source-wise split, so a rejection can refund each credit source exactly.
+        subscriptionCreditsUsed: subDeduct,
+        walletCreditsUsed: walletDeduct,
         paymentMethod: 'WALLET',
         paymentStatus: PAYMENT_STATUS.PAID,
         transactionId: null, // Will update after transaction creation

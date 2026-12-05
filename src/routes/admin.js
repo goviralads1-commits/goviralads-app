@@ -4056,6 +4056,56 @@ router.get('/orders', async (req, res) => {
   }
 });
 
+// GET /admin/plan-orders - Plan purchase payment requests for Wallet Management.
+// These are Order records (Wallet or UPI), kept separate from the credit-plan
+// SubscriptionRequest records and from wallet RechargeRequests. Approving stays
+// on the existing order endpoints, so the order workflow is not duplicated.
+router.get('/plan-orders', async (req, res) => {
+  try {
+    // Order approval is main-admin only, so managers receive an empty list.
+    const _caller = await User.findById(req.user.id).populate('customRole');
+    if (!_caller || _caller.customRole) {
+      return res.status(200).json({ orders: [], canReviewOrders: false });
+    }
+
+    // Only the columns this list renders: snapshots, milestones and attachment
+    // metadata never leave the database for a queue view.
+    const orders = await Order.find({})
+      .select('orderId clientId items.planTitle items.quantity totalAmount paymentMethod paymentStatus paymentReference orderStatus subscriptionCreditsUsed walletCreditsUsed taskIds createdAt approvedAt rejectedAt')
+      .populate('clientId', 'identifier profile.name')
+      .sort({ createdAt: -1 })
+      .lean();
+
+    return res.status(200).json({
+      canReviewOrders: true,
+      orders: orders.map(order => ({
+        id: order._id.toString(),
+        orderId: order.orderId,
+        clientId: order.clientId?._id?.toString() || null,
+        clientName: order.clientId?.profile?.name || order.clientId?.identifier || 'Client',
+        clientIdentifier: order.clientId?.identifier || '',
+        plans: (order.items || []).map(item => ({ title: item.planTitle, quantity: item.quantity })),
+        unitCount: (order.items || []).reduce((sum, item) => sum + (Number(item.quantity) || 1), 0),
+        totalAmount: order.totalAmount,
+        // Wallet or UPI, plus the separate payment/order statuses.
+        paymentMethod: order.paymentMethod,
+        paymentStatus: order.paymentStatus,
+        paymentReference: order.paymentReference || null,
+        orderStatus: order.orderStatus,
+        subscriptionCreditsUsed: order.subscriptionCreditsUsed || 0,
+        walletCreditsUsed: order.walletCreditsUsed || 0,
+        taskIds: (order.taskIds || []).map(id => id.toString()),
+        createdAt: order.createdAt,
+        approvedAt: order.approvedAt || null,
+        rejectedAt: order.rejectedAt || null,
+      })),
+    });
+  } catch (err) {
+    console.error('[ADMIN/PLAN-ORDERS] Fetch error:', err);
+    return res.status(500).json({ error: 'Failed to fetch plan orders' });
+  }
+});
+
 // GET /admin/orders/:orderId - Fetch single order details
 router.get('/orders/:orderId', async (req, res) => {
   try {
@@ -4242,31 +4292,28 @@ router.post('/orders/:orderId/approve', async (req, res) => {
       console.error('[BILLING] Failed to create order invoice (non-blocking):', billingErr.message);
     }
     
-    // Notify client (outside transaction)
+    // Notify client (outside transaction). The CTA is the exact generated task
+    // with its chat opened, so the client can submit the required content there.
+    const firstTaskId = createdTaskIds[0] || null;
+    const taskChatUrl = firstTaskId ? `/tasks/${firstTaskId}?scrollToChat=true` : null;
     try {
       await createNotification({
         recipientId: order.clientId,
         type: NOTIFICATION_TYPES.ORDER_APPROVED || 'ORDER_APPROVED',
-        title: 'Order Approved!',
-        message: `Your order ${order.orderId} has been approved. Tasks are now in progress.`,
-        relatedEntity: {
-          entityType: ENTITY_TYPES.ORDER || 'ORDER',
-          entityId: order._id,
-        },
-        notifyByEmail: true, // Email trigger for important event
+        title: 'Your Plan is Approved – Content Required',
+        message: createdTaskIds.length > 1
+          ? `Your plan purchase has been approved and ${createdTaskIds.length} tasks are ready. Open your task to share the required links, instructions or files through the task chat.`
+          : 'Your plan purchase has been approved and your task is ready. Open your task to share the required links, instructions or files through the task chat.',
+        relatedEntity: firstTaskId
+          ? { entityType: ENTITY_TYPES.TASK || 'TASK', entityId: firstTaskId }
+          : { entityType: ENTITY_TYPES.ORDER || 'ORDER', entityId: order._id },
+        notifyByEmail: true, // Email CTA opens the same task chat
+        notifyByPush: true, // One push only: the explicit pushUrl below
+        pushUrl: taskChatUrl,
+        // Read by the ORDER_APPROVED email template for its CTA.
+        taskUrl: taskChatUrl,
       });
-
-      // PUSH NOTIFICATION to client
-      console.log('[PUSH TRIGGER] ORDER_APPROVED - order._id:', order._id, 'clientId:', order.clientId);
-      await pushNotificationService.sendToUser(order.clientId, {
-        title: 'Order Approved!',
-        body: `Your order ${order.orderId} has been approved. Tasks are now in progress.`
-      }, {
-        type: 'order_event',
-        orderId: String(order._id),
-        url: `/orders?orderId=${order._id}`
-      });
-      console.log('[ORDER PUSH] Approval push sent to client:', order.clientId);
+      console.log('[ORDER PUSH] Approval notification sent to client:', order.clientId, '| task:', firstTaskId);
     } catch (notifErr) {
       console.error('[ADMIN/ORDERS] Notification error:', notifErr);
     }
@@ -4328,18 +4375,29 @@ router.post('/orders/:orderId/reject', async (req, res) => {
         return res.status(404).json({ error: 'Client wallet not found' });
       }
 
+      // Refund each credit source exactly as it was deducted. Orders created
+      // before the split snapshot carry no values, so their full amount is
+      // returned to wallet credits - the behaviour that existed before.
+      const hasSplit = (Number(order.subscriptionCreditsUsed) || 0) > 0
+        || (Number(order.walletCreditsUsed) || 0) > 0;
+      const subscriptionRefund = hasSplit ? (Number(order.subscriptionCreditsUsed) || 0) : 0;
+      const walletRefund = hasSplit ? (Number(order.walletCreditsUsed) || 0) : order.totalAmount;
+
       // Create refund transaction
       refundTx = await WalletTransaction.create([{
         walletId: wallet._id,
         type: TRANSACTION_TYPES.ORDER_REFUND || 'ORDER_REFUND',
         amount: order.totalAmount,
-        description: `Refund for rejected order ${order.orderId}${reason ? ': ' + reason : ''}`,
+        credits: order.totalAmount,
+        description: `Refund for rejected order ${order.orderId} (${subscriptionRefund} subscription + ${walletRefund} wallet)${reason ? ': ' + reason : ''}`,
         referenceId: order._id,
         referenceModel: 'Order',
       }], { session });
 
-      // Update wallet balance — use walletCredits (new system), never legacy balance
-      await Wallet.findByIdAndUpdate(wallet._id, { $inc: { walletCredits: order.totalAmount } }, { session });
+      // Update wallet balance by source — never move one credit type into another.
+      await Wallet.findByIdAndUpdate(wallet._id, {
+        $inc: { subscriptionCredits: subscriptionRefund, walletCredits: walletRefund },
+      }, { session });
     }
 
     // Update order status

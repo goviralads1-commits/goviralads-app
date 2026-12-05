@@ -71,7 +71,9 @@ const Notifications = () => {
     const entityId = notification.relatedEntity?.entityId;
     
     if (entityType === 'ORDER' && entityId) {
-      navigate(`/orders?orderId=${entityId}`);
+      // Plan payments are reviewed in Wallet -> Plan Requests; the order id keeps
+      // the matching card highlighted (never the recharge queue).
+      navigate(`/wallet?tab=planRequests&orderId=${encodeURIComponent(entityId)}`);
     } else if (entityType === 'TASK' && entityId) {
       navigate(`/tasks/${entityId}?scrollToChat=true`);
     } else if (entityType === 'TICKET') {
@@ -80,13 +82,17 @@ const Notifications = () => {
       // Plan Support Chat: open the Plan Support tab on the exact conversation.
       navigate(entityId ? `/support?tab=plan&inquiryId=${encodeURIComponent(entityId)}` : '/support?tab=plan');
     } else if (notification.type === 'NEW_ORDER' || notification.type?.includes('ORDER')) {
-      navigate(`/orders`);
+      // e.g. "UPI Checkout Started": the payment window exists but no order yet.
+      navigate(`/wallet?tab=planRequests`);
     } else if (notification.type?.includes('TASK')) {
       navigate(`/tasks`);
     } else if (notification.type?.includes('TICKET')) {
       navigate(`/tickets`);
-    } else if (notification.type?.includes('RECHARGE')) {
-      navigate(`/recharges`);
+    } else if (entityType === 'RECHARGE_REQUEST' || notification.type?.includes('RECHARGE')) {
+      // Same destination as the header bell: Wallet Management -> Recharge Requests.
+      navigate(entityId
+        ? `/wallet?tab=rechargeRequests&requestId=${encodeURIComponent(entityId)}`
+        : '/wallet?tab=rechargeRequests');
     } else {
       navigate('/dashboard');
     }

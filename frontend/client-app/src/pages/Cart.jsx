@@ -3,7 +3,6 @@ import { useNavigate } from 'react-router-dom';
 import { useCart } from '../context/CartContext';
 import api from '../services/api';
 import Header from '../components/Header';
-import OrderContentUpload from '../components/OrderContentUpload';
 import UpiRechargePanel from '../components/UpiRechargePanel';
 import { invalidate } from '../services/smartCache';
 
@@ -14,36 +13,62 @@ const Cart = () => {
   const [purchasing, setPurchasing] = useState(false);
   const [toast, setToast] = useState(null);
   const [walletBalance, setWalletBalance] = useState(null);
-  const [itemInputs, setItemInputs] = useState({});
+  const [walletParts, setWalletParts] = useState({ subscriptionCredits: 0, walletCredits: 0 });
+  const [balanceLoading, setBalanceLoading] = useState(false);
+  const [balanceError, setBalanceError] = useState('');
+  // The page-level toast renders UNDER the modal overlay (z-index), so a failed
+  // checkout used to be completely silent. Server errors now show inside it.
+  const [submitError, setSubmitError] = useState('');
   const [modalItems, setModalItems] = useState([]);
-  const [uploadStates, setUploadStates] = useState({});
   // Plans can be paid with existing credits (unchanged) or by UPI. The UPI
   // window is server-issued, so the QR amount is the exact cart total.
   const [paymentMethod, setPaymentMethod] = useState('WALLET');
   const [planUpi, setPlanUpi] = useState({ intent: null, loading: false, submitting: false, paid: null, error: '' });
-  const updateUnitInput = (planId, unitIndex, changes) => {
-    setItemInputs(prev => {
-      const inputs = [...(prev[planId] || [])];
-      inputs[unitIndex] = { ...inputs[unitIndex], ...changes };
-      return { ...prev, [planId]: inputs };
-    });
+  // State updates are asynchronous, so two rapid taps could both pass the
+  // `purchasing` check and send two orders. This ref closes that window.
+  const submitLockRef = React.useRef(false);
+
+  // Single source for the payable-credits figure. The server already returns the
+  // hybrid total (subscription first, then wallet), so the modal shows the same
+  // number the deduction will use.
+  const loadWalletBalance = async () => {
+    setBalanceLoading(true);
+    setBalanceError('');
+    try {
+      const res = await api.get('/client/wallet');
+      const total = Number(res.data?.totalCredits ?? res.data?.balance);
+      setWalletBalance(Number.isFinite(total) ? total : 0);
+      setWalletParts({
+        subscriptionCredits: Number(res.data?.subscriptionCredits) || 0,
+        walletCredits: Number(res.data?.walletCredits) || 0,
+      });
+    } catch (err) {
+      console.error('Failed to fetch wallet:', err);
+      setBalanceError(err.response?.data?.error || 'Could not load your credit balance.');
+    } finally {
+      setBalanceLoading(false);
+    }
   };
 
   // Fetch wallet balance on mount
   React.useEffect(() => {
-    const fetchBalance = async () => {
-      try {
-        const res = await api.get('/client/wallet');
-        setWalletBalance(res.data.balance);
-      } catch (err) {
-        console.error('Failed to fetch wallet:', err);
-      }
-    };
-    fetchBalance();
+    loadWalletBalance();
   }, []);
 
+  // The checkout sheet is a full-height scroll area on a phone, so the page
+  // behind it must not scroll while it is open.
+  React.useEffect(() => {
+    if (!showConfirmModal) return undefined;
+    const previous = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => { document.body.style.overflow = previous; };
+  }, [showConfirmModal]);
+
   const handleProceedToCheckout = async () => {
-    setUploadStates({});
+    setSubmitError('');
+    // Refresh before the sheet opens: a recharge made in another tab must be
+    // reflected in the available-credits figure the client is about to pay from.
+    loadWalletBalance();
     if (cartItems.length === 0) {
       setToast({ type: 'error', message: 'Your cart is empty' });
       setTimeout(() => setToast(null), 3000);
@@ -63,25 +88,10 @@ const Cart = () => {
       // Merge real plan config into cart items
       const mergedItems = cartItems.map(item => {
         const plan = plansMap[item.id];
-        if (!plan) return item;
-        return {
-          ...item,
-          requireLink: plan.requireLink,
-          requireCustomInput: plan.requireCustomInput,
-          customInputLabel: plan.customInputLabel,
-          customInputPlaceholder: plan.customInputPlaceholder
-        };
+        return plan ? { ...item, ...plan } : item;
       });
 
       setModalItems(mergedItems);
-
-      // Initialize per-quantity inputs with merged data
-      const inputs = {};
-      mergedItems.forEach(item => {
-        const qty = item.quantity || 1;
-        inputs[item.id] = Array(qty).fill(null).map(() => ({ link: '', customInput: '' }));
-      });
-      setItemInputs(inputs);
       
       // Open only if data exists
       if (mergedItems.length > 0) {
@@ -90,52 +100,60 @@ const Cart = () => {
     } catch (err) {
       console.error('Failed to fetch plan config:', err);
       // Fallback: open modal anyway with existing cart items
-      const inputs = {};
-      cartItems.forEach(item => {
-        const qty = item.quantity || 1;
-        inputs[item.id] = Array(qty).fill(null).map(() => ({ link: '', customInput: '' }));
-      });
-      setItemInputs(inputs);
       setModalItems(cartItems);
       setShowConfirmModal(true);
     }
   };
 
+  // Plans carry no content at checkout: the client shares the link, the
+  // instructions and the files in the Task View chat after approval.
+  const buildItemsPayload = () => modalItems.map(item => ({
+    planId: item.id,
+    quantity: Math.max(1, parseInt(item.quantity, 10) || 1),
+  }));
+
   const handleConfirmPurchase = async () => {
-    if (purchasing || !isFormValid) return;
-    if (paymentMethod === 'UPI') {
-      startPlanUpiPayment();
+    if (submitLockRef.current) return;
+    if (purchasing || planUpi.loading) return;
+    if (!isFormValid) {
+      // Never fail silently: the disabled state alone does not say what is missing.
+      setSubmitError(formHint || 'Complete the required details to continue.');
       return;
     }
+    submitLockRef.current = true;
+    setSubmitError('');
+
+    if (paymentMethod === 'UPI') {
+      try {
+        await startPlanUpiPayment();
+      } finally {
+        submitLockRef.current = false;
+      }
+      return;
+    }
+
     setPurchasing(true);
 
     try {
-      // Send items with quantities AND inputs for the new Order system
-      const items = modalItems.map(item => ({
-        planId: item.id,
-        quantity: item.quantity || 1,
-        inputs: itemInputs[item.id] || []
-      }));
-      const response = await api.post('/client/purchase-cart', { items });
+      // Plan purchases carry no content: only the plan and its quantity are sent.
+      const response = await api.post('/client/purchase-cart', { items: buildItemsPayload() });
+      const orderInfo = response.data?.order;
 
       setShowConfirmModal(false);
-      setItemInputs({});
       setModalItems([]);
-      setUploadStates({});
       setPurchasing(false);
       clearCart();
 
-      // Handle new Order response
-      const orderInfo = response.data.order;
-      setToast({ 
-        type: 'success', 
-        message: orderInfo 
-          ? `Order ${orderInfo.orderId} placed! Awaiting approval.`
-          : `${response.data.tasks?.length || cartItems.length} plan(s) purchased successfully!` 
+      setToast({
+        type: 'success',
+        message: orderInfo
+          ? `Order ${orderInfo.orderId} placed! Awaiting admin approval.`
+          : `${response.data?.tasks?.length || cartItems.length} plan(s) purchased successfully!`,
       });
 
-      // Update wallet balance display
-      setWalletBalance(response.data.walletBalance);
+      // Re-read the authoritative figure (/client/wallet drops expired plan
+      // credits, unlike the simple sum in the purchase response).
+      loadWalletBalance();
 
       // Smart Data Persistence: a purchase creates orders/tasks and changes the
       // wallet balance, so drop the affected cached payloads. The next visit to
@@ -148,41 +166,56 @@ const Cart = () => {
 
       setTimeout(() => {
         setToast(null);
-        // Navigate to orders page to see the new order
-        navigate('/orders');
+        // Navigate to orders page to see the new order (and its PENDING_APPROVAL status).
+        navigate(orderInfo?.id ? `/orders?orderId=${orderInfo.id}` : '/orders');
       }, 2000);
     } catch (err) {
       setPurchasing(false);
+      const data = err.response?.data || {};
 
-      setToast({ 
-        type: 'error', 
-        message: err.response?.data?.error || 'Failed to place order'
-      });
-      setTimeout(() => setToast(null), 5000);
+      if (err.response?.status === 409) {
+        // The server's duplicate guard means an earlier tap already created this
+        // exact order. Show it instead of charging again. The server returns the
+        // human-readable orderId (ORD-…), which is not the detail-page key, so
+        // this opens the orders list rather than a broken deep link.
+        setSubmitError(data.existingOrderId
+          ? `This order was already submitted (${data.existingOrderId}). Opening your orders.`
+          : (data.error || 'This order was already submitted. Open Orders to track it.'));
+        if (data.existingOrderId) {
+          setTimeout(() => {
+            setShowConfirmModal(false);
+            clearCart();
+            navigate('/orders');
+          }, 1600);
+        }
+      } else {
+        // Inline inside the sheet. The page toast sits below the overlay, which is
+        // why a rejected checkout previously looked like nothing happened.
+        setSubmitError(data.error || 'Failed to place the order. Please try again.');
+        if (!walletBalance) loadWalletBalance();
+      }
+    } finally {
+      submitLockRef.current = false;
     }
   };
 
   // Creates the server-side UPI window for this exact cart. Nothing is deducted
   // and no order exists until the client taps Pay.
   const startPlanUpiPayment = async () => {
-    if (planUpi.loading || purchasing) return;
-    const items = modalItems.map(item => ({
-      planId: item.id,
-      quantity: item.quantity || 1,
-      inputs: itemInputs[item.id] || [],
-    }));
+    if (planUpi.loading) return false;
     setPlanUpi(prev => ({ ...prev, loading: true, error: '' }));
     try {
-      const response = await api.post('/client/cart/payment-intent', { items });
+      const response = await api.post('/client/cart/payment-intent', { items: buildItemsPayload() });
       const intent = response.data?.intent;
-      if (!intent) throw new Error('Missing payment intent');
+      // An intent without a UPI URI cannot open a payment screen, so it is a
+      // failure here rather than a blank panel for the client.
+      if (!intent || !intent.upiUri) throw new Error('The UPI payment window could not be created.');
       setPlanUpi({ intent, loading: false, submitting: false, paid: null, error: '' });
+      return true;
     } catch (err) {
-      setPlanUpi(prev => ({
-        ...prev,
-        loading: false,
-        error: err.response?.data?.error || 'Failed to start UPI payment',
-      }));
+      const message = err.response?.data?.error || err.message || 'Failed to start UPI payment';
+      setPlanUpi(prev => ({ ...prev, loading: false, error: message }));
+      return false;
     }
   };
 
@@ -225,10 +258,9 @@ const Cart = () => {
   const finishPlanUpi = () => {
     const orderId = planUpi.paid?.id;
     closePlanUpi();
+    setSubmitError('');
     setShowConfirmModal(false);
-    setItemInputs({});
     setModalItems([]);
-    setUploadStates({});
     setPurchasing(false);
     navigate(orderId ? `/orders?orderId=${orderId}` : '/orders');
   };
@@ -238,28 +270,24 @@ const Cart = () => {
   const closeConfirmModal = () => {
     if (purchasing) return;
     closePlanUpi();
+    setSubmitError('');
     setShowConfirmModal(false);
-    setItemInputs({});
     setModalItems([]);
-    setUploadStates({});
   };
 
-  // Validation: all required per-quantity inputs must be filled
-  const isFormValid = modalItems.length > 0 &&
-    Object.values(uploadStates).every(status => status === 'idle' || status === 'ready') &&
-    modalItems.every(item => {
-      const qty = item.quantity || 1;
-      const planInputs = itemInputs[item.id] || [];
-      return planInputs.length === qty && planInputs.every(input => {
-        const link = input.link?.trim();
-        if (link) {
-          try { if (!['http:', 'https:'].includes(new URL(link).protocol)) return false; }
-          catch (_) { return false; }
-        }
-        const fileReady = input.attachment && new Date(input.attachment.expiresAt).getTime() > Date.now();
-        return Boolean(link || input.customInput?.trim() || fileReady);
-      });
-    });
+  // Plan purchases collect no content at checkout, so the only submit gate is a
+  // non-empty cart. Links, instructions and files are shared in the Task View
+  // chat once the order is approved.
+  const isFormValid = modalItems.length > 0;
+
+  const formHint = (() => {
+    if (modalItems.length === 0) return 'Add at least one plan to checkout.';
+    if (paymentMethod === 'WALLET' && balanceLoading) return 'Checking your available credits…';
+    if (paymentMethod === 'WALLET' && insufficientBalance) {
+      return `Add ${(cartTotal - walletBalance).toLocaleString()} more credits, or pay via UPI.`;
+    }
+    return '';
+  })();
 
   return (
     <div style={{ minHeight: '100vh', backgroundColor: '#f8f9fa', paddingBottom: '140px' }}>
@@ -272,7 +300,7 @@ const Cart = () => {
           backgroundColor: toast.type === 'error' ? '#dc3545' : '#28a745', 
           color: '#fff', padding: '14px 28px', borderRadius: '16px', 
           fontSize: '14px', fontWeight: '600', boxShadow: '0 8px 32px rgba(0,0,0,0.2)', 
-          zIndex: 1000, maxWidth: '90%', textAlign: 'center'
+          zIndex: 1200, maxWidth: '90%', textAlign: 'center'
         }}>
           {toast.message}
         </div>
@@ -421,7 +449,7 @@ const Cart = () => {
                   onClick={() => navigate('/wallet')} 
                   style={{ marginTop: '12px', padding: '10px 20px', backgroundColor: '#dc2626', color: '#fff', fontSize: '13px', fontWeight: '600', borderRadius: '10px', border: 'none', cursor: 'pointer' }}
                 >
-                  Recharge Wallet
+                  Recharge Credits
                 </button>
               </div>
             )}
@@ -484,220 +512,249 @@ const Cart = () => {
 
       {/* Confirmation Modal */}
       {showConfirmModal && modalItems && modalItems.length > 0 && (
-        <div style={{ 
-          position: 'fixed', inset: 0, backgroundColor: 'rgba(0,0,0,0.5)', 
-          display: 'flex', alignItems: 'center', justifyContent: 'center', 
-          zIndex: 1001, padding: '20px'
-        }}>
-          <div style={{ 
-            backgroundColor: '#fff', borderRadius: '24px', padding: '32px', 
-            maxWidth: '440px', width: '100%', maxHeight: '80vh', overflowY: 'auto'
-          }}>
-            {planUpi.intent ? (
-              <UpiRechargePanel
-                purpose="PLAN_PURCHASE"
-                intent={planUpi.intent}
-                paidRequest={planUpi.paid}
-                submitting={planUpi.submitting}
-                error={planUpi.error}
-                onPay={submitPlanUpiAttempt}
-                onBack={closePlanUpi}
-                onDone={finishPlanUpi}
-              />
-            ) : (
-            <>
-            <h2 style={{ fontSize: '22px', fontWeight: '800', color: '#1a1a2e', margin: '0 0 8px 0', textAlign: 'center' }}>
-              Confirm Order
-            </h2>
-            <p style={{ fontSize: '14px', color: '#6c757d', margin: '0 0 24px 0', textAlign: 'center' }}>
-              Place your order for these plans?
-            </p>
-
-            {/* Items List */}
-            <div style={{ backgroundColor: '#f8f9fa', borderRadius: '16px', padding: '16px', marginBottom: '20px' }}>
-              {modalItems.map(item => (
-                <div key={item.id} style={{ display: 'flex', justifyContent: 'space-between', padding: '8px 0', borderBottom: '1px solid #e9ecef' }}>
-                  <span style={{ fontSize: '14px', color: '#1a1a2e', fontWeight: '500' }}>{item.title} {(item.quantity || 1) > 1 ? `×${item.quantity}` : ''}</span>
-                  <span style={{ fontSize: '14px', color: '#28a745', fontWeight: '600' }}>{((item.price || 0) * (item.quantity || 1)).toLocaleString()} credits</span>
-                </div>
-              ))}
-              <div style={{ display: 'flex', justifyContent: 'space-between', paddingTop: '12px', marginTop: '8px' }}>
-                <span style={{ fontSize: '16px', fontWeight: '700', color: '#1a1a2e' }}>Total</span>
-                <span style={{ fontSize: '18px', fontWeight: '800', color: '#28a745' }}>{cartTotal.toLocaleString()} credits</span>
+        <div className="cart-modal-overlay">
+          {planUpi.intent ? (
+            <div className="cart-modal cart-modal--upi" role="dialog" aria-modal="true" aria-label="UPI payment">
+              <div className="cart-modal-body">
+                <UpiRechargePanel
+                  purpose="PLAN_PURCHASE"
+                  intent={planUpi.intent}
+                  paidRequest={planUpi.paid}
+                  submitting={planUpi.submitting}
+                  error={planUpi.error}
+                  initialMethod="UPI"
+                  onPay={submitPlanUpiAttempt}
+                  onBack={closePlanUpi}
+                  onDone={finishPlanUpi}
+                />
               </div>
             </div>
-
-            <p style={{ fontSize: '13px', color: '#6c757d', textAlign: 'center', marginBottom: '24px' }}>
-              {paymentMethod === 'UPI'
-                ? 'Nothing is deducted now. Pay the exact amount by UPI; tasks are created only after admin verifies the payment.'
-                : 'Credits will be deducted immediately. Order will be reviewed by admin.'}
-            </p>
-
-            {/* Per-Quantity Required Inputs */}
-            {modalItems.map(item => {
-              console.log("CART ITEM DEBUG:", item);
-              console.log("RENDER CHECK:", {
-                requireLink: item.requireLink,
-                requireCustomInput: item.requireCustomInput,
-                hasRequirements: item.requireLink || item.requireCustomInput
-              });
-              const qty = item.quantity || 1;
-              const planInputs = itemInputs[item.id] || [];
-              
-              return (
-                <div key={`inputs-${item.id}`} style={{ marginBottom: '16px' }}>
-                  <div style={{ fontSize: '14px', fontWeight: '700', color: '#0f172a', marginBottom: '10px' }}>
-                    {item.title}
-                  </div>
-                  
-                  {Array.from({ length: qty }).map((_, unitIndex) => (
-                    <div key={unitIndex} style={{ padding: '12px', marginBottom: '8px', backgroundColor: '#f8f9fa', borderRadius: '10px', border: '1px solid #e2e8f0' }}>
-                      <div style={{ fontSize: '12px', fontWeight: '600', color: '#64748b', marginBottom: '8px' }}>
-                        Item {unitIndex + 1} of {qty}
-                      </div>
-                      
-                      <p style={{ fontSize: '12px', color: '#64748b' }}>Provide at least one: a link, instructions, or an uploaded file.</p>
-                      <input
-                        type="url"
-                        aria-label="Content link"
-                        placeholder="Enter link"
-                        maxLength={2048}
-                        disabled={purchasing}
-                        value={planInputs[unitIndex]?.link || ''}
-                        onChange={e => updateUnitInput(item.id, unitIndex, { link: e.target.value })}
-                        style={{ width: '100%', padding: '8px 10px', border: '1px solid #e2e8f0', borderRadius: '8px', fontSize: '13px', boxSizing: 'border-box' }}
-                      />
-                      <div style={{ marginTop: '8px' }}>
-                        <label style={{ fontSize: '13px', fontWeight: 500, color: '#0f172a', display: 'block', marginBottom: '4px' }}>
-                          {item.customInputLabel || 'Instructions / suggestions'}
-                        </label>
-                        <textarea
-                          placeholder={item.customInputPlaceholder || 'Write your instructions here...'}
-                          maxLength={4000}
-                          disabled={purchasing}
-                          value={planInputs[unitIndex]?.customInput || ''}
-                          onChange={e => updateUnitInput(item.id, unitIndex, { customInput: e.target.value })}
-                          rows={4}
-                          style={{ width: '100%', padding: '10px', border: '1px solid #e2e8f0', borderRadius: '8px', fontSize: '13px', boxSizing: 'border-box', resize: 'vertical', fontFamily: 'inherit' }}
-                        />
-                      </div>
-                      <OrderContentUpload
-                        disabled={purchasing}
-                        onChange={(attachment, status) => {
-                          updateUnitInput(item.id, unitIndex, { attachment });
-                          setUploadStates(prev => ({ ...prev, [`${item.id}:${unitIndex}`]: status }));
-                        }}
-                      />
-                    </div>
-                  ))}
+          ) : (
+            <div className="cart-modal" role="dialog" aria-modal="true" aria-labelledby="checkout-title">
+              <div className="cart-modal-head">
+                <div style={{ minWidth: 0 }}>
+                  <p className="cart-modal-kicker">Checkout</p>
+                  <h2 id="checkout-title" className="cart-modal-title">Confirm Order</h2>
+                  <p className="cart-modal-sub">
+                    {modalItems.length} plan{modalItems.length === 1 ? '' : 's'} · {cartTotal.toLocaleString()} credits
+                  </p>
                 </div>
-              );
-            })}
+                <button
+                  type="button"
+                  className="cart-modal-close"
+                  onClick={closeConfirmModal}
+                  disabled={purchasing || planUpi.loading}
+                  aria-label="Close checkout"
+                >
+                  ✕
+                </button>
+              </div>
 
-            {/* Payment Method */}
-            <div style={{ marginBottom: '20px' }}>
-              <p style={{ fontSize: '13px', fontWeight: '700', color: '#0f172a', margin: '0 0 10px 0' }}>Payment Method</p>
+              <div className="cart-modal-body">
+                <section className="cart-section" aria-labelledby="checkout-summary">
+                  <h3 id="checkout-summary" className="cart-section-title">
+                    <span className="cart-step">1</span> Order summary
+                  </h3>
+                  <div className="cart-summary-card">
+                    {modalItems.map(item => (
+                      <div key={item.id} className="cart-summary-row">
+                        <span>{item.title}{(item.quantity || 1) > 1 ? ` ×${item.quantity}` : ''}</span>
+                        <span>{((item.price || 0) * (item.quantity || 1)).toLocaleString()} credits</span>
+                      </div>
+                    ))}
+                    <div className="cart-summary-total">
+                      <span>Total payable</span>
+                      <span>{cartTotal.toLocaleString()} credits</span>
+                    </div>
+                  </div>
+                </section>
 
-              <button
-                type="button"
-                onClick={() => setPaymentMethod('WALLET')}
-                disabled={purchasing || planUpi.loading}
-                style={{
-                  display: 'flex', alignItems: 'center', gap: '12px', width: '100%',
-                  padding: '12px 14px', marginBottom: '10px', textAlign: 'left',
-                  borderRadius: '14px', border: `2px solid ${paymentMethod === 'WALLET' ? '#6366f1' : '#e2e8f0'}`,
-                  background: paymentMethod === 'WALLET' ? '#eef2ff' : '#fff', cursor: 'pointer'
-                }}
-              >
-                <span style={{ fontSize: '20px' }}>💳</span>
-                <span style={{ flex: 1, minWidth: 0 }}>
-                  <span style={{ display: 'block', fontSize: '14px', fontWeight: '700', color: '#0f172a' }}>Pay via Wallet</span>
-                  <span style={{ display: 'block', fontSize: '12px', color: '#64748b' }}>
-                    {walletBalance !== null
-                      ? `${walletBalance.toLocaleString()} credits available`
-                      : 'Use your existing subscription / wallet credits'}
-                  </span>
-                </span>
-                {paymentMethod === 'WALLET' && (
-                  <span style={{ fontSize: '11px', fontWeight: '700', color: '#4338ca' }}>Selected</span>
-                )}
-              </button>
+                <section className="cart-section" aria-labelledby="checkout-payment">
+                  <h3 id="checkout-payment" className="cart-section-title">
+                    <span className="cart-step">2</span> Payment method
+                  </h3>
+                  <p className="cart-section-hint">
+                    No content is needed now. After approval, share the link, instructions or files in the task chat.
+                  </p>
 
-              <button
-                type="button"
-                onClick={() => setPaymentMethod('UPI')}
-                disabled={purchasing || planUpi.loading}
-                style={{
-                  display: 'flex', alignItems: 'center', gap: '12px', width: '100%',
-                  padding: '12px 14px', textAlign: 'left',
-                  borderRadius: '14px', border: `2px solid ${paymentMethod === 'UPI' ? '#6366f1' : '#e2e8f0'}`,
-                  background: paymentMethod === 'UPI' ? '#eef2ff' : '#fff', cursor: 'pointer'
-                }}
-              >
-                <span style={{ fontSize: '20px' }}>📲</span>
-                <span style={{ flex: 1, minWidth: 0 }}>
-                  <span style={{ display: 'block', fontSize: '14px', fontWeight: '700', color: '#0f172a' }}>Pay via UPI</span>
-                  <span style={{ display: 'block', fontSize: '12px', color: '#64748b' }}>
-                    Pay ₹{cartTotal.toLocaleString()} with GPay, PhonePe or Paytm
-                  </span>
-                </span>
-                {paymentMethod === 'UPI' && (
-                  <span style={{ fontSize: '11px', fontWeight: '700', color: '#4338ca' }}>Selected</span>
-                )}
-              </button>
+                  <div className="cart-pay-list" role="radiogroup" aria-label="Payment method">
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={paymentMethod === 'WALLET'}
+                      onClick={() => { setPaymentMethod('WALLET'); setSubmitError(''); }}
+                      disabled={purchasing || planUpi.loading}
+                      className={`cart-pay${paymentMethod === 'WALLET' ? ' cart-pay--on' : ''}`}
+                    >
+                      <span className="cart-pay-icon" aria-hidden="true">💳</span>
+                      <span className="cart-pay-body">
+                        <span className="cart-pay-title">Pay via Wallet</span>
+                        <span className="cart-pay-sub">
+                          {balanceLoading
+                            ? 'Checking your balance…'
+                            : walletBalance === null
+                              ? 'Subscription and wallet credits'
+                              : `${walletBalance.toLocaleString()} credits available`}
+                        </span>
+                        {(walletParts.subscriptionCredits > 0 || walletParts.walletCredits > 0) && (
+                          <span className="cart-pay-meta">
+                            Subscription {walletParts.subscriptionCredits.toLocaleString()} · Wallet {walletParts.walletCredits.toLocaleString()}
+                          </span>
+                        )}
+                        <span className="cart-pay-meta">Subscription credits are used first, then wallet credits.</span>
+                        {insufficientBalance && (
+                          <span className="cart-pay-warn">
+                            Need {(cartTotal - walletBalance).toLocaleString()} more credits for this order.
+                          </span>
+                        )}
+                        {balanceError && <span className="cart-pay-warn">{balanceError}</span>}
+                      </span>
+                      <span className="cart-pay-flag">{paymentMethod === 'WALLET' ? 'Selected' : ''}</span>
+                    </button>
 
-              {paymentMethod === 'WALLET' && insufficientBalance && (
-                <p style={{ fontSize: '12px', color: '#dc2626', margin: '10px 0 0 0' }}>
-                  Not enough credits for this order. Choose Pay via UPI instead.
-                </p>
-              )}
-              {planUpi.error && (
-                <p style={{ fontSize: '12px', color: '#dc2626', margin: '10px 0 0 0' }}>{planUpi.error}</p>
-              )}
+                    {balanceError && (
+                      <button type="button" className="cart-link-btn" onClick={loadWalletBalance}>
+                        Retry balance check
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={paymentMethod === 'UPI'}
+                      onClick={() => { setPaymentMethod('UPI'); setSubmitError(''); }}
+                      disabled={purchasing || planUpi.loading}
+                      className={`cart-pay${paymentMethod === 'UPI' ? ' cart-pay--on' : ''}`}
+                    >
+                      <span className="cart-pay-icon" aria-hidden="true">📲</span>
+                      <span className="cart-pay-body">
+                        <span className="cart-pay-title">Pay via UPI</span>
+                        <span className="cart-pay-sub">
+                          Pay ₹{cartTotal.toLocaleString()} with GPay, PhonePe or Paytm
+                        </span>
+                        <span className="cart-pay-meta">
+                          Nothing is deducted now. Tasks are created only after an admin verifies the payment.
+                        </span>
+                      </span>
+                      <span className="cart-pay-flag">{paymentMethod === 'UPI' ? 'Selected' : ''}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked="false"
+                      aria-disabled="true"
+                      disabled
+                      className="cart-pay cart-pay--off"
+                    >
+                      <span className="cart-pay-icon" aria-hidden="true">💳</span>
+                      <span className="cart-pay-body">
+                        <span className="cart-pay-title">Card – 5% extra</span>
+                        <span className="cart-pay-sub">Debit / credit card payments are not enabled yet</span>
+                      </span>
+                    </button>
+                  </div>
+
+                  {planUpi.error && (
+                    <p className="cart-unit-error" role="alert" style={{ marginTop: '10px' }}>{planUpi.error}</p>
+                  )}
+                </section>
+              </div>
+
+              <div className="cart-modal-foot">
+                {submitError ? (
+                  <p className="cart-foot-error" role="alert">{submitError}</p>
+                ) : formHint ? (
+                  <p className="cart-foot-hint">{formHint}</p>
+                ) : null}
+                <div className="cart-foot-actions">
+                  <button
+                    type="button"
+                    className="cart-btn cart-btn--ghost"
+                    onClick={closeConfirmModal}
+                    disabled={purchasing || planUpi.loading}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="cart-btn cart-btn--primary"
+                    onClick={handleConfirmPurchase}
+                    disabled={purchasing || planUpi.loading || !isFormValid || (paymentMethod === 'WALLET' && insufficientBalance)}
+                  >
+                    {purchasing || planUpi.loading ? (
+                      <>
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" style={{ animation: 'spin 1s linear infinite' }}>
+                          <circle cx="12" cy="12" r="10" strokeOpacity="0.25" />
+                          <path d="M12 2a10 10 0 0 1 10 10" strokeLinecap="round" />
+                        </svg>
+                        Processing…
+                      </>
+                    ) : (
+                      paymentMethod === 'UPI' ? 'Continue to UPI Payment' : 'Place Order'
+                    )}
+                  </button>
+                </div>
+              </div>
             </div>
-
-            <div style={{ display: 'flex', gap: '12px' }}>
-              <button 
-                onClick={closeConfirmModal}
-                disabled={purchasing || planUpi.loading}
-                style={{ 
-                  flex: 1, padding: '14px', backgroundColor: '#f1f3f5', color: '#495057', 
-                  fontSize: '15px', fontWeight: '600', borderRadius: '12px', border: 'none', cursor: 'pointer'
-                }}
-              >
-                Cancel
-              </button>
-              <button 
-                onClick={handleConfirmPurchase}
-                disabled={purchasing || planUpi.loading || !isFormValid || (paymentMethod === 'WALLET' && insufficientBalance)}
-                style={{ 
-                  flex: 1.5, padding: '14px', 
-                  backgroundColor: (purchasing || planUpi.loading || !isFormValid || (paymentMethod === 'WALLET' && insufficientBalance)) ? '#6c757d' : '#28a745', 
-                  color: '#fff', fontSize: '15px', fontWeight: '700', borderRadius: '12px', border: 'none', 
-                  cursor: purchasing ? 'not-allowed' : 'pointer',
-                  display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px'
-                }}
-              >
-                {purchasing || planUpi.loading ? (
-                  <>
-                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" style={{ animation: 'spin 1s linear infinite' }}>
-                      <circle cx="12" cy="12" r="10" strokeOpacity="0.25" />
-                      <path d="M12 2a10 10 0 0 1 10 10" strokeLinecap="round" />
-                    </svg>
-                    Processing...
-                  </>
-                ) : (
-                  paymentMethod === 'UPI' ? 'Continue to UPI Payment' : 'Place Order'
-                )}
-              </button>
-            </div>
-            </>
-            )}
-          </div>
+          )}
         </div>
       )}
 
-      <style>{`@keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }`}</style>
+      <style>{`
+        @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+        .cart-modal-overlay{position:fixed;inset:0;background:rgba(15,23,42,0.55);display:flex;align-items:center;justify-content:center;z-index:1001;padding:16px;}
+        .cart-modal{background:#fff;border-radius:22px;width:100%;max-width:480px;max-height:88vh;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 24px 64px rgba(15,23,42,0.3);}
+        .cart-modal--upi{max-width:440px;}
+        .cart-modal-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:18px 20px 14px;border-bottom:1px solid #eef2f7;}
+        .cart-modal-kicker{margin:0 0 2px;font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:#6366f1;}
+        .cart-modal-title{margin:0;font-size:19px;font-weight:800;color:#0f172a;letter-spacing:-.2px;}
+        .cart-modal-sub{margin:4px 0 0;font-size:12px;color:#64748b;}
+        .cart-modal-close{flex:none;width:34px;height:34px;border-radius:10px;border:1px solid #e2e8f0;background:#f8fafc;color:#475569;font-size:14px;line-height:1;cursor:pointer;}
+        .cart-modal-close:disabled{opacity:.6;cursor:not-allowed;}
+        .cart-modal-body{padding:16px 20px 4px;overflow-y:auto;overflow-x:hidden;-webkit-overflow-scrolling:touch;flex:1;min-height:0;}
+        .cart-modal--upi .cart-modal-body{padding:20px;}
+        .cart-section{margin:0 0 18px;}
+        .cart-section-title{display:flex;align-items:center;gap:8px;margin:0 0 10px;font-size:12px;font-weight:800;color:#0f172a;text-transform:uppercase;letter-spacing:.05em;}
+        .cart-step{width:20px;height:20px;border-radius:999px;background:#eef2ff;color:#4338ca;font-size:11px;font-weight:800;display:inline-flex;align-items:center;justify-content:center;flex:none;}
+        .cart-section-hint{margin:-4px 0 10px;font-size:12px;line-height:1.5;color:#64748b;}
+        .cart-summary-card{background:#f8fafc;border:1px solid #eef2f7;border-radius:14px;padding:12px 14px;}
+        .cart-summary-row{display:flex;justify-content:space-between;gap:12px;padding:4px 0;font-size:13px;color:#334155;}
+        .cart-summary-row span:first-child{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+        .cart-summary-row span:last-child{flex:none;font-weight:600;color:#15803d;}
+        .cart-summary-total{display:flex;justify-content:space-between;gap:12px;margin-top:8px;padding-top:10px;border-top:1px solid #e2e8f0;font-size:15px;font-weight:800;color:#0f172a;}
+        .cart-unit-error{margin:8px 0 0;font-size:12px;line-height:1.45;color:#dc2626;font-weight:600;}
+        .cart-pay-list{display:flex;flex-direction:column;gap:8px;}
+        .cart-pay{display:flex;align-items:flex-start;gap:10px;width:100%;padding:12px;border:2px solid #e2e8f0;border-radius:14px;background:#fff;text-align:left;cursor:pointer;box-sizing:border-box;font-family:inherit;}
+        .cart-pay--on{border-color:#6366f1;background:#eef2ff;}
+        .cart-pay--off{background:#f8fafc;border-color:#e2e8f0;cursor:not-allowed;}
+        .cart-pay:disabled{cursor:not-allowed;opacity:.85;}
+        .cart-pay-icon{font-size:18px;line-height:1.2;flex:none;}
+        .cart-pay-body{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px;}
+        .cart-pay-title{font-size:14px;font-weight:800;color:#0f172a;}
+        .cart-pay--off .cart-pay-title,.cart-pay--off .cart-pay-sub{color:#94a3b8;}
+        .cart-pay-sub{font-size:12px;line-height:1.4;color:#64748b;}
+        .cart-pay-meta{font-size:11px;line-height:1.4;color:#94a3b8;}
+        .cart-pay-warn{font-size:12px;font-weight:700;line-height:1.4;color:#dc2626;}
+        .cart-pay-flag{flex:none;font-size:10px;font-weight:800;color:#4338ca;padding-top:2px;}
+        .cart-link-btn{align-self:flex-start;margin-top:6px;padding:0;border:none;background:none;color:#4338ca;font-size:12px;font-weight:700;text-decoration:underline;cursor:pointer;}
+        .cart-modal-foot{flex:none;padding:12px 20px calc(12px + env(safe-area-inset-bottom, 0px));border-top:1px solid #eef2f7;background:#fff;}
+        .cart-foot-error{margin:0 0 8px;font-size:12px;line-height:1.45;color:#dc2626;font-weight:700;}
+        .cart-foot-hint{margin:0 0 8px;font-size:12px;line-height:1.45;color:#64748b;}
+        .cart-foot-actions{display:flex;gap:10px;}
+        .cart-btn{flex:1;min-height:50px;border-radius:14px;font-size:15px;font-weight:700;font-family:inherit;border:none;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:8px;}
+        .cart-btn--ghost{background:#f1f5f9;color:#475569;}
+        .cart-btn--primary{flex:1.4;background:#16a34a;color:#fff;box-shadow:0 6px 18px rgba(22,163,74,0.28);}
+        .cart-btn--primary:disabled{background:#cbd5e1;color:#fff;box-shadow:none;cursor:not-allowed;}
+        .cart-btn--ghost:disabled{opacity:.7;cursor:not-allowed;}
+        @media (max-width: 640px){
+          .cart-modal-overlay{align-items:flex-end;padding:0;}
+          .cart-modal{max-width:none;max-height:94vh;border-radius:20px 20px 0 0;}
+          .cart-modal--upi{max-width:none;}
+          .cart-modal-body{padding:14px 16px 4px;}
+          .cart-modal-foot{padding:12px 16px calc(12px + env(safe-area-inset-bottom, 0px));}
+        }
+      `}</style>
     </div>
   );
 };

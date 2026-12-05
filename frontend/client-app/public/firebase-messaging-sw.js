@@ -38,13 +38,17 @@ self.addEventListener('push', (event) => {
   // Get notification text from data field (backend sends data-only messages)
   const title = payload.notification?.title || payload.data?.title || 'New Message - Go Viral Ads';
   const body = payload.notification?.body || payload.data?.body || 'You have a new message';
-  const taskId = payload.data?.taskId || '';
-  const orderId = payload.data?.orderId || '';
+  const taskId = payload.data?.taskId || (payload.data?.entityType === 'TASK' ? payload.data.entityId : '') || '';
+  const orderId = payload.data?.orderId || (payload.data?.entityType === 'ORDER' ? payload.data.entityId : '') || '';
+  const noticeId = payload.data?.entityType === 'NOTICE' ? payload.data.entityId : '';
+  const ticketId = payload.data?.entityType === 'TICKET' ? payload.data.entityId : '';
 
   // Deep link URL: taskId → task page, orderId → orders page, fallback → support
-  const deepLinkUrl = taskId
-    ? `/tasks/${taskId}`
-    : (orderId ? (payload.data?.url || `/orders?orderId=${orderId}`) : (payload.data?.url || '/support'));
+  const deepLinkUrl = noticeId ? `/dashboard?noticeId=${encodeURIComponent(noticeId)}`
+    : taskId ? `/tasks/${encodeURIComponent(taskId)}?scrollToChat=true`
+    : orderId ? `/orders?orderId=${encodeURIComponent(orderId)}`
+    : ticketId ? `/tickets/${encodeURIComponent(ticketId)}`
+    : payload.data?.url || '/support';
 
   console.log('[SW] Showing notification:', { title, body, deepLinkUrl, taskId, orderId });
   

@@ -461,12 +461,27 @@ export const setupForegroundHandler = (onMessageCallback) => {
         const title = payload.data?.title || 'New Message - Go Viral Ads';
         const body = payload.data?.body || 'You have a new message';
 
-        new Notification(title, {
+        const notification = new Notification(title, {
           body,
           icon: '/icon-192.png',
           tag: 'message-notification',
           data: payload.data
         });
+        notification.onclick = () => {
+          notification.close();
+          const data = payload.data || {};
+          const id = data.entityId;
+          const taskId = data.taskId || (data.entityType === 'TASK' ? id : null);
+          const orderId = data.orderId || (data.entityType === 'ORDER' ? id : null);
+          const target = data.entityType === 'NOTICE' && id ? `/dashboard?noticeId=${encodeURIComponent(id)}`
+            : taskId ? `/tasks/${encodeURIComponent(taskId)}?scrollToChat=true`
+            : orderId ? `/orders?orderId=${encodeURIComponent(orderId)}`
+            : data.entityType === 'TICKET' && id ? `/tickets/${encodeURIComponent(id)}`
+            : data.url || '/notifications';
+          const url = new URL(target, window.location.origin);
+          window.focus();
+          if (url.origin === window.location.origin) window.location.assign(url.href);
+        };
       }
 
       // Call custom handler

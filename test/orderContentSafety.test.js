@@ -254,16 +254,29 @@ test('custom-role admin cannot read order content', async () => {
   assert.equal(res.statusCode, 403);
 });
 
-test('checkout rejects empty units before starting transaction or reaching wallet/order writes', async () => {
-  let ended = false;
-  const plan = { _id: other, title: 'Plan', clientId: null, isListedInPlans: true, isActivePlan: true };
-  const fn = handler('src/routes/client.js', 'post', '/purchase-cart', {
-    mongoose: { startSession: async () => ({ startTransaction: noStorage, endSession: () => { ended = true; } }) },
-    Task: { find: () => query([plan]) }, mediaStorage: { validateOrderAttachment: noStorage },
-    Wallet: { findOne: noStorage }, Order: { create: noStorage, findOne: noStorage },
-  });
-  const res = await fn({ user: { id: owner }, body: { items: [{ planId: other, quantity: 1, inputs: [{}] }] } }, response());
-  assert.equal(res.statusCode, 400); assert.equal(ended, true);
+test('plan checkout no longer requires content and never touches upload validation', async () => {
+  // Plans are paid without a link, instructions or files: both checkout paths
+  // (wallet and the UPI intent draft) store empty inputs and never validate
+  // content, so a missing unit can no longer block the purchase.
+  const source = read('src/routes/client.js');
+  const draft = source.slice(
+    source.indexOf('async function buildPlanPurchaseDraft'),
+    source.indexOf('// Subscription requests carry a payment method')
+  );
+  assert.ok(draft.length > 0);
+  assert.doesNotMatch(draft, /validateOrderInputs/);
+  assert.match(draft, /inputs: \[\]/);
+
+  const checkout = routeSource('src/routes/client.js', 'post', '/purchase-cart');
+  assert.doesNotMatch(checkout, /validateOrderInputs|validateOrderAttachment|issueOrderUpload/);
+  assert.match(checkout, /items = items\.map\(item => \(\{ \.\.\.item, inputs: \[\] \}\)\)/);
+  // The exact credit split is persisted so a rejection can refund each source.
+  assert.match(checkout, /subscriptionCreditsUsed: subDeduct/);
+  assert.match(checkout, /walletCreditsUsed: walletDeduct/);
+
+  // Content validation and the R2 500 MB ceiling stay in place for task content.
+  assert.match(read('src/utils/orderContent.js'), /validateOrderInputs/);
+  assert.match(read('src/services/mediaStorageService.js'), /Math\.min\(getConfig\(\)\.maxVideoMB, 500\)/);
 });
 
 test('route/model integration keeps metadata out of normal lists and uses existing approval copy path', () => {

@@ -181,7 +181,16 @@ const Header = ({ title }) => {
     
     // Navigate based on entity type
     if (entityType === 'ORDER') {
-      navigate(`/orders?orderId=${entityId}`);
+      // Plan payments are reviewed in Wallet -> Plan Requests, a record type of
+      // its own. Keep the order id so the matching plan payment card is
+      // highlighted once the list loads.
+      navigate(entityId
+        ? `/wallet?tab=planRequests&orderId=${encodeURIComponent(entityId)}`
+        : '/wallet?tab=planRequests');
+    } else if (notif.type?.includes('ORDER')) {
+      // e.g. "UPI Checkout Started": no order exists yet, so there is nothing to
+      // highlight — open the Plan Requests queue itself.
+      navigate('/wallet?tab=planRequests');
     } else if (entityType === 'TASK') {
       navigate(`/tasks/${entityId}?scrollToChat=true`);
     } else if (entityType === 'TICKET') {
@@ -189,8 +198,13 @@ const Header = ({ title }) => {
     } else if (entityType === 'PLAN_INQUIRY') {
       // Plan Support Chat: open the Plan Support tab on the exact conversation.
       navigate(entityId ? `/support?tab=plan&inquiryId=${encodeURIComponent(entityId)}` : '/support?tab=plan');
-    } else if (entityType === 'RECHARGE_REQUEST') {
-      navigate(`/recharges`);
+    } else if (entityType === 'RECHARGE_REQUEST' || notif.type?.includes('RECHARGE')) {
+      // Recharge notifications belong to Wallet Management -> Recharge Requests,
+      // not the legacy standalone page. Keep the request id so the card can be
+      // located after the list loads.
+      navigate(entityId
+        ? `/wallet?tab=rechargeRequests&requestId=${encodeURIComponent(entityId)}`
+        : '/wallet?tab=rechargeRequests');
     } else if (entityType === 'SUBSCRIPTION_REQUEST') {
       navigate(`/wallet`);
     } else if (notif.type === 'SUBSCRIPTION_REQUEST_SUBMITTED' || notif.type?.includes('SUBSCRIPTION')) {

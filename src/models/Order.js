@@ -167,6 +167,20 @@ const orderSchema = new mongoose.Schema(
       min: 0,
     },
     
+    // Exact source-wise credit split captured at wallet checkout. A rejection
+    // refunds each source separately, so subscription credits never come back
+    // as wallet credits. Direct UPI orders leave both at 0.
+    subscriptionCreditsUsed: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    walletCreditsUsed: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+
     // Payment
     paymentMethod: {
       type: String,

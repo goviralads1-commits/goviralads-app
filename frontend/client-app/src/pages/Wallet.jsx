@@ -36,7 +36,6 @@ const Wallet = () => {
   const [validatedCoupon, setValidatedCoupon] = useState(null); // { code, type, value }
   const [purchasingPlan, setPurchasingPlan] = useState(null); // planId being purchased
   const [pendingSubscriptionRequests, setPendingSubscriptionRequests] = useState([]);
-  const [activeSection, setActiveSection] = useState(null); // null | 'recharge' | 'subscription'
   const [showAddMoneyModal, setShowAddMoneyModal] = useState(false);
   // Dynamic UPI recharge. One shared flow feeds both recharge surfaces:
   // surface 'modal' (Request Wallet Recharge) and 'inline' (Upgrade Credits).
@@ -546,6 +545,12 @@ const Wallet = () => {
       )}
       
       <div className="wallet-page" style={{maxWidth: '1200px', margin: '0 auto', padding: '24px', boxSizing: 'border-box'}}>
+        {/* Page heading */}
+        <div style={{marginBottom: '24px'}}>
+          <h1 style={{fontSize: '26px', fontWeight: '800', color: '#0f172a', margin: '0 0 8px'}}>Subscription Credits</h1>
+          <p style={{fontSize: '14px', color: '#64748b', margin: 0}}>Your credit balance, subscription plans and recharge requests</p>
+        </div>
+
         {/* Balance Card */}
         <div className="balance-card" style={{
           background: 'linear-gradient(135deg, #6366f1 0%, #4f46e5 100%)',
@@ -560,7 +565,7 @@ const Wallet = () => {
           <div style={{display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '8px'}}>
             <p style={{fontSize: '14px', fontWeight: '500', opacity: 0.9, margin: 0}}>Available Credits</p>
             <span 
-              title="Subscription credits expire monthly. Wallet credits never expire."
+              title="Subscription credits expire monthly. Permanent credits never expire."
               style={{cursor: 'help', opacity: 0.7, fontSize: '14px'}}
             >ⓘ</span>
           </div>
@@ -603,13 +608,13 @@ const Wallet = () => {
           {/* Empty State Helper */}
           {(walletData?.walletCredits || 0) === 0 && (walletData?.subscriptionCredits || 0) === 0 && (
             <p style={{fontSize: '13px', color: 'rgba(255,255,255,0.7)', marginTop: '12px', textAlign: 'center'}}>
-              Add money to your wallet or buy a plan to start
+              Recharge credits or buy a plan to start
             </p>
           )}
 
           {/* Primary actions — stacked on desktop, side-by-side on mobile */}
           <div className="balance-actions">
-          {/* Add Money Button */}
+          {/* Recharge Credits Button */}
           <button
             onClick={() => isAuthenticated() ? setShowAddMoneyModal(true) : navigate('/login')}
             style={{
@@ -626,10 +631,10 @@ const Wallet = () => {
               transition: 'all 0.2s ease'
             }}
           >
-            💳 Recharge Wallet
+            💳 Recharge Credits
           </button>
 
-          {/* View Plans Button - Always show, even with active subscription */}
+          {/* Subscription Credits Info - shown only while a subscription is active */}
           {(() => {
             const now = new Date();
             const hasActiveSubscription = 
@@ -637,89 +642,42 @@ const Wallet = () => {
               new Date(walletData.subscriptionExpiresAt) > now && 
               walletData?.subscriptionCredits > 0;
             
-            if (hasActiveSubscription) {
-              const daysLeft = Math.ceil((new Date(walletData.subscriptionExpiresAt) - now) / (1000 * 60 * 60 * 24));
-              return (
-                <>
-                  {/* Subscription Credits Info */}
-                  <div className="sub-info-box" style={{
-                    marginTop: '10px',
-                    width: '100%',
-                    maxWidth: '100%',
-                    padding: '14px 20px',
-                    background: 'rgba(16,185,129,0.3)',
-                    border: '2px solid rgba(16,185,129,0.5)',
-                    borderRadius: '14px',
-                    color: '#86efac',
-                    fontSize: '14px',
-                    fontWeight: '600',
-                    textAlign: 'center',
-                    boxSizing: 'border-box',
-                    overflow: 'hidden'
-                  }}>
-                    <div style={{fontSize: '15px', fontWeight: '700', marginBottom: '4px', overflow: 'hidden', textOverflow: 'ellipsis'}}>✅ Subscription Credits: {walletData.subscriptionCredits}</div>
-                    <div style={{fontSize: '13px', opacity: 0.9}}>
-                      {daysLeft} day{daysLeft !== 1 ? 's' : ''} remaining
-                    </div>
-                    <div style={{fontSize: '11px', opacity: 0.7, marginTop: '4px'}}>
-                      Combined from all plan purchases
-                    </div>
-                  </div>
-                  {/* Upgrade Plans Button */}
-                  <button
-                    onClick={() => {
-                      setActiveSection(prev => prev === 'subscription' ? null : 'subscription');
-                    }}
-                    style={{
-                      marginTop: '10px',
-                      width: '100%',
-                      padding: '14px 24px',
-                      background: activeSection === 'subscription' ? 'rgba(255,255,255,0.3)' : 'rgba(255,255,255,0.2)',
-                      border: '2px solid rgba(255,255,255,0.4)',
-                      borderRadius: '14px',
-                      color: '#fff',
-                      fontSize: '15px',
-                      fontWeight: '700',
-                      cursor: 'pointer',
-                      transition: 'all 0.2s ease'
-                    }}
-                  >
-                    ⬆️ {activeSection === 'subscription' ? 'Hide Upgrade Options' : 'View Upgrade Options'}
-                  </button>
-                </>
-              );
-            }
-            
+            if (!hasActiveSubscription) return null;
+            const daysLeft = Math.ceil((new Date(walletData.subscriptionExpiresAt) - now) / (1000 * 60 * 60 * 24));
             return (
-              <button
-                onClick={() => {
-                  setActiveSection(prev => prev === 'subscription' ? null : 'subscription');
-                }}
-                style={{
-                  marginTop: '10px',
-                  width: '100%',
-                  padding: '14px 24px',
-                  background: activeSection === 'subscription' ? 'rgba(255,255,255,0.3)' : 'rgba(255,255,255,0.2)',
-                  border: '2px solid rgba(255,255,255,0.4)',
-                  borderRadius: '14px',
-                  color: '#fff',
-                  fontSize: '15px',
-                  fontWeight: '700',
-                  cursor: 'pointer',
-                  transition: 'all 0.2s ease'
-                }}
-              >
-                📦 {activeSection === 'subscription' ? 'Hide Plans' : 'Buy Credits'}
-              </button>
+              <div className="sub-info-box" style={{
+                marginTop: '10px',
+                width: '100%',
+                maxWidth: '100%',
+                padding: '14px 20px',
+                background: 'rgba(16,185,129,0.3)',
+                border: '2px solid rgba(16,185,129,0.5)',
+                borderRadius: '14px',
+                color: '#86efac',
+                fontSize: '14px',
+                fontWeight: '600',
+                textAlign: 'center',
+                boxSizing: 'border-box',
+                overflow: 'hidden'
+              }}>
+                <div style={{fontSize: '15px', fontWeight: '700', marginBottom: '4px', overflow: 'hidden', textOverflow: 'ellipsis'}}>✅ Subscription Credits: {walletData.subscriptionCredits}</div>
+                <div style={{fontSize: '13px', opacity: 0.9}}>
+                  {daysLeft} day{daysLeft !== 1 ? 's' : ''} remaining
+                </div>
+                <div style={{fontSize: '11px', opacity: 0.7, marginTop: '4px'}}>
+                  Combined from all plan purchases
+                </div>
+              </div>
             );
+
           })()}
           </div>
         </div>
 
         {/* Subscription Plans - Premium Product Cards */}
-        {activeSection === 'subscription' && creditPlans.filter(p => p.type === 'PLAN').length > 0 && (
+        {creditPlans.filter(p => p.type === 'PLAN').length > 0 && (
           <div style={{marginBottom: '24px'}}>
-            <h3 style={{fontSize: '18px', fontWeight: '700', color: '#0f172a', marginBottom: '16px'}}>Choose a Plan</h3>
+            <h3 style={{fontSize: '18px', fontWeight: '700', color: '#0f172a', marginBottom: '16px'}}>Subscription Plans</h3>
             {/* Coupon Input - Inline */}
             <div style={{display: 'flex', gap: '10px', alignItems: 'center', marginBottom: '16px', flexWrap: 'wrap'}}>
               <input
@@ -1419,8 +1377,8 @@ const Wallet = () => {
                     const getLabel = () => {
                       const type = tx.type?.toUpperCase() || '';
                       switch (type) {
-                        case 'RECHARGE_APPROVED':     return 'Wallet Recharge';
-                        case 'SUBSCRIPTION_PURCHASE': return 'Buy Credits';
+                        case 'RECHARGE_APPROVED':     return 'Credit Recharge';
+                        case 'SUBSCRIPTION_PURCHASE': return 'Credits Purchase';
                         case 'ORDER_PAYMENT':         return 'Order Payment';
                         case 'ORDER_REFUND':          return 'Order Refund';
                         case 'REFUND':                return 'Refund';
@@ -1498,7 +1456,7 @@ const Wallet = () => {
                     cursor: 'pointer'
                   }}
                 >
-                  + Recharge Wallet
+                  + Recharge Credits
                 </button>
               </div>
               {rechargeRequests.length === 0 ? (
@@ -1519,7 +1477,7 @@ const Wallet = () => {
                           ₹{req.amount?.toFixed(2) || '0.00'}
                         </p>
                         <p style={{fontSize: '11px', color: '#6366f1', fontWeight: '500', margin: '0 0 2px 0'}}>
-                          {req.type === 'SUBSCRIPTION' ? `Subscription — ${req.planName || 'Credit Plan'}` : 'Wallet Recharge'}
+                          {req.type === 'SUBSCRIPTION' ? `Subscription — ${req.planName || 'Credit Plan'}` : 'Credit Recharge'}
                         </p>
                         <p style={{fontSize: '12px', color: '#94a3b8', margin: 0}}>
                           {new Date(req.createdAt).toLocaleString('en-IN', {
@@ -1642,7 +1600,7 @@ const Wallet = () => {
             gap: 6px !important;
             padding-top: 10px !important;
           }
-          /* Primary actions side-by-side: Recharge + Buy Credits in one row */
+          /* Primary actions side-by-side: Recharge Credits + subscription info in one row */
           .balance-card .balance-actions {
             display: flex;
             flex-wrap: wrap;
@@ -1715,7 +1673,7 @@ const Wallet = () => {
               />
             ) : (
               <>
-                <h3 style={{fontSize: '20px', fontWeight: '700', color: '#0f172a', margin: '0 0 20px 0'}}>Recharge Wallet</h3>
+                <h3 style={{fontSize: '20px', fontWeight: '700', color: '#0f172a', margin: '0 0 20px 0'}}>Recharge Credits</h3>
                 <div style={{marginBottom: '16px'}}>
                   <label style={{display: 'block', fontSize: '14px', fontWeight: '600', color: '#334155', marginBottom: '8px'}}>
                     Amount (₹)

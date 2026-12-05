@@ -1,19 +1,156 @@
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
+import { useSearchParams, useNavigate } from 'react-router-dom';
 import api from '../services/api';
 import Header from '../components/Header';
 
+// Recharge notifications deep-link here as
+// /wallet?tab=rechargeRequests[&requestId=<recharge request _id>].
+// The tab lives in the URL so a refresh or a direct link keeps it selected.
+const TAB_FROM_PARAM = {
+  clients: 'clients',
+  rechargerequests: 'rechargeRequests',
+  recharges: 'rechargeRequests',
+  planrequests: 'planRequests',
+  subscriptions: 'planRequests',
+};
+const TAB_TO_PARAM = { rechargeRequests: 'rechargeRequests', planRequests: 'planRequests' };
+const readTabParam = (params) => TAB_FROM_PARAM[String(params.get('tab') || '').toLowerCase()] || 'clients';
+
+// Payment status and order status are separate axes and are shown as such: a UPI
+// attempt can be pending payment, while a wallet order is paid at checkout but
+// still needs approval before its tasks exist.
+const PLAN_PAYMENT_STATUS = {
+  PENDING: { label: 'Pending Payment', bg: '#fef3c7', color: '#b45309' },
+  PAID: { label: 'Payment Received', bg: '#dcfce7', color: '#15803d' },
+  REFUNDED: { label: 'Refunded', bg: '#e2e8f0', color: '#475569' },
+};
+const PLAN_ORDER_STATUS = {
+  PENDING_APPROVAL: 'Awaiting Approval',
+  APPROVED: 'Approved',
+  REJECTED: 'Rejected',
+};
+
+// One plan payment request (a plan Order). Wallet and UPI orders are the same
+// record type here, so they are told apart by the method badge, never by mixing
+// in recharge or subscription records.
+const PlanOrderCard = ({ order, highlighted, onOpen }) => {
+  const method = String(order.paymentMethod || '').toUpperCase();
+  const isUpi = method === 'UPI';
+  const payment = PLAN_PAYMENT_STATUS[order.paymentStatus] || {
+    label: order.paymentStatus || 'Unknown',
+    bg: '#e2e8f0',
+    color: '#475569',
+  };
+  const planLabel = (order.plans || [])
+    .map(p => `${p.title}${Number(p.quantity) > 1 ? ` x${p.quantity}` : ''}`)
+    .join(', ') || 'Plan';
+  const creditSplit = (Number(order.subscriptionCreditsUsed) || 0) + (Number(order.walletCreditsUsed) || 0);
+  const isPending = order.orderStatus === 'PENDING_APPROVAL';
+
+  return (
+    <div id={`plan-order-${order.id}`} style={{
+      display: 'flex',
+      flexWrap: 'wrap',
+      justifyContent: 'space-between',
+      alignItems: 'center',
+      gap: '12px',
+      padding: '16px',
+      backgroundColor: isPending ? '#fffbeb' : '#f8fafc',
+      borderRadius: '12px',
+      border: `2px solid ${highlighted ? '#6366f1' : (order.paymentStatus === 'PENDING' ? '#fcd34d' : '#e2e8f0')}`,
+      boxShadow: highlighted ? '0 0 0 3px rgba(99,102,241,0.35)' : 'none'
+    }}>
+      <div style={{flex: '1 1 240px', minWidth: 0}}>
+        <div style={{display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '4px'}}>
+          <span style={{fontSize: '14px', fontWeight: '600', color: '#334155'}}>{order.clientName}</span>
+          <span style={{
+            padding: '2px 8px',
+            borderRadius: '6px',
+            fontSize: '11px',
+            fontWeight: '700',
+            letterSpacing: '0.03em',
+            backgroundColor: isUpi ? '#ede9fe' : '#e0e7ff',
+            color: isUpi ? '#6d28d9' : '#3730a3'
+          }}>
+            {isUpi ? 'UPI' : (method === 'WALLET' ? 'Wallet' : (order.paymentMethod || '—'))}
+          </span>
+        </div>
+        <p style={{fontSize: '15px', fontWeight: '700', color: '#6366f1', margin: '0 0 4px 0'}}>{planLabel}</p>
+        <p style={{fontSize: '14px', fontWeight: '700', color: '#0f172a', margin: '0 0 4px 0'}}>
+          ₹{Number(order.totalAmount || 0).toLocaleString('en-IN')}
+          <span style={{fontWeight: '500', color: '#64748b', marginLeft: '6px'}}>
+            {order.unitCount} item{order.unitCount === 1 ? '' : 's'}
+          </span>
+        </p>
+        {isUpi ? (
+          <p style={{fontSize: '12px', color: '#475569', margin: '0 0 4px 0'}}>
+            Reference: {order.paymentReference || 'N/A'}
+          </p>
+        ) : (
+          <p style={{fontSize: '12px', color: '#475569', margin: '0 0 4px 0'}}>
+            {creditSplit.toLocaleString()} credits deducted ({Number(order.subscriptionCreditsUsed) || 0} subscription + {Number(order.walletCreditsUsed) || 0} wallet)
+          </p>
+        )}
+        <p style={{fontSize: '11px', color: '#94a3b8', margin: 0}}>
+          Order {order.orderId} · {new Date(order.createdAt).toLocaleString()}
+        </p>
+      </div>
+      <div style={{display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '8px', flexShrink: 0}}>
+        <span style={{
+          padding: '5px 12px',
+          borderRadius: '8px',
+          fontSize: '12px',
+          fontWeight: '700',
+          backgroundColor: payment.bg,
+          color: payment.color
+        }}>
+          {payment.label}
+        </span>
+        <span style={{fontSize: '11px', fontWeight: '600', color: '#64748b'}}>
+          {PLAN_ORDER_STATUS[order.orderStatus] || order.orderStatus}
+        </span>
+        <button
+          onClick={onOpen}
+          style={{
+            padding: '8px 16px',
+            background: 'linear-gradient(135deg, #6366f1 0%, #4f46e5 100%)',
+            color: '#fff',
+            fontSize: '13px',
+            fontWeight: '600',
+            borderRadius: '10px',
+            border: 'none',
+            cursor: 'pointer'
+          }}
+        >
+          {isPending ? 'Review Payment' : 'View Order'}
+        </button>
+      </div>
+    </div>
+  );
+};
+
 const Wallet = () => {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const navigate = useNavigate();
   const [wallets, setWallets] = useState([]);
   const [rechargeRequests, setRechargeRequests] = useState([]);
   const [subscriptionRequests, setSubscriptionRequests] = useState([]);
+  const [planOrders, setPlanOrders] = useState([]);
+  const [canReviewOrders, setCanReviewOrders] = useState(false);
   const [selectedClient, setSelectedClient] = useState(null);
   const [clientWallet, setClientWallet] = useState(null);
   const [loading, setLoading] = useState(true);
   const [detailLoading, setDetailLoading] = useState(false);
   const [error, setError] = useState('');
   const [toast, setToast] = useState(null);
-  const [walletTab, setWalletTab] = useState('clients'); // 'clients' | 'rechargeRequests' | 'planRequests'
+  const [walletTab, setWalletTab] = useState(() => readTabParam(searchParams)); // 'clients' | 'rechargeRequests' | 'planRequests'
+  // Set by a notification deep link; the matching request card is scrolled to.
+  const highlightedRequestId = searchParams.get('requestId');
+  const scrolledRequestRef = useRef('');
+  // Plan payment notifications deep-link with &orderId=<order _id>.
+  const highlightedOrderId = searchParams.get('orderId');
+  const scrolledOrderRef = useRef('');
   
   // Mobile responsive
   const [isMobile, setIsMobile] = useState(window.innerWidth < 768);
@@ -42,16 +179,60 @@ const Wallet = () => {
     fetchData();
   }, []);
 
+  // URL -> tab: a notification click (or a refresh of that deep link) selects the
+  // tab it asked for, including while this page is already mounted.
+  useEffect(() => {
+    const tabFromUrl = readTabParam(searchParams);
+    setWalletTab(prev => (prev === tabFromUrl ? prev : tabFromUrl));
+  }, [searchParams]);
+
+  // Tab -> URL: the selection survives a refresh and stays shareable.
+  const selectTab = (next) => {
+    setWalletTab(next);
+    const params = new URLSearchParams(searchParams);
+    if (TAB_TO_PARAM[next]) params.set('tab', TAB_TO_PARAM[next]);
+    else params.delete('tab');
+    if (next !== 'rechargeRequests') params.delete('requestId');
+    // A plan order highlight belongs to the Plan Requests tab only.
+    if (next !== 'planRequests') params.delete('orderId');
+    setSearchParams(params, { replace: true });
+  };
+
+  // Bring the request named by the notification into view once its card exists.
+  useEffect(() => {
+    if (!highlightedRequestId || loading || walletTab !== 'rechargeRequests') return;
+    if (scrolledRequestRef.current === highlightedRequestId) return;
+    const card = document.getElementById(`recharge-request-${highlightedRequestId}`);
+    if (!card) return;
+    scrolledRequestRef.current = highlightedRequestId;
+    card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }, [highlightedRequestId, loading, walletTab, rechargeRequests]);
+
+  // Same for a plan payment deep link (Wallet -> Plan Requests).
+  useEffect(() => {
+    if (!highlightedOrderId || loading || walletTab !== 'planRequests') return;
+    if (scrolledOrderRef.current === highlightedOrderId) return;
+    const card = document.getElementById(`plan-order-${highlightedOrderId}`);
+    if (!card) return;
+    scrolledOrderRef.current = highlightedOrderId;
+    card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }, [highlightedOrderId, loading, walletTab, planOrders]);
+
   const fetchData = async () => {
     try {
-      const [walletsRes, requestsRes, subRequestsRes] = await Promise.all([
+      const [walletsRes, requestsRes, subRequestsRes, planOrdersRes] = await Promise.all([
         api.get('/admin/wallets'),
         api.get('/admin/recharge-requests'),
-        api.get('/admin/subscription-requests')
+        api.get('/admin/subscription-requests'),
+        // Plan payments are a separate record type. A failure here must never
+        // blank out the recharge and subscription queues.
+        api.get('/admin/plan-orders').catch(() => ({ data: { orders: [], canReviewOrders: false } }))
       ]);
       setWallets(walletsRes.data.wallets || []);
       setRechargeRequests(requestsRes.data.requests || []);
       setSubscriptionRequests(subRequestsRes.data.requests || []);
+      setPlanOrders(planOrdersRes.data.orders || []);
+      setCanReviewOrders(planOrdersRes.data.canReviewOrders === true);
     } catch (err) {
       console.error('Fetch error:', err);
       setError('Failed to load data');
@@ -300,6 +481,11 @@ const Wallet = () => {
     }
   };
 
+  // Badge: pending plan payments (UPI awaiting verification or wallet orders
+  // awaiting approval) plus pending subscription requests.
+  const pendingPlanOrderCount = planOrders.filter(order => order.orderStatus === 'PENDING_APPROVAL').length;
+  const pendingPlanRequestCount = pendingPlanOrderCount + subscriptionRequests.filter(r => r.status === 'PENDING').length;
+
   if (loading) {
     return (
       <div style={{minHeight: '100vh', backgroundColor: '#f8fafc', paddingBottom: '100px'}}>
@@ -355,7 +541,7 @@ const Wallet = () => {
         {/* Tab Switcher */}
         <div style={{display: 'flex', gap: '8px', marginBottom: '20px', flexWrap: 'wrap'}}>
           <button
-            onClick={() => setWalletTab('clients')}
+            onClick={() => selectTab('clients')}
             style={{
               padding: '12px 24px',
               fontSize: '14px',
@@ -371,7 +557,7 @@ const Wallet = () => {
             Client Wallets
           </button>
           <button
-            onClick={() => setWalletTab('rechargeRequests')}
+            onClick={() => selectTab('rechargeRequests')}
             style={{
               padding: '12px 24px',
               fontSize: '14px',
@@ -399,7 +585,7 @@ const Wallet = () => {
             )}
           </button>
           <button
-            onClick={() => setWalletTab('planRequests')}
+            onClick={() => selectTab('planRequests')}
             style={{
               padding: '12px 24px',
               fontSize: '14px',
@@ -414,7 +600,7 @@ const Wallet = () => {
             }}
           >
             Plan Requests
-            {subscriptionRequests.filter(r => r.status === 'PENDING').length > 0 && (
+            {pendingPlanRequestCount > 0 && (
               <span style={{
                 position: 'absolute', top: '-6px', right: '-6px',
                 width: '20px', height: '20px',
@@ -422,7 +608,7 @@ const Wallet = () => {
                 borderRadius: '50%', fontSize: '11px', fontWeight: '700',
                 display: 'flex', alignItems: 'center', justifyContent: 'center'
               }}>
-                {subscriptionRequests.filter(r => r.status === 'PENDING').length}
+                {pendingPlanRequestCount}
               </span>
             )}
           </button>
@@ -620,7 +806,7 @@ const Wallet = () => {
                 <>
                   <h3 style={{fontSize: '14px', fontWeight: '600', color: '#f59e0b', textTransform: 'uppercase', letterSpacing: '0.05em', margin: '8px 0'}}>Pending Approval</h3>
                   {rechargeRequests.filter(r => r.status === 'PENDING').map(req => (
-                    <div key={req.id} style={{
+                    <div key={req.id} id={`recharge-request-${req.id}`} style={{
                       display: 'flex',
                       flexWrap: 'wrap',
                       justifyContent: 'space-between',
@@ -629,7 +815,9 @@ const Wallet = () => {
                       padding: '16px',
                       backgroundColor: '#fffbeb',
                       borderRadius: '12px',
-                      border: '2px solid #fcd34d'
+                      border: '2px solid #fcd34d',
+                      // Deep-linked from a notification: mark the exact request.
+                      boxShadow: highlightedRequestId === req.id ? '0 0 0 3px rgba(99,102,241,0.45)' : 'none'
                     }}>
                       <div style={{flex: '1 1 200px', minWidth: 0}}>
                         <p style={{fontSize: '14px', fontWeight: '600', color: '#334155', margin: '0 0 4px 0'}}>
@@ -706,13 +894,14 @@ const Wallet = () => {
                 <>
                   <h3 style={{fontSize: '14px', fontWeight: '600', color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.05em', margin: '16px 0 8px 0'}}>History</h3>
                   {rechargeRequests.filter(r => r.status !== 'PENDING').map(req => (
-                    <div key={req.id} style={{
+                    <div key={req.id} id={`recharge-request-${req.id}`} style={{
                       display: 'flex',
                       justifyContent: 'space-between',
                       alignItems: 'center',
                       padding: '14px 20px',
                       backgroundColor: '#f8fafc',
-                      borderRadius: '12px'
+                      borderRadius: '12px',
+                      boxShadow: highlightedRequestId === req.id ? '0 0 0 3px rgba(99,102,241,0.45)' : 'none'
                     }}>
                       <div>
                         <p style={{fontSize: '14px', fontWeight: '600', color: '#334155', margin: '0 0 2px 0'}}>
@@ -745,10 +934,58 @@ const Wallet = () => {
         ) : (
         /* Plan Requests Tab */
         <div style={{backgroundColor: '#fff', borderRadius: '20px', padding: '24px', boxShadow: '0 1px 3px rgba(0,0,0,0.06)'}}>
-          <h2 style={{fontSize: '18px', fontWeight: '700', color: '#334155', marginBottom: '20px'}}>Plan Requests</h2>
+          <h2 style={{fontSize: '18px', fontWeight: '700', color: '#334155', marginBottom: '4px'}}>Plan Requests</h2>
+          <p style={{fontSize: '13px', color: '#64748b', margin: '0 0 20px 0'}}>
+            Plan payments only — wallet recharges stay in the Recharge Requests tab.
+          </p>
+
+          {planOrders.length > 0 && (
+            <div style={{marginBottom: '24px'}}>
+              <h3 style={{fontSize: '14px', fontWeight: '600', color: '#6366f1', textTransform: 'uppercase', letterSpacing: '0.05em', margin: '8px 0'}}>Plan Payments</h3>
+              <div style={{display: 'flex', flexDirection: 'column', gap: '12px'}}>
+                {planOrders.filter(order => order.orderStatus === 'PENDING_APPROVAL').length > 0 && (
+                  <>
+                    <h4 style={{fontSize: '13px', fontWeight: '600', color: '#f59e0b', margin: '8px 0 0 0'}}>Pending Payment / Approval</h4>
+                    {planOrders.filter(order => order.orderStatus === 'PENDING_APPROVAL').map(order => (
+                      <PlanOrderCard
+                        key={order.id}
+                        order={order}
+                        highlighted={highlightedOrderId === order.id}
+                        onOpen={() => navigate(`/orders?orderId=${order.id}`)}
+                      />
+                    ))}
+                  </>
+                )}
+                {planOrders.filter(order => order.orderStatus !== 'PENDING_APPROVAL').length > 0 && (
+                  <>
+                    <h4 style={{fontSize: '13px', fontWeight: '600', color: '#64748b', margin: '12px 0 0 0'}}>Processed Plan Payments</h4>
+                    {planOrders.filter(order => order.orderStatus !== 'PENDING_APPROVAL').map(order => (
+                      <PlanOrderCard
+                        key={order.id}
+                        order={order}
+                        highlighted={highlightedOrderId === order.id}
+                        onOpen={() => navigate(`/orders?orderId=${order.id}`)}
+                      />
+                    ))}
+                  </>
+                )}
+              </div>
+              {!canReviewOrders && (
+                <p style={{fontSize: '12px', color: '#94a3b8', margin: '8px 0 0 0'}}>
+                  Only the main admin can review plan payments.
+                </p>
+              )}
+            </div>
+          )}
+
+          {subscriptionRequests.length > 0 && (
+            <h3 style={{fontSize: '14px', fontWeight: '600', color: '#6366f1', textTransform: 'uppercase', letterSpacing: '0.05em', margin: '8px 0'}}>Subscription Requests</h3>
+          )}
           
           {subscriptionRequests.length === 0 ? (
-            <p style={{fontSize: '14px', color: '#94a3b8', textAlign: 'center', padding: '40px 0'}}>No plan requests yet</p>
+            planOrders.length === 0 ? (
+              <p style={{fontSize: '14px', color: '#94a3b8', textAlign: 'center', padding: '40px 0'}}>No plan requests yet</p>
+            ) : null
           ) : (
             <div style={{display: 'flex', flexDirection: 'column', gap: '12px'}}>
               {/* Pending Requests First */}

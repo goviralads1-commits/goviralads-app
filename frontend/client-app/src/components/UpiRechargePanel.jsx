@@ -63,7 +63,7 @@ const SummaryRow = ({ label, children }) => (
   </div>
 );
 
-const UpiRechargePanel = ({ intent, paidRequest, submitting, error, onPay, onBack, onDone, purpose = 'WALLET_RECHARGE' }) => {
+const UpiRechargePanel = ({ intent, paidRequest, submitting, error, onPay, onBack, onDone, purpose = 'WALLET_RECHARGE', initialMethod = null }) => {
   const isSubscription = purpose === 'SUBSCRIPTION';
   // A service-plan order (Plans tab / Cart) pays for plans, not credits.
   const isPlanPurchase = purpose === 'PLAN_PURCHASE';
@@ -73,7 +73,9 @@ const UpiRechargePanel = ({ intent, paidRequest, submitting, error, onPay, onBac
   const hasSnapshotCredits = isSubscription && Number.isFinite(snapshotCredits) && snapshotCredits > 0;
   const grantedCredits = Number(paidRequest?.totalCredits ?? intent.totalCredits);
   const hasGrantedCredits = isSubscription && Number.isFinite(grantedCredits) && grantedCredits > 0;
-  const [method, setMethod] = useState(null); // null | 'UPI' | 'CARD'
+  // A plan checkout already chose UPI before this panel opened, so the panel can
+  // start on the QR/amount step. Other purposes still start on the chooser.
+  const [method, setMethod] = useState(initialMethod === 'UPI' ? 'UPI' : null); // null | 'UPI' | 'CARD'
   const [qrDataUrl, setQrDataUrl] = useState('');
   const [qrFailed, setQrFailed] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -171,16 +173,16 @@ const UpiRechargePanel = ({ intent, paidRequest, submitting, error, onPay, onBac
 
   // Records the attempt on the server BEFORE opening the UPI app. If recording
   // fails the app is never opened, so the client cannot pay against an
-  // untracked order.
+  // untracked order. Mobile browsers can refuse a `upi://` handoff that happens
+  // after an awaited request, so the verified screen always offers a real link
+  // that re-opens the same URI in a user gesture.
   const handlePay = async () => {
     if (submitting || expired) return;
     setPayError('');
     const recorded = await onPay();
     if (!recorded) return;
     try {
-      // Hands the EXACT same UPI URI that the QR encodes to the operating
-      // system, so Android/iOS show their installed UPI app chooser.
-      window.location.href = intent.upiUri;
+      window.location.assign(intent.upiUri);
     } catch {
       setPayError('Could not open a UPI app. Scan the QR above or copy the UPI ID.');
     }
@@ -229,6 +231,25 @@ const UpiRechargePanel = ({ intent, paidRequest, submitting, error, onPay, onBac
           <p style={{ fontSize: '12px', color: '#64748b', margin: '0 0 14px 0', textAlign: 'center' }}>
             Returned from your UPI app. Verification is still pending — nothing is credited yet.
           </p>
+        )}
+
+        {isMobile && (
+          <div style={{ textAlign: 'center', margin: '0 0 14px 0' }}>
+            <p style={{ fontSize: '12px', color: '#64748b', margin: '0 0 8px 0' }}>
+              UPI app did not open?
+            </p>
+            {/* A real anchor keeps this handoff inside a user gesture. */}
+            <a
+              href={intent.upiUri}
+              style={{
+                display: 'inline-block', padding: '10px 18px', borderRadius: '10px',
+                border: '1px solid #c7d2fe', background: '#eef2ff', color: '#4338ca',
+                fontSize: '13px', fontWeight: '700', textDecoration: 'none'
+              }}
+            >
+              Open UPI app again
+            </a>
+          </div>
         )}
 
         {/* Desktop cannot open a UPI app, so the QR the client was shown stays
@@ -511,7 +532,9 @@ const UpiRechargePanel = ({ intent, paidRequest, submitting, error, onPay, onBac
       <p style={{ fontSize: '11px', color: '#94a3b8', margin: '12px 0 0 0', lineHeight: 1.5, textAlign: 'center' }}>
         {isSubscription
           ? 'Manual verification: your subscription is activated only after an admin checks the bank credit.'
-          : 'Manual verification: wallet credits are added only after an admin checks the bank credit.'}
+          : isPlanPurchase
+            ? 'Manual verification: this order is approved and its tasks created only after an admin checks the bank credit.'
+            : 'Manual verification: wallet credits are added only after an admin checks the bank credit.'}
       </p>
     </div>
   );

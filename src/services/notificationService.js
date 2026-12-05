@@ -203,6 +203,10 @@ async function triggerNotificationEmail(notifData) {
     if (type === NOTIFICATION_TYPES.RECHARGE_REQUEST_SUBMITTED) {
       // Admin email for recharge request
       console.log('[NOTIF EMAIL] Sending RECHARGE_REQUEST_SUBMITTED email to admin:', recipientEmail);
+      // The CTA opens the same destination as the in-app notification: Wallet
+      // Management on its Recharge Requests tab, with the request preselected.
+      const rechargeRequestId = notifData.relatedEntity?.entityId;
+      const rechargeRequestsUrl = `${adminDashboardUrl}/wallet?tab=rechargeRequests${rechargeRequestId ? `&requestId=${rechargeRequestId}` : ''}`;
       await emailService.send({
         to: recipientEmail,
         subject: `💰 New Recharge Request - Go Viral Ads`,
@@ -218,7 +222,7 @@ async function triggerNotificationEmail(notifData) {
               <div style="padding: 32px;">
                 <h2 style="color: #1e293b; font-size: 18px; margin: 0 0 16px;">${notifData.title || 'New Recharge Request'}</h2>
                 <p style="color: #475569; font-size: 15px; line-height: 1.6; margin: 0 0 24px;">${notifData.message || 'A client has submitted a recharge request.'}</p>
-                <a href="${adminDashboardUrl}/recharges" style="display: inline-block; padding: 16px 40px; background: linear-gradient(135deg, #f59e0b, #d97706); color: #fff; text-decoration: none; border-radius: 12px; font-weight: 700; font-size: 16px; box-shadow: 0 4px 12px rgba(245,158,11,0.3);">
+                <a href="${rechargeRequestsUrl}" style="display: inline-block; padding: 16px 40px; background: linear-gradient(135deg, #f59e0b, #d97706); color: #fff; text-decoration: none; border-radius: 12px; font-weight: 700; font-size: 16px; box-shadow: 0 4px 12px rgba(245,158,11,0.3);">
                   📋 View Requests
                 </a>
               </div>
@@ -286,15 +290,22 @@ async function triggerNotificationEmail(notifData) {
       const icon = isApproved ? '✅' : '❌';
       const statusText = isApproved ? 'Approved' : 'Rejected';
       const gradient = isApproved ? '#22c55e, #16a34a' : '#ef4444, #dc2626';
+      // Approval emails carry the exact generated task: the CTA opens that task
+      // with its chat already open, where the client submits the content.
+      const taskUrl = isApproved ? notifData.taskUrl : null;
+      // Approval emails carry the same title as the in-app notification.
+      const emailTitle = taskUrl ? 'Your Plan is Approved – Content Required' : `Order ${statusText}`;
       const bodyText = isApproved 
-        ? 'Your order has been approved and work has started. You can track progress inside your dashboard.'
+        ? (taskUrl
+            ? 'Your plan purchase has been approved and your task is ready. Open your task to share the required links, instructions or files through the task chat.'
+            : 'Your order has been approved and work has started. You can track progress inside your dashboard.')
         : 'Your order has been rejected. If applicable, your wallet has been refunded. Please check your dashboard for details.';
       
       console.log('[NOTIF EMAIL] Sending ORDER email:', { type, to: recipientEmail });
       
       await emailService.send({
         to: recipientEmail,
-        subject: `${icon} Order ${statusText} - Go Viral Ads`,
+        subject: `${icon} ${emailTitle} - Go Viral Ads`,
         html: `
           <!DOCTYPE html>
           <html>
@@ -302,13 +313,13 @@ async function triggerNotificationEmail(notifData) {
           <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f8fafc; padding: 20px;">
             <div style="max-width: 500px; margin: 0 auto; background: #fff; border-radius: 16px; overflow: hidden; box-shadow: 0 4px 20px rgba(0,0,0,0.08);">
               <div style="background: linear-gradient(135deg, ${gradient}); padding: 32px; text-align: center;">
-                <h1 style="color: #fff; margin: 0; font-size: 24px;">Order ${statusText} ${icon}</h1>
+                <h1 style="color: #fff; margin: 0; font-size: 24px;">${emailTitle} ${icon}</h1>
               </div>
               <div style="padding: 32px;">
-                <h2 style="color: #1e293b; font-size: 18px; margin: 0 0 16px;">Order ${statusText}</h2>
+                <h2 style="color: #1e293b; font-size: 18px; margin: 0 0 16px;">${isApproved && taskUrl ? 'Your Plan is Approved' : `Order ${statusText}`}</h2>
                 <p style="color: #475569; font-size: 14px; line-height: 1.6; margin: 0 0 24px;">${bodyText}</p>
-                <a href="${dashboardUrl}/orders" style="display: inline-block; padding: 14px 32px; background: ${isApproved ? '#22c55e' : '#6366f1'}; color: #fff; text-decoration: none; border-radius: 12px; font-weight: 600; font-size: 14px;">
-                  View Orders
+                <a href="${taskUrl ? `${dashboardUrl}${taskUrl}` : `${dashboardUrl}/orders`}" style="display: inline-block; padding: 14px 32px; background: ${isApproved ? '#22c55e' : '#6366f1'}; color: #fff; text-decoration: none; border-radius: 12px; font-weight: 600; font-size: 14px;">
+                  ${taskUrl ? 'Open Task & Share Content' : 'View Orders'}
                 </a>
               </div>
               <div style="padding: 16px 32px; background: #f8fafc; text-align: center;">
