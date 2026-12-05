@@ -347,16 +347,13 @@ const Dashboard = () => {
     return (
       <div style={{ minHeight: '100vh', backgroundColor: '#f8fafc' }}>
         <Header />
-        <div style={{ maxWidth: '960px', margin: '0 auto', padding: '20px', paddingBottom: '100px' }}>
-          <div style={{ height: '160px', background: 'linear-gradient(90deg, #e2e8f0 25%, #edf2f7 50%, #e2e8f0 75%)', backgroundSize: '200% 100%', borderRadius: '24px', marginBottom: '24px', animation: 'shimmer 1.8s ease-in-out infinite' }} />
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '16px', marginBottom: '24px' }}>
-            {[1,2,3,4].map(i => (
-              <div key={i} style={{ height: '160px', background: 'linear-gradient(90deg, #e2e8f0 25%, #edf2f7 50%, #e2e8f0 75%)', backgroundSize: '200% 100%', borderRadius: '16px', animation: 'shimmer 1.8s ease-in-out infinite' }} />
-            ))}
-          </div>
-          <div style={{ height: '56px', background: 'linear-gradient(90deg, #e2e8f0 25%, #edf2f7 50%, #e2e8f0 75%)', backgroundSize: '200% 100%', borderRadius: '16px', marginBottom: '24px', animation: 'shimmer 1.8s ease-in-out infinite' }} />
+        <div style={{ maxWidth: '960px', margin: '0 auto', padding: '20px 20px 100px' }}>
+          {/* Placeholder blocks mirror the real page rhythm: hero, timeline card, summary strip, list rows. */}
+          <div style={{ height: '148px', background: 'linear-gradient(90deg, #e2e8f0 25%, #edf2f7 50%, #e2e8f0 75%)', backgroundSize: '200% 100%', borderRadius: '20px', marginBottom: '24px', animation: 'shimmer 1.8s ease-in-out infinite' }} />
+          <div style={{ height: '208px', background: 'linear-gradient(90deg, #e2e8f0 25%, #edf2f7 50%, #e2e8f0 75%)', backgroundSize: '200% 100%', borderRadius: '16px', marginBottom: '24px', animation: 'shimmer 1.8s ease-in-out infinite' }} />
+          <div style={{ height: '68px', background: 'linear-gradient(90deg, #e2e8f0 25%, #edf2f7 50%, #e2e8f0 75%)', backgroundSize: '200% 100%', borderRadius: '16px', marginBottom: '24px', animation: 'shimmer 1.8s ease-in-out infinite' }} />
           {[1,2].map(i => (
-            <div key={i} style={{ height: '100px', background: 'linear-gradient(90deg, #e2e8f0 25%, #edf2f7 50%, #e2e8f0 75%)', backgroundSize: '200% 100%', borderRadius: '16px', marginBottom: '12px', animation: 'shimmer 1.8s ease-in-out infinite' }} />
+            <div key={i} style={{ height: '92px', background: 'linear-gradient(90deg, #e2e8f0 25%, #edf2f7 50%, #e2e8f0 75%)', backgroundSize: '200% 100%', borderRadius: '14px', marginBottom: '12px', animation: 'shimmer 1.8s ease-in-out infinite' }} />
           ))}
         </div>
         <style>{`@keyframes shimmer { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } } @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.5; } }`}</style>
@@ -378,7 +375,7 @@ const Dashboard = () => {
       <div style={{ maxWidth: '960px', margin: '0 auto', padding: '0 20px 100px' }}>
         
         {/* HERO SECTION — Compact gradient card (no oversized hero) */}
-        <div style={{ background: 'linear-gradient(135deg, #1e1b4b 0%, #312e81 50%, #4338ca 100%)', borderRadius: '0 0 24px 24px', padding: '20px 20px 18px', marginBottom: '20px', position: 'relative', overflow: 'hidden' }}>
+        <div style={{ background: 'linear-gradient(135deg, #1e1b4b 0%, #312e81 50%, #4338ca 100%)', borderRadius: '20px', padding: '20px', marginTop: '20px', marginBottom: '24px', position: 'relative', overflow: 'hidden', boxShadow: '0 8px 24px rgba(49,46,129,0.18)' }}>
           <div style={{ position: 'absolute', top: '-40px', right: '-40px', width: '160px', height: '160px', borderRadius: '50%', background: 'rgba(99,102,241,0.2)' }} />
           <div style={{ position: 'absolute', bottom: '-20px', left: '-20px', width: '100px', height: '100px', borderRadius: '50%', background: 'rgba(139,92,246,0.15)' }} />
           <p style={{ fontSize: '12.5px', color: 'rgba(255,255,255,0.7)', margin: '0 0 2px 0', position: 'relative', zIndex: 1 }}>Welcome back,</p>
@@ -386,14 +383,14 @@ const Dashboard = () => {
           
           {/* Wallet Balance Card — the ONLY place credits are displayed on the dashboard.
               Three distinct states: loading ('…'), genuine zero (0 credits), failed request (retry). */}
-          <div style={{ background: 'rgba(255,255,255,0.1)', backdropFilter: 'blur(8px)', borderRadius: '16px', padding: '12px 14px', border: '1px solid rgba(255,255,255,0.15)', position: 'relative', zIndex: 1 }}>
+          <div style={{ background: 'rgba(255,255,255,0.08)', backdropFilter: 'blur(8px)', borderRadius: '14px', padding: '12px 14px', border: '1px solid rgba(255,255,255,0.14)', position: 'relative', zIndex: 1 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
               <div style={{ minWidth: 0 }}>
                 <p style={{ fontSize: '10.5px', color: 'rgba(255,255,255,0.6)', margin: '0 0 2px 0', fontWeight: '600', textTransform: 'uppercase', letterSpacing: '0.5px' }}>Available Credits</p>
                 {walletError ? (
                   <p style={{ fontSize: '13px', fontWeight: '600', color: 'rgba(255,255,255,0.85)', margin: 0 }}>Couldn't load your credits</p>
                 ) : (
-                  <p style={{ fontSize: 'clamp(20px, 5vw, 24px)', fontWeight: '800', color: '#fff', margin: 0, letterSpacing: '-0.5px', lineHeight: 1.1 }}>
+                  <p style={{ fontSize: 'clamp(22px, 5vw, 26px)', fontWeight: '800', color: '#fff', margin: 0, letterSpacing: '-0.5px', lineHeight: 1.1 }}>
                     {walletData ? (walletData.balance ?? ((walletData.walletCredits || 0) + (walletData.subscriptionCredits || 0))).toLocaleString() : '…'} <span style={{fontSize: '13px', opacity: 0.7}}>credits</span>
                   </p>
                 )}
@@ -402,12 +399,12 @@ const Dashboard = () => {
                 )}
               </div>
               {walletError ? (
-                <button onClick={retryWallet} style={{ padding: '8px 14px', background: '#fff', border: 'none', borderRadius: '10px', color: '#312e81', fontSize: '12px', fontWeight: '700', cursor: 'pointer', whiteSpace: 'nowrap', flexShrink: 0 }}>
+                <button onClick={retryWallet} className="gva-hero-cta" style={{ padding: '9px 14px', background: '#fff', border: 'none', borderRadius: '10px', color: '#312e81', fontSize: '12px', fontWeight: '700', cursor: 'pointer', whiteSpace: 'nowrap', flexShrink: 0, boxShadow: '0 2px 8px rgba(15,23,42,0.16)' }}>
                   {isAuthenticated() ? '↻ Retry' : 'Open Wallet'}
                 </button>
               ) : (
-                <button onClick={() => navigate('/wallet')} style={{ padding: '8px 14px', background: 'rgba(255,255,255,0.2)', border: '1px solid rgba(255,255,255,0.3)', borderRadius: '10px', color: '#fff', fontSize: '12px', fontWeight: '700', cursor: 'pointer', whiteSpace: 'nowrap', flexShrink: 0 }}>
-                  Recharge Wallet
+                <button onClick={() => navigate('/wallet')} className="gva-hero-cta" style={{ padding: '9px 14px', background: '#fff', border: '1px solid #fff', borderRadius: '10px', color: '#312e81', fontSize: '12px', fontWeight: '700', cursor: 'pointer', whiteSpace: 'nowrap', flexShrink: 0, boxShadow: '0 2px 8px rgba(15,23,42,0.16)' }}>
+                  Request Wallet Recharge
                 </button>
               )}
             </div>
@@ -457,17 +454,17 @@ const Dashboard = () => {
             /client/my-commissions (req.user.id-scoped); no duplicate commission value is created.
             Hidden when the client has no commission history (never a fake zero). */}
         {commissionData.overallTaskCount > 0 && (
-        <div onClick={() => navigate('/earnings-ledger')} style={{ marginBottom: '24px', background: 'linear-gradient(135deg, #ecfdf5 0%, #f0fdf4 100%)', borderRadius: '16px', padding: '16px 20px', border: '1px solid #bbf7d0', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', cursor: 'pointer' }}>
+        <div onClick={() => navigate('/earnings-ledger')} className="gva-card-hover" style={{ marginBottom: '24px', background: 'linear-gradient(135deg, #ecfdf5 0%, #f0fdf4 100%)', borderRadius: '16px', padding: '16px 18px', border: '1px solid #bbf7d0', boxShadow: '0 1px 2px rgba(15,23,42,0.04)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', cursor: 'pointer' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
             <div style={{ width: '40px', height: '40px', borderRadius: '12px', background: 'linear-gradient(135deg, #22c55e, #16a34a)', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
               <span style={{ fontSize: '18px' }}>💰</span>
             </div>
             <div>
               <p style={{ fontSize: '13px', color: '#15803d', margin: '0 0 2px 0', fontWeight: '600' }}>Commission Generated</p>
-              <p style={{ fontSize: '20px', fontWeight: '800', color: '#166534', margin: 0 }}>{(commissionData.overallTotal || 0).toLocaleString()} credits</p>
+              <p style={{ fontSize: '21px', fontWeight: '800', color: '#166534', margin: 0, letterSpacing: '-0.3px' }}>{(commissionData.overallTotal || 0).toLocaleString()} credits</p>
             </div>
           </div>
-          <div style={{ textAlign: 'right' }}>
+          <div style={{ textAlign: 'right', flexShrink: 0 }}>
             <p style={{ fontSize: '11px', color: '#16a34a', margin: '0 0 2px 0', fontWeight: '600' }}>{commissionData.overallTaskCount} tasks</p>
             <p style={{ fontSize: '12px', color: '#15803d', margin: 0, fontWeight: '700' }}>completed</p>
           </div>
@@ -476,13 +473,13 @@ const Dashboard = () => {
 
         {/* BANNER CAROUSEL */}
         {banners.length > 0 && (
-        <div style={{ position: 'relative', marginBottom: '20px' }}>
+        <div style={{ position: 'relative', marginBottom: '24px' }}>
           <div 
             className="banner-container"
             style={{ 
               background: banners[currentBanner]?.imageUrl ? `url(${banners[currentBanner].imageUrl})` : (banners[currentBanner]?.gradient || 'linear-gradient(135deg, #667eea 0%, #764ba2 100%)'),
-              borderRadius: '20px',
-              padding: '28px 22px',
+              borderRadius: '16px',
+              padding: '26px 22px',
               aspectRatio: '16 / 6',
               minHeight: '140px',
               display: 'flex',
@@ -494,7 +491,7 @@ const Dashboard = () => {
               backgroundSize: 'cover',
               backgroundPosition: 'center',
               backgroundRepeat: 'no-repeat',
-              boxShadow: '0 2px 16px rgba(0,0,0,0.10)'
+              boxShadow: '0 4px 16px rgba(15,23,42,0.08)'
             }}
           >
             <style>{`
@@ -527,7 +524,7 @@ const Dashboard = () => {
             )}
           </div>
           {banners.length > 1 && (
-          <div style={{ display: 'flex', justifyContent: 'center', gap: '6px', marginTop: '12px' }}>
+          <div style={{ display: 'flex', justifyContent: 'center', gap: '6px', marginTop: '10px' }}>
             {banners.map((_, idx) => (
               <button key={idx} onClick={() => setCurrentBanner(idx)} style={{ width: idx === currentBanner ? '20px' : '7px', height: '7px', borderRadius: '4px', border: 'none', cursor: 'pointer', backgroundColor: idx === currentBanner ? '#6366f1' : '#d1d5db', transition: 'all 0.3s ease' }} />
             ))}
@@ -541,14 +538,14 @@ const Dashboard = () => {
             on failure the section simply stays hidden, never inventing values. */}
         {isAuthenticated() && dashStats?.recentActivity?.last7Days && (
         <div style={{ marginBottom: '24px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '10px' }}>
-            <div style={{ width: '28px', height: '28px', borderRadius: '8px', background: 'linear-gradient(135deg, #f59e0b, #f97316)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '12px' }}>
+            <div style={{ width: '28px', height: '28px', borderRadius: '8px', background: 'linear-gradient(135deg, #f59e0b, #f97316)', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
               <span style={{ fontSize: '14px' }}>🕒</span>
             </div>
-            <h3 style={{ fontSize: '17px', fontWeight: '700', color: '#0f172a', margin: 0 }}>Recent Activity</h3>
+            <h3 style={{ fontSize: '17px', fontWeight: '700', color: '#0f172a', margin: 0, letterSpacing: '-0.2px' }}>Recent Activity</h3>
             <span style={{ fontSize: '11px', color: '#94a3b8', fontWeight: '600' }}>last 7 days</span>
           </div>
-          <div style={{ backgroundColor: '#fff', borderRadius: '12px', border: '1px solid #eef2f7', padding: '12px 14px', display: 'flex', gap: '18px', flexWrap: 'wrap', fontSize: '12.5px', color: '#475569' }}>
+          <div style={{ backgroundColor: '#fff', borderRadius: '16px', border: '1px solid #f1f5f9', padding: '14px 16px', display: 'flex', gap: '20px', flexWrap: 'wrap', fontSize: '13px', color: '#475569' }}>
             <span><b style={{ color: '#0f172a' }}>{(dashStats.recentActivity.last7Days.spending || 0).toLocaleString()}</b> credits spent</span>
             <span><b style={{ color: '#0f172a' }}>{dashStats.recentActivity.last7Days.tasksCreated || 0}</b> new tasks created</span>
           </div>
@@ -558,15 +555,15 @@ const Dashboard = () => {
         {/* ACTIVE TASKS */}
         {activeTasks.length > 0 && (
         <div style={{ marginBottom: '24px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '14px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '12px' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-              <div style={{ width: '28px', height: '28px', borderRadius: '8px', background: 'linear-gradient(135deg, #22c55e, #16a34a)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+              <div style={{ width: '28px', height: '28px', borderRadius: '8px', background: 'linear-gradient(135deg, #22c55e, #16a34a)', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
                 <span style={{ fontSize: '14px' }}>⚡</span>
               </div>
-              <h3 style={{ fontSize: '17px', fontWeight: '700', color: '#0f172a', margin: 0 }}>Active Tasks</h3>
-              <span style={{ backgroundColor: '#dcfce7', color: '#16a34a', padding: '2px 8px', borderRadius: '6px', fontSize: '11px', fontWeight: '700' }}>{activeTasks.length}</span>
+              <h3 style={{ fontSize: '17px', fontWeight: '700', color: '#0f172a', margin: 0, letterSpacing: '-0.2px' }}>Active Tasks</h3>
+              <span style={{ backgroundColor: '#dcfce7', color: '#16a34a', padding: '2px 8px', borderRadius: '8px', fontSize: '11px', fontWeight: '700' }}>{activeTasks.length}</span>
             </div>
-            <button onClick={() => navigate('/tasks')} style={{ fontSize: '13px', color: '#6366f1', fontWeight: '600', background: 'none', border: 'none', cursor: 'pointer' }}>
+            <button onClick={() => navigate('/tasks')} className="gva-link" style={{ fontSize: '13px', color: '#6366f1', fontWeight: '600', background: 'none', border: 'none', cursor: 'pointer', whiteSpace: 'nowrap' }}>
               View All →
             </button>
           </div>
@@ -575,7 +572,8 @@ const Dashboard = () => {
               <div 
                 key={task.id || task._id} 
                 onClick={() => navigate(`/tasks/${task.id || task._id}`)}
-                style={{ backgroundColor: '#fff', borderRadius: '16px', padding: '14px 16px', boxShadow: '0 2px 8px rgba(0,0,0,0.06)', border: '1px solid #eef2f7', cursor: 'pointer', transition: 'box-shadow 0.2s ease' }}
+                className="gva-row"
+                style={{ backgroundColor: '#fff', borderRadius: '14px', padding: '14px 16px', boxShadow: '0 1px 2px rgba(15,23,42,0.04)', border: '1px solid #f1f5f9', cursor: 'pointer' }}
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
                   <span style={{ width: '40px', height: '40px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', borderRadius: '12px', fontSize: '20px', background: 'linear-gradient(135deg, #dcfce7, #bbf7d0)', flexShrink: 0 }}>{task.icon || '📝'}</span>
@@ -598,19 +596,20 @@ const Dashboard = () => {
         {/* PENDING ADMIN REVIEW TASKS */}
         {pendingTasks.length > 0 && (
         <div style={{ marginBottom: '24px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '14px' }}>
-            <div style={{ width: '28px', height: '28px', borderRadius: '8px', background: 'linear-gradient(135deg, #fbbf24, #f59e0b)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '12px' }}>
+            <div style={{ width: '28px', height: '28px', borderRadius: '8px', background: 'linear-gradient(135deg, #fbbf24, #f59e0b)', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
               <span style={{ fontSize: '14px' }}>⏳</span>
             </div>
-            <h3 style={{ fontSize: '17px', fontWeight: '700', color: '#0f172a', margin: 0 }}>Pending Review</h3>
-            <span style={{ backgroundColor: '#fef3c7', color: '#d97706', padding: '2px 8px', borderRadius: '6px', fontSize: '11px', fontWeight: '700' }}>{pendingTasks.length}</span>
+            <h3 style={{ fontSize: '17px', fontWeight: '700', color: '#0f172a', margin: 0, letterSpacing: '-0.2px' }}>Pending Review</h3>
+            <span style={{ backgroundColor: '#fef3c7', color: '#d97706', padding: '2px 8px', borderRadius: '8px', fontSize: '11px', fontWeight: '700' }}>{pendingTasks.length}</span>
           </div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
             {pendingTasks.map(task => (
               <div 
                 key={task.id || task._id} 
                 onClick={() => navigate(`/tasks/${task.id || task._id}`)}
-                style={{ backgroundColor: '#fffbeb', borderRadius: '16px', padding: '14px 16px', boxShadow: '0 2px 8px rgba(0,0,0,0.04)', border: '1px solid #fde68a', borderLeft: '4px solid #f59e0b', cursor: 'pointer', transition: 'box-shadow 0.2s ease' }}
+                className="gva-row"
+                style={{ backgroundColor: '#fffbeb', borderRadius: '14px', padding: '14px 16px', boxShadow: '0 1px 2px rgba(15,23,42,0.04)', border: '1px solid #fde68a', borderLeft: '3px solid #f59e0b', cursor: 'pointer' }}
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
                   <span style={{ width: '40px', height: '40px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', borderRadius: '12px', fontSize: '20px', background: 'linear-gradient(135deg, #fef3c7, #fde68a)', flexShrink: 0 }}>{task.icon || '📝'}</span>
@@ -632,14 +631,14 @@ const Dashboard = () => {
         {/* RECENTLY COMPLETED TASKS (position 12 — before Featured Plans per approved sequence) */}
         {completedTasks.length > 0 && (
         <div style={{ marginBottom: '24px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '14px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '12px' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-              <div style={{ width: '28px', height: '28px', borderRadius: '8px', background: 'linear-gradient(135deg, #94a3b8, #64748b)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+              <div style={{ width: '28px', height: '28px', borderRadius: '8px', background: 'linear-gradient(135deg, #94a3b8, #64748b)', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
                 <span style={{ fontSize: '14px' }}>✅</span>
               </div>
-              <h3 style={{ fontSize: '17px', fontWeight: '700', color: '#0f172a', margin: 0 }}>Recently Completed</h3>
+              <h3 style={{ fontSize: '17px', fontWeight: '700', color: '#0f172a', margin: 0, letterSpacing: '-0.2px' }}>Recently Completed</h3>
             </div>
-            <button onClick={() => navigate('/tasks')} style={{ fontSize: '13px', color: '#6366f1', fontWeight: '600', background: 'none', border: 'none', cursor: 'pointer' }}>
+            <button onClick={() => navigate('/tasks')} className="gva-link" style={{ fontSize: '13px', color: '#6366f1', fontWeight: '600', background: 'none', border: 'none', cursor: 'pointer', whiteSpace: 'nowrap' }}>
               View All →
             </button>
           </div>
@@ -648,10 +647,11 @@ const Dashboard = () => {
               <div 
                 key={task.id || task._id} 
                 onClick={() => navigate(`/tasks/${task.id || task._id}`)}
-                style={{ backgroundColor: '#fff', borderRadius: '14px', padding: '10px 14px', boxShadow: '0 1px 4px rgba(0,0,0,0.04)', border: '1px solid #eef2f7', cursor: 'pointer', transition: 'box-shadow 0.2s ease' }}
+                className="gva-row"
+                style={{ backgroundColor: '#fff', borderRadius: '14px', padding: '12px 16px', boxShadow: '0 1px 2px rgba(15,23,42,0.04)', border: '1px solid #f1f5f9', cursor: 'pointer' }}
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-                  <span style={{ width: '34px', height: '34px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', borderRadius: '10px', fontSize: '17px', background: '#f1f5f9', flexShrink: 0 }}>{task.icon || '📝'}</span>
+                  <span style={{ width: '36px', height: '36px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', borderRadius: '10px', fontSize: '18px', background: '#f1f5f9', flexShrink: 0 }}>{task.icon || '📝'}</span>
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <p style={{ fontWeight: '700', color: '#0f172a', fontSize: '14px', margin: '0 0 2px 0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{task.title}</p>
                     {/* Audit: no date shown — Task has no completedAt field and updatedAt is
@@ -669,15 +669,15 @@ const Dashboard = () => {
         {/* FEATURED PLANS */}
         {featuredSection.isEnabled && (
         <div style={{ marginBottom: '24px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '14px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <div style={{ width: '28px', height: '28px', borderRadius: '8px', background: 'linear-gradient(135deg, #6366f1, #4f46e5)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '12px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+              <div style={{ width: '28px', height: '28px', borderRadius: '8px', background: 'linear-gradient(135deg, #6366f1, #4f46e5)', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
                 <span style={{ fontSize: '14px' }}>{featuredSection.icon || '⭐'}</span>
               </div>
-              <h3 style={{ fontSize: '17px', fontWeight: '700', color: '#0f172a', margin: 0 }}>{featuredSection.title || 'Featured Plans'}</h3>
+              <h3 style={{ fontSize: '17px', fontWeight: '700', color: '#0f172a', margin: 0, letterSpacing: '-0.2px' }}>{featuredSection.title || 'Featured Plans'}</h3>
             </div>
             {config?.featuredPlansConfig?.showSeeAllButton !== false && (
-            <button onClick={() => navigate('/plans')} style={{ fontSize: '13px', color: '#6366f1', fontWeight: '600', background: 'none', border: 'none', cursor: 'pointer' }}>
+            <button onClick={() => navigate('/plans')} className="gva-link" style={{ fontSize: '13px', color: '#6366f1', fontWeight: '600', background: 'none', border: 'none', cursor: 'pointer', whiteSpace: 'nowrap' }}>
               {config?.featuredPlansConfig?.seeAllButtonText || 'See All'} →
             </button>
             )}
@@ -692,7 +692,8 @@ const Dashboard = () => {
                 <div 
                   key={plan.id || idx} 
                   onClick={() => navigate(`/plans/${plan.id}`)}
-                  style={{ backgroundColor: '#fff', borderRadius: '16px', overflow: 'hidden', boxShadow: '0 2px 8px rgba(0,0,0,0.06)', border: '1px solid #eef2f7', cursor: 'pointer', transition: 'box-shadow 0.2s ease' }}
+                  className="gva-card-hover"
+                  style={{ backgroundColor: '#fff', borderRadius: '14px', overflow: 'hidden', boxShadow: '0 1px 2px rgba(15,23,42,0.04)', border: '1px solid #f1f5f9', cursor: 'pointer' }}
                 >
                   {/* 1:1 Aspect Ratio Container */}
                   <div style={{ position: 'relative', width: '100%', paddingBottom: '100%', backgroundColor: '#f4f6fa', overflow: 'hidden' }}>
@@ -736,7 +737,7 @@ const Dashboard = () => {
 
         {/* SEE MORE BUTTON */}
         {seeMoreSection.isEnabled && config?.seeMoreButtonConfig?.isEnabled !== false && (
-        <div style={{ marginBottom: '28px' }}>
+        <div style={{ marginBottom: '24px' }}>
           <button 
             onClick={() => {
               if (config?.seeMoreButtonConfig?.linkType === 'external') {
@@ -745,7 +746,8 @@ const Dashboard = () => {
                 navigate(config?.seeMoreButtonConfig?.link || '/plans');
               }
             }}
-            style={{ width: '100%', padding: '16px 20px', background: 'linear-gradient(135deg, #6366f1 0%, #4f46e5 100%)', color: '#fff', fontSize: '15px', fontWeight: '700', borderRadius: '14px', border: 'none', cursor: 'pointer', boxShadow: '0 4px 16px rgba(99,102,241,0.28)', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px', transition: 'box-shadow 0.2s ease' }}
+            className="gva-primary-btn"
+            style={{ width: '100%', padding: '16px 20px', background: 'linear-gradient(135deg, #6366f1 0%, #4f46e5 100%)', color: '#fff', fontSize: '15px', fontWeight: '700', borderRadius: '12px', border: 'none', cursor: 'pointer', boxShadow: '0 4px 16px rgba(99,102,241,0.22)', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px' }}
           >
             {config?.seeMoreButtonConfig?.text || 'See More Plans'}
           </button>
@@ -756,15 +758,17 @@ const Dashboard = () => {
 
         {/* UPDATES SECTION */}
         {updatesSection.isEnabled && (
-        <div style={{ marginBottom: '28px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '14px', backgroundColor: '#fff', borderRadius: '14px', padding: '10px 16px', border: '1px solid #eef2f7', boxShadow: '0 1px 3px rgba(0,0,0,0.04)' }}>
-            <span style={{ fontSize: '20px' }}>{config?.updatesSectionConfig?.icon || '🔄'}</span>
-            <h3 style={{ fontSize: '17px', fontWeight: '700', color: '#0f172a', margin: 0 }}>{config?.updatesSectionConfig?.title || 'Updates'}</h3>
-            <span style={{ backgroundColor: '#e0f2fe', color: '#0369a1', padding: '2px 8px', borderRadius: '6px', fontSize: '11px', fontWeight: '700' }}>{updates.length}</span>
+        <div style={{ marginBottom: '24px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '12px' }}>
+            <div style={{ width: '28px', height: '28px', borderRadius: '8px', background: 'linear-gradient(135deg, #3b82f6, #2563eb)', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+              <span style={{ fontSize: '14px' }}>{config?.updatesSectionConfig?.icon || '🔄'}</span>
+            </div>
+            <h3 style={{ fontSize: '17px', fontWeight: '700', color: '#0f172a', margin: 0, letterSpacing: '-0.2px' }}>{config?.updatesSectionConfig?.title || 'Updates'}</h3>
+            <span style={{ backgroundColor: '#e0f2fe', color: '#0369a1', padding: '2px 8px', borderRadius: '8px', fontSize: '11px', fontWeight: '700' }}>{updates.length}</span>
           </div>
           {updates.length === 0 ? (
-            <div style={{ backgroundColor: '#fff', borderRadius: '14px', padding: '32px', textAlign: 'center', border: '1px solid #eef2f7' }}>
-              <div style={{ fontSize: '36px', marginBottom: '12px', opacity: 0.5 }}>{config?.updatesSectionConfig?.emptyIcon || '📭'}</div>
+            <div style={{ backgroundColor: '#fff', borderRadius: '16px', padding: '28px', textAlign: 'center', border: '1px solid #f1f5f9' }}>
+              <div style={{ fontSize: '30px', marginBottom: '10px', opacity: 0.5 }}>{config?.updatesSectionConfig?.emptyIcon || '📭'}</div>
               <p style={{ color: '#64748b', margin: 0, fontSize: '14px' }}>{config?.updatesSectionConfig?.emptyText || 'No updates at the moment'}</p>
             </div>
           ) : (
@@ -773,7 +777,8 @@ const Dashboard = () => {
                 <div 
                   key={notice.id} 
                   onClick={() => handleViewNotice(notice)}
-                  style={{ backgroundColor: '#fff', borderRadius: '14px', padding: '16px', boxShadow: '0 1px 4px rgba(0,0,0,0.07)', borderLeft: '3px solid #3b82f6', border: '1px solid #eef2f7', cursor: 'pointer', transition: 'box-shadow 0.2s ease' }}
+                  className="gva-row"
+                  style={{ backgroundColor: '#fff', borderRadius: '14px', padding: '16px', boxShadow: '0 1px 2px rgba(15,23,42,0.04)', border: '1px solid #f1f5f9', borderLeft: '3px solid #3b82f6', cursor: 'pointer' }}
                 >
                   <div style={{ display: 'flex', alignItems: 'flex-start', gap: '12px' }}>
                     {notice.imageUrl ? (
@@ -786,7 +791,7 @@ const Dashboard = () => {
                     <div style={{ flex: 1, minWidth: 0 }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '4px' }}>
                         <span style={{ fontWeight: '700', color: '#0f172a', fontSize: '15px' }}>{notice.title}</span>
-                        {notice.isPinned && <span style={{ fontSize: '11px', backgroundColor: '#fef3c7', color: '#d97706', padding: '2px 8px', borderRadius: '6px' }}>📌 Pinned</span>}
+                        {notice.isPinned && <span style={{ fontSize: '11px', backgroundColor: '#fef3c7', color: '#d97706', padding: '2px 8px', borderRadius: '8px' }}>📌 Pinned</span>}
                       </div>
                       <p style={{ fontSize: '14px', color: '#64748b', margin: '0 0 6px 0', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{notice.content}</p>
                       <span style={{ fontSize: '12px', color: '#94a3b8' }}>{new Date(notice.createdAt).toLocaleDateString()}</span>
@@ -804,15 +809,17 @@ const Dashboard = () => {
 
         {/* REQUIREMENTS SECTION */}
         {requirementsSection.isEnabled && (
-        <div style={{ marginBottom: '28px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '14px', backgroundColor: '#fff', borderRadius: '14px', padding: '10px 16px', border: '1px solid #eef2f7', boxShadow: '0 1px 3px rgba(0,0,0,0.04)' }}>
-            <span style={{ fontSize: '20px' }}>{config?.requirementsSectionConfig?.icon || '📋'}</span>
-            <h3 style={{ fontSize: '17px', fontWeight: '700', color: '#0f172a', margin: 0 }}>{config?.requirementsSectionConfig?.title || 'Requirements'}</h3>
-            <span style={{ backgroundColor: '#ffedd5', color: '#c2410c', padding: '2px 8px', borderRadius: '6px', fontSize: '11px', fontWeight: '700' }}>{requirements.length}</span>
+        <div style={{ marginBottom: '24px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '12px' }}>
+            <div style={{ width: '28px', height: '28px', borderRadius: '8px', background: 'linear-gradient(135deg, #f59e0b, #ea580c)', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+              <span style={{ fontSize: '14px' }}>{config?.requirementsSectionConfig?.icon || '📋'}</span>
+            </div>
+            <h3 style={{ fontSize: '17px', fontWeight: '700', color: '#0f172a', margin: 0, letterSpacing: '-0.2px' }}>{config?.requirementsSectionConfig?.title || 'Requirements'}</h3>
+            <span style={{ backgroundColor: '#ffedd5', color: '#c2410c', padding: '2px 8px', borderRadius: '8px', fontSize: '11px', fontWeight: '700' }}>{requirements.length}</span>
           </div>
           {requirements.length === 0 ? (
-            <div style={{ backgroundColor: '#fff', borderRadius: '14px', padding: '32px', textAlign: 'center', border: '1px solid #eef2f7' }}>
-              <div style={{ fontSize: '36px', marginBottom: '12px', opacity: 0.5 }}>{config?.requirementsSectionConfig?.emptyIcon || '✅'}</div>
+            <div style={{ backgroundColor: '#fff', borderRadius: '16px', padding: '28px', textAlign: 'center', border: '1px solid #f1f5f9' }}>
+              <div style={{ fontSize: '30px', marginBottom: '10px', opacity: 0.5 }}>{config?.requirementsSectionConfig?.emptyIcon || '✅'}</div>
               <p style={{ color: '#64748b', margin: 0, fontSize: '14px' }}>{config?.requirementsSectionConfig?.emptyText || 'All caught up! No requirements pending.'}</p>
             </div>
           ) : (
@@ -821,7 +828,8 @@ const Dashboard = () => {
                 <div 
                   key={notice.id} 
                   onClick={() => handleViewNotice(notice)}
-                  style={{ backgroundColor: '#fff', borderRadius: '14px', padding: '16px', boxShadow: '0 1px 4px rgba(0,0,0,0.07)', borderLeft: `3px solid ${notice.priority === 'URGENT' ? '#ef4444' : notice.priority === 'HIGH' ? '#f59e0b' : '#22c55e'}`, border: '1px solid #eef2f7', cursor: 'pointer', transition: 'box-shadow 0.2s ease' }}
+                  className="gva-row"
+                  style={{ backgroundColor: '#fff', borderRadius: '14px', padding: '16px', boxShadow: '0 1px 2px rgba(15,23,42,0.04)', border: '1px solid #f1f5f9', borderLeft: `3px solid ${notice.priority === 'URGENT' ? '#ef4444' : notice.priority === 'HIGH' ? '#f59e0b' : '#22c55e'}`, cursor: 'pointer' }}
                 >
                   <div style={{ display: 'flex', alignItems: 'flex-start', gap: '12px' }}>
                     <div style={{ width: '44px', height: '44px', borderRadius: '10px', backgroundColor: notice.responseRequired && !notice.hasResponded ? '#fee2e2' : '#f0fdf4', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
@@ -830,12 +838,12 @@ const Dashboard = () => {
                     <div style={{ flex: 1, minWidth: 0 }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '4px' }}>
                         <span style={{ fontWeight: '700', color: '#0f172a', fontSize: '15px' }}>{notice.title}</span>
-                        {notice.isPinned && <span style={{ fontSize: '11px', backgroundColor: '#fef3c7', color: '#d97706', padding: '2px 8px', borderRadius: '6px' }}>📌</span>}
+                        {notice.isPinned && <span style={{ fontSize: '11px', backgroundColor: '#fef3c7', color: '#d97706', padding: '2px 8px', borderRadius: '8px' }}>📌</span>}
                         {notice.responseRequired && !notice.hasResponded && (
-                          <span style={{ fontSize: '11px', backgroundColor: '#fee2e2', color: '#dc2626', padding: '2px 8px', borderRadius: '6px' }}>Action Required</span>
+                          <span style={{ fontSize: '11px', backgroundColor: '#fee2e2', color: '#dc2626', padding: '2px 8px', borderRadius: '8px' }}>Action Required</span>
                         )}
                         {notice.hasResponded && (
-                          <span style={{ fontSize: '11px', backgroundColor: '#dcfce7', color: '#16a34a', padding: '2px 8px', borderRadius: '6px' }}>Responded</span>
+                          <span style={{ fontSize: '11px', backgroundColor: '#dcfce7', color: '#16a34a', padding: '2px 8px', borderRadius: '8px' }}>Responded</span>
                         )}
                       </div>
                       <p style={{ fontSize: '14px', color: '#64748b', margin: '0 0 6px 0', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{notice.content}</p>
@@ -854,15 +862,17 @@ const Dashboard = () => {
 
         {/* PROMOTIONS SECTION */}
         {promotionsSection.isEnabled && (
-        <div style={{ marginBottom: '28px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '14px', backgroundColor: '#fff', borderRadius: '14px', padding: '10px 16px', border: '1px solid #eef2f7', boxShadow: '0 1px 3px rgba(0,0,0,0.04)' }}>
-            <span style={{ fontSize: '20px' }}>{promotionsSectionConfig.icon}</span>
-            <h3 style={{ fontSize: '17px', fontWeight: '700', color: '#0f172a', margin: 0 }}>{promotionsSectionConfig.title}</h3>
-            <span style={{ backgroundColor: '#fed7aa', color: '#c2410c', padding: '2px 8px', borderRadius: '6px', fontSize: '11px', fontWeight: '700' }}>{promotions.length}</span>
+        <div style={{ marginBottom: '24px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '12px' }}>
+            <div style={{ width: '28px', height: '28px', borderRadius: '8px', background: 'linear-gradient(135deg, #ec4899, #db2777)', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+              <span style={{ fontSize: '14px' }}>{promotionsSectionConfig.icon}</span>
+            </div>
+            <h3 style={{ fontSize: '17px', fontWeight: '700', color: '#0f172a', margin: 0, letterSpacing: '-0.2px' }}>{promotionsSectionConfig.title}</h3>
+            <span style={{ backgroundColor: '#fed7aa', color: '#c2410c', padding: '2px 8px', borderRadius: '8px', fontSize: '11px', fontWeight: '700' }}>{promotions.length}</span>
           </div>
           {promotions.length === 0 ? (
-            <div style={{ backgroundColor: '#fff', borderRadius: '14px', padding: '32px', textAlign: 'center', border: '1px solid #eef2f7' }}>
-              <div style={{ fontSize: '36px', marginBottom: '12px', opacity: 0.5 }}>{promotionsSectionConfig.emptyIcon}</div>
+            <div style={{ backgroundColor: '#fff', borderRadius: '16px', padding: '28px', textAlign: 'center', border: '1px solid #f1f5f9' }}>
+              <div style={{ fontSize: '30px', marginBottom: '10px', opacity: 0.5 }}>{promotionsSectionConfig.emptyIcon}</div>
               <p style={{ color: '#64748b', margin: 0, fontSize: '14px' }}>{promotionsSectionConfig.emptyText}</p>
             </div>
           ) : (
@@ -871,7 +881,8 @@ const Dashboard = () => {
               <div 
                 key={notice.id} 
                 onClick={() => handleViewNotice(notice)}
-                style={{ backgroundColor: '#fff', borderRadius: '14px', padding: '16px', boxShadow: '0 1px 4px rgba(0,0,0,0.07)', borderLeft: '3px solid #f97316', border: '1px solid #eef2f7', cursor: 'pointer', transition: 'box-shadow 0.2s ease' }}
+                className="gva-row"
+                style={{ backgroundColor: '#fff', borderRadius: '14px', padding: '16px', boxShadow: '0 1px 2px rgba(15,23,42,0.04)', border: '1px solid #f1f5f9', borderLeft: '3px solid #f97316', cursor: 'pointer' }}
               >
                 <div style={{ display: 'flex', alignItems: 'flex-start', gap: '12px' }}>
                   <div style={{ width: '44px', height: '44px', borderRadius: '10px', backgroundColor: '#ffedd5', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
@@ -880,12 +891,12 @@ const Dashboard = () => {
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '4px' }}>
                       <span style={{ fontWeight: '700', color: '#0f172a', fontSize: '15px' }}>{notice.title}</span>
-                      {notice.isPinned && <span style={{ fontSize: '11px', backgroundColor: '#fef3c7', color: '#d97706', padding: '2px 8px', borderRadius: '6px' }}>📌</span>}
+                      {notice.isPinned && <span style={{ fontSize: '11px', backgroundColor: '#fef3c7', color: '#d97706', padding: '2px 8px', borderRadius: '8px' }}>📌</span>}
                       {notice.responseRequired && !notice.hasResponded && (
-                        <span style={{ fontSize: '11px', backgroundColor: '#fee2e2', color: '#dc2626', padding: '2px 8px', borderRadius: '6px' }}>Action Required</span>
+                        <span style={{ fontSize: '11px', backgroundColor: '#fee2e2', color: '#dc2626', padding: '2px 8px', borderRadius: '8px' }}>Action Required</span>
                       )}
                       {notice.hasResponded && (
-                        <span style={{ fontSize: '11px', backgroundColor: '#dcfce7', color: '#16a34a', padding: '2px 8px', borderRadius: '6px' }}>Responded</span>
+                        <span style={{ fontSize: '11px', backgroundColor: '#dcfce7', color: '#16a34a', padding: '2px 8px', borderRadius: '8px' }}>Responded</span>
                       )}
                     </div>
                     <p style={{ fontSize: '14px', color: '#64748b', margin: '0 0 6px 0', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{notice.content}</p>
@@ -905,8 +916,8 @@ const Dashboard = () => {
 
       {/* NOTICE DETAIL MODAL */}
       {selectedNotice && (
-        <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(0,0,0,0.55)', zIndex: 1000, display: 'flex', alignItems: 'flex-end', justifyContent: 'center' }}>
-          <div style={{ backgroundColor: '#fff', borderRadius: '20px 20px 0 0', width: '100%', maxWidth: '600px', maxHeight: '90vh', overflow: 'hidden' }}>
+        <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(15,23,42,0.55)', zIndex: 1000, display: 'flex', alignItems: 'flex-end', justifyContent: 'center' }}>
+          <div style={{ backgroundColor: '#fff', borderRadius: '20px 20px 0 0', width: '100%', maxWidth: '600px', maxHeight: '90vh', overflow: 'hidden', boxShadow: '0 -8px 32px rgba(15,23,42,0.18)' }}>
             <div style={{ padding: '20px', borderBottom: '1px solid #eef2f7', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
               <h3 style={{ fontSize: '18px', fontWeight: '700', margin: 0 }}>{selectedNotice.type === 'REQUIREMENT' ? '📋 Requirement' : selectedNotice.type === 'PROMOTION' ? '🎁 Promotion' : '🔄 Update'}</h3>
               <button 
@@ -1014,12 +1025,19 @@ const Dashboard = () => {
         /* Responsive grids: mobile-first 2 columns, expanding on wider screens.
            Featured plans go 4-up on desktop so cards don't consume excessive vertical space. */
         .gva-plans-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
-        .gva-analytics-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
-        @media (min-width: 640px) {
-          .gva-analytics-grid { grid-template-columns: repeat(3, 1fr); gap: 10px; }
-        }
         @media (min-width: 768px) {
           .gva-plans-grid { grid-template-columns: repeat(4, 1fr); gap: 14px; }
+        }
+        /* Shared interaction states for clickable cards and section links (visual only). */
+        .gva-row, .gva-card-hover { transition: box-shadow 0.18s ease, border-color 0.18s ease; }
+        .gva-row:hover { box-shadow: 0 4px 14px rgba(15,23,42,0.07); border-color: #e2e8f0; }
+        .gva-card-hover:hover { box-shadow: 0 6px 18px rgba(15,23,42,0.08); border-color: #e2e8f0; }
+        .gva-link { transition: color 0.15s ease; }
+        .gva-link:hover { color: #4f46e5; }
+        .gva-primary-btn { transition: box-shadow 0.18s ease; }
+        .gva-primary-btn:hover { box-shadow: 0 6px 20px rgba(99,102,241,0.3); }
+        @media (max-width: 480px) {
+          .gva-hero-cta { width: 100%; }
         }
         @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.5; } }
       `}</style>
