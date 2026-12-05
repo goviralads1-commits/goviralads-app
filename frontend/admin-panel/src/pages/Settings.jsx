@@ -17,6 +17,9 @@ const Settings = () => {
     whatsappNumber: '',
     planInquiryWhatsApp: '',
     planInquiryWhatsAppEnabled: false,
+    upiId: '',
+    upiPayeeName: 'Go Viral Ads',
+    upiEnabled: false,
     socialLinks: { facebook: '', instagram: '', twitter: '', linkedin: '', youtube: '' },
     downloadApp: { enabled: false, url: '' },
     subscriptionReminders: {
@@ -63,6 +66,9 @@ const Settings = () => {
         whatsappNumber: res.data.settings.whatsappNumber || '',
         planInquiryWhatsApp: res.data.settings.planInquiryWhatsApp || '',
         planInquiryWhatsAppEnabled: Boolean(res.data.settings.planInquiryWhatsAppEnabled),
+        upiId: res.data.settings.upiId || '',
+        upiPayeeName: res.data.settings.upiPayeeName || 'Go Viral Ads',
+        upiEnabled: Boolean(res.data.settings.upiEnabled),
         socialLinks: {
           facebook: res.data.settings.socialLinks?.facebook || '',
           instagram: res.data.settings.socialLinks?.instagram || '',
@@ -120,6 +126,16 @@ const Settings = () => {
     const inquiryDigits = String(formData.planInquiryWhatsApp || '').replace(/[^0-9]/g, '');
     if (inquiryDigits.length < 7 || inquiryDigits.length > 15) {
       setToast({ type: 'error', message: 'Plan Inquiry WhatsApp Number must be a valid phone number (7-15 digits)' });
+      return;
+    }
+    // Mirrors the backend VPA rule in src/routes/admin.js.
+    const upiIdValue = String(formData.upiId || '').trim();
+    if (upiIdValue && !/^[a-zA-Z0-9._-]{2,256}@[a-zA-Z]{2,64}$/.test(upiIdValue)) {
+      setToast({ type: 'error', message: 'UPI ID must be a valid VPA (e.g. yourname@bank)' });
+      return;
+    }
+    if (formData.upiEnabled && !upiIdValue) {
+      setToast({ type: 'error', message: 'Enter a UPI ID before enabling UPI recharge' });
       return;
     }
     try {
@@ -796,6 +812,68 @@ const Settings = () => {
                 </div>
               </>
             )}
+          </div>
+
+          {/* Payment (UPI) */}
+          <div style={{ borderTop: '1px solid #e2e8f0', paddingTop: '24px', marginBottom: '24px' }}>
+            <h2 style={{ fontSize: '17px', fontWeight: '800', color: '#0f172a', margin: '0 0 6px 0' }}>
+              Payment (UPI)
+            </h2>
+            <p style={{ fontSize: '13px', color: '#64748b', margin: '0 0 18px 0' }}>
+              Powers the dynamic UPI QR on the client Wallet recharge screen. Bank credits are still verified manually by an admin — no automatic payment verification.
+            </p>
+
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '20px', marginBottom: '18px' }}>
+              <div>
+                <label style={{ display: 'block', fontSize: '14px', fontWeight: '600', color: '#334155', marginBottom: '8px' }}>
+                  UPI ID
+                </label>
+                <input
+                  type="text"
+                  value={formData.upiId}
+                  onChange={(e) => handleChange('upiId', e.target.value)}
+                  placeholder="yourname@bank"
+                  style={{
+                    width: '100%', padding: '14px 16px', fontSize: '14px',
+                    border: '2px solid #e2e8f0', borderRadius: '12px',
+                    outline: 'none', boxSizing: 'border-box'
+                  }}
+                />
+                <p style={{ fontSize: '12px', color: '#94a3b8', margin: '6px 0 0' }}>
+                  Leave empty to keep manual UTR recharge only.
+                </p>
+              </div>
+              <div>
+                <label style={{ display: 'block', fontSize: '14px', fontWeight: '600', color: '#334155', marginBottom: '8px' }}>
+                  Payee Name
+                </label>
+                <input
+                  type="text"
+                  value={formData.upiPayeeName}
+                  onChange={(e) => handleChange('upiPayeeName', e.target.value)}
+                  placeholder="Go Viral Ads"
+                  maxLength={80}
+                  style={{
+                    width: '100%', padding: '14px 16px', fontSize: '14px',
+                    border: '2px solid #e2e8f0', borderRadius: '12px',
+                    outline: 'none', boxSizing: 'border-box'
+                  }}
+                />
+                <p style={{ fontSize: '12px', color: '#94a3b8', margin: '6px 0 0' }}>
+                  Shown in the client's UPI app during payment.
+                </p>
+              </div>
+            </div>
+
+            <label style={{ display: 'flex', alignItems: 'center', gap: '10px', fontSize: '14px', fontWeight: '600', color: '#334155', cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={formData.upiEnabled}
+                onChange={(e) => handleChange('upiEnabled', e.target.checked)}
+                style={{ width: '18px', height: '18px', cursor: 'pointer' }}
+              />
+              Enable UPI recharge (dynamic QR + "I've Paid")
+            </label>
           </div>
 
           {/* Save Button */}

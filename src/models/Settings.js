@@ -75,6 +75,23 @@ const settingsSchema = new mongoose.Schema(
       type: Boolean,
       default: false,
     },
+    // Wallet recharge UPI collection account. Admin-editable only — the UPI ID is
+    // never hardcoded. Disabled by default so the existing manual UTR recharge
+    // flow keeps working unchanged until an admin configures and enables it.
+    upiEnabled: {
+      type: Boolean,
+      default: false,
+    },
+    upiId: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+    upiPayeeName: {
+      type: String,
+      trim: true,
+      default: 'Go Viral Ads',
+    },
     socialLinks: {
       facebook: { type: String, trim: true, default: '' },
       instagram: { type: String, trim: true, default: '' },

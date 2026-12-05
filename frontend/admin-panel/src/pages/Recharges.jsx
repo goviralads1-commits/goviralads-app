@@ -106,7 +106,7 @@ const Recharges = () => {
                   {actionType === 'approve' ? 'Approve' : 'Reject'} Recharge Request
                 </h3>
                 <p className="mt-1 text-sm text-gray-500">
-                  Request from {selectedRequest.client.email} for ₹{selectedRequest.amount.toFixed(2)}
+                  Request from {selectedRequest.clientName || selectedRequest.clientIdentifier} for ₹{selectedRequest.amount.toFixed(2)}
                 </p>
                 <div className="mt-5">
                   <form onSubmit={handleActionSubmit} className="space-y-4">
@@ -172,6 +172,9 @@ const Recharges = () => {
                       Amount
                     </th>
                     <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
+                      Reference
+                    </th>
+                    <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
                       Request Date
                     </th>
                     <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
@@ -186,17 +189,20 @@ const Recharges = () => {
                   {rechargeRequests.filter(req => req.status === 'PENDING').map((request) => (
                     <tr key={request.id}>
                       <td className="px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-900">
-                        {request.clientIdentifier}
+                        {request.clientName || request.clientIdentifier}
                       </td>
                       <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
                         ₹{request.amount.toFixed(2)}
                       </td>
+                      <td className="px-6 py-4 whitespace-nowrap text-sm font-mono text-gray-600">
+                        {request.reference || '-'}
+                      </td>
                       <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
-                        {new Date(request.createdAt).toLocaleDateString()}
+                        {new Date(request.createdAt).toLocaleString()}
                       </td>
                       <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
                         <span className="px-2 inline-flex text-xs leading-5 font-semibold rounded-full bg-yellow-100 text-yellow-800">
-                          {request.status}
+                          {request.status === 'PENDING' ? 'Awaiting Admin Verification' : request.status}
                         </span>
                       </td>
                       <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
@@ -247,6 +253,9 @@ const Recharges = () => {
                       Amount
                     </th>
                     <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
+                      Reference
+                    </th>
+                    <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
                       Request Date
                     </th>
                     <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
@@ -261,13 +270,16 @@ const Recharges = () => {
                   {rechargeRequests.filter(req => req.status !== 'PENDING').map((request) => (
                     <tr key={request.id}>
                       <td className="px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-900">
-                        {request.clientIdentifier}
+                        {request.clientName || request.clientIdentifier}
                       </td>
                       <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
                         ₹{request.amount.toFixed(2)}
                       </td>
+                      <td className="px-6 py-4 whitespace-nowrap text-sm font-mono text-gray-600">
+                        {request.reference || '-'}
+                      </td>
                       <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
-                        {new Date(request.createdAt).toLocaleDateString()}
+                        {new Date(request.createdAt).toLocaleString()}
                       </td>
                       <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
                         <span className={`px-2 inline-flex text-xs leading-5 font-semibold rounded-full ${

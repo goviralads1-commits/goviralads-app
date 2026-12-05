@@ -24,6 +24,21 @@ const rechargeRequestSchema = new mongoose.Schema(
       required: true,
       trim: true,
     },
+    // Server-issued order reference for UPI recharges. Sparse so legacy
+    // requests created before this field existed stay valid; unique so one
+    // payment window can never produce two recharge requests.
+    reference: {
+      type: String,
+      trim: true,
+      unique: true,
+      sparse: true,
+    },
+    // The payment intent this request was created from (UPI flow only).
+    intentId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'RechargeIntent',
+      default: null,
+    },
     status: {
       type: String,
       enum: Object.values(RECHARGE_STATUS),

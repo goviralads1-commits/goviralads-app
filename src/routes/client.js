@@ -1,8 +1,11 @@
 const express = require('express');
 const mongoose = require('mongoose');
+const crypto = require('crypto');
 const Wallet = require('../models/Wallet');
 const { WalletTransaction, TRANSACTION_TYPES } = require('../models/WalletTransaction');
 const { RechargeRequest, RECHARGE_STATUS } = require('../models/RechargeRequest');
+const { RechargeIntent, RECHARGE_INTENT_STATUS } = require('../models/RechargeIntent');
+const Settings = require('../models/Settings');
 const { Task, TASK_STATUS } = require('../models/Task');
 const { Category } = require('../models/Category');
 const TaskTemplate = require('../models/TaskTemplate');
@@ -43,6 +46,83 @@ const router = express.Router();
 
 router.use(authenticateJWT);
 router.use(requireClient);
+
+// ===== Wallet recharge UPI helpers =====
+// Server-issued order reference: RCG-YYYYMMDD-XXXXXX, using an alphabet without
+// visually ambiguous characters (no I/O/0/1). The unique index on the model is
+// the actual guarantee; this only produces the value.
+const RECHARGE_REFERENCE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+function generateRechargeReference() {
+  const now = new Date();
+  const day = `${now.getUTCFullYear()}${String(now.getUTCMonth() + 1).padStart(2, '0')}${String(now.getUTCDate()).padStart(2, '0')}`;
+  const bytes = crypto.randomBytes(6);
+  let suffix = '';
+  for (let i = 0; i < 6; i += 1) {
+    suffix += RECHARGE_REFERENCE_ALPHABET[bytes[i] % RECHARGE_REFERENCE_ALPHABET.length];
+  }
+  return `RCG-${day}-${suffix}`;
+}
+
+// Standard UPI deep link. The VPA is already restricted to [a-zA-Z0-9._-] and
+// a bank handle by the settings validator, so it is emitted as-is (some PSPs
+// expect the "@" readable). Every other value is URI-encoded.
+function buildUpiPaymentUri({ upiId, payeeName, amount, reference }) {
+  const parts = [
+    `pa=${upiId}`,
+    `pn=${encodeURIComponent(payeeName || 'Go Viral Ads')}`,
+    `am=${encodeURIComponent(Number(amount).toFixed(2))}`,
+    'cu=INR',
+    `tn=${encodeURIComponent(reference)}`,
+    `tr=${encodeURIComponent(reference)}`,
+  ];
+  return `upi://pay?${parts.join('&')}`;
+}
+
+function serializeRechargeIntent(intent) {
+  return {
+    id: intent._id.toString(),
+    amount: intent.amount,
+    reference: intent.reference,
+    upiUri: intent.upiUri,
+    upiId: intent.upiIdSnapshot,
+    payeeName: intent.upiPayeeNameSnapshot || 'Go Viral Ads',
+    status: intent.status,
+    expiresAt: intent.expiresAt,
+    createdAt: intent.createdAt,
+  };
+}
+
+function serializeRechargeRequest(request) {
+  return {
+    id: request._id.toString(),
+    amount: request.amount,
+    paymentReference: request.paymentReference,
+    reference: request.reference || null,
+    status: request.status,
+    createdAt: request.createdAt,
+  };
+}
+
+// Reads only the payment fields the client needs. Never blocks the wallet load.
+async function getClientPaymentConfig() {
+  try {
+    const settings = await Settings.findOne({ key: 'global' })
+      .select('upiEnabled upiId upiPayeeName')
+      .lean()
+      .exec();
+    if (!settings) return { enabled: false, upiId: '', payeeName: 'Go Viral Ads' };
+    const upiId = settings.upiId ? String(settings.upiId).trim() : '';
+    return {
+      enabled: Boolean(settings.upiEnabled) && Boolean(upiId),
+      upiId,
+      payeeName: (settings.upiPayeeName || '').trim() || 'Go Viral Ads',
+    };
+  } catch (err) {
+    console.error('[WALLET] payment config lookup failed:', err.message);
+    return { enabled: false, upiId: '', payeeName: 'Go Viral Ads' };
+  }
+}
 
 // GAP-FIX: the AUTO-mode completion transitions on client reads used to create NO
 // completion record, so the actual completion time was lost. Mirror the exact
@@ -115,6 +195,10 @@ router.get('/wallet', async (req, res) => {
     const walletCredits = wallet.walletCredits || 0;
     const totalCredits = activeSubCredits + walletCredits;
 
+    // UPI recharge availability travels with the existing wallet payload so the
+    // client never needs another request. Read-only; no wallet effect.
+    const paymentConfig = await getClientPaymentConfig();
+
     const limit = parseInt(req.query.limit) || 20;
     const page = parseInt(req.query.page) || 1;
     const skip = (page - 1) * limit;
@@ -153,6 +237,7 @@ router.get('/wallet', async (req, res) => {
       walletCredits: walletCredits,
       totalCredits: totalCredits,
       subscriptionExpiresAt: subNotExpired ? wallet.subscriptionExpiresAt : null,
+      paymentConfig,
       transactions: transactions.map((t) => ({
         id: t._id.toString(),
         type: t.type,
@@ -241,6 +326,227 @@ router.post('/wallet/recharge', async (req, res) => {
     });
   } catch (err) {
     return res.status(500).json({ error: 'Failed to create recharge request' });
+  }
+});
+
+// POST /client/wallet/recharge/intent
+// Issues a single-use UPI payment window carrying the exact amount, the
+// configured UPI ID and a unique order reference. No wallet credit here and no
+// RechargeRequest yet — the request only exists after "I've Paid".
+router.post('/wallet/recharge/intent', async (req, res) => {
+  try {
+    const clientId = req.user.id;
+    const { amount } = req.body || {};
+
+    if (typeof amount !== 'number' || !Number.isFinite(amount) || amount < 100 || amount > 100000) {
+      return res.status(400).json({ error: 'amount must be between 100 and 100000' });
+    }
+
+    const settings = await Settings.findOne({ key: 'global' })
+      .select('upiEnabled upiId upiPayeeName')
+      .lean()
+      .exec();
+    const upiId = settings?.upiId ? String(settings.upiId).trim() : '';
+    if (!settings || !settings.upiEnabled || !upiId) {
+      return res.status(400).json({ error: 'UPI recharge is not available right now' });
+    }
+
+    // Preserve the existing limit of 3 pending recharge requests.
+    const pendingCount = await RechargeRequest.countDocuments({
+      clientId,
+      status: RECHARGE_STATUS.PENDING,
+    }).exec();
+    if (pendingCount >= 3) {
+      return res.status(400).json({ error: 'Maximum 3 pending recharge requests allowed' });
+    }
+
+    const now = new Date();
+
+    // One open payment window per client. Reuse it for the same amount (double
+    // click / back-and-forward), expire it when the client changed the amount.
+    const openIntent = await RechargeIntent.findOne({
+      clientId,
+      status: RECHARGE_INTENT_STATUS.OPEN,
+      expiresAt: { $gt: now },
+    }).exec();
+
+    if (openIntent) {
+      if (openIntent.amount === amount) {
+        return res.status(200).json({ intent: serializeRechargeIntent(openIntent), reused: true });
+      }
+      await RechargeIntent.updateOne(
+        { _id: openIntent._id, status: RECHARGE_INTENT_STATUS.OPEN },
+        { $set: { status: RECHARGE_INTENT_STATUS.EXPIRED } }
+      ).exec();
+    }
+
+    // Expire any stale windows for this client (single cheap update).
+    await RechargeIntent.updateMany(
+      { clientId, status: RECHARGE_INTENT_STATUS.OPEN, expiresAt: { $lte: now } },
+      { $set: { status: RECHARGE_INTENT_STATUS.EXPIRED } }
+    ).exec();
+
+    const payeeName = (settings.upiPayeeName || '').trim() || 'Go Viral Ads';
+    const expiresAt = new Date(now.getTime() + 60 * 60 * 1000);
+
+    // Retry only on a rare reference collision; the unique index is the guard.
+    let intent = null;
+    let lastErr = null;
+    for (let attempt = 0; attempt < 3 && !intent; attempt += 1) {
+      const reference = generateRechargeReference();
+      try {
+        intent = await RechargeIntent.create({
+          clientId,
+          reference,
+          amount,
+          upiIdSnapshot: upiId,
+          upiPayeeNameSnapshot: payeeName,
+          upiUri: buildUpiPaymentUri({ upiId, payeeName, amount, reference }),
+          status: RECHARGE_INTENT_STATUS.OPEN,
+          expiresAt,
+        });
+      } catch (err) {
+        lastErr = err;
+        if (!err || err.code !== 11000) throw err;
+      }
+    }
+
+    if (!intent) throw lastErr || new Error('Failed to generate a unique recharge reference');
+
+    return res.status(201).json({ intent: serializeRechargeIntent(intent) });
+  } catch (err) {
+    console.error('[RECHARGE INTENT] Failed:', err.message);
+    return res.status(500).json({ error: 'Failed to create recharge payment request' });
+  }
+});
+
+// POST /client/wallet/recharge/:intentId/paid
+// "I've Paid" submits the payment window for manual bank verification. Amount
+// and reference come from the stored intent, never from the request body. The
+// intent is consumed atomically, so repeats cannot create a second request and
+// the wallet is never credited here.
+router.post('/wallet/recharge/:intentId/paid', async (req, res) => {
+  try {
+    const clientId = req.user.id;
+    const { intentId } = req.params;
+
+    if (!mongoose.Types.ObjectId.isValid(intentId)) {
+      return res.status(404).json({ error: 'Payment request not found' });
+    }
+
+    const intent = await RechargeIntent.findOne({ _id: intentId, clientId }).exec();
+    if (!intent) {
+      return res.status(404).json({ error: 'Payment request not found' });
+    }
+
+    // Idempotent replay: one intent maps to at most one recharge request.
+    if (intent.status !== RECHARGE_INTENT_STATUS.OPEN) {
+      const existing = await RechargeRequest.findOne({ intentId: intent._id }).exec();
+      if (existing) {
+        return res.status(200).json({ duplicate: true, request: serializeRechargeRequest(existing) });
+      }
+      return res.status(409).json({ error: 'This payment window is no longer valid. Generate a new QR code.' });
+    }
+
+    const now = new Date();
+    if (new Date(intent.expiresAt) <= now) {
+      await RechargeIntent.updateOne(
+        { _id: intent._id, status: RECHARGE_INTENT_STATUS.OPEN },
+        { $set: { status: RECHARGE_INTENT_STATUS.EXPIRED } }
+      ).exec();
+      return res.status(409).json({ error: 'This payment window has expired. Generate a new QR code.' });
+    }
+
+    // Preserve the existing limit of 3 pending recharge requests.
+    const pendingCount = await RechargeRequest.countDocuments({
+      clientId,
+      status: RECHARGE_STATUS.PENDING,
+    }).exec();
+    if (pendingCount >= 3) {
+      return res.status(400).json({ error: 'Maximum 3 pending recharge requests allowed' });
+    }
+
+    // Single-use atomic consumption: a double click can never mint two requests.
+    const consumed = await RechargeIntent.findOneAndUpdate(
+      {
+        _id: intent._id,
+        clientId,
+        status: RECHARGE_INTENT_STATUS.OPEN,
+        expiresAt: { $gt: now },
+      },
+      { $set: { status: RECHARGE_INTENT_STATUS.CONSUMED, consumedAt: now } },
+      { new: true }
+    ).exec();
+
+    if (!consumed) {
+      const existing = await RechargeRequest.findOne({ intentId: intent._id }).exec();
+      if (existing) {
+        return res.status(200).json({ duplicate: true, request: serializeRechargeRequest(existing) });
+      }
+      return res.status(409).json({ error: 'This payment window is no longer valid. Generate a new QR code.' });
+    }
+
+    const submittedRef = typeof req.body?.paymentReference === 'string' ? req.body.paymentReference.trim() : '';
+    const paymentReference = (submittedRef || consumed.reference).slice(0, 120);
+
+    let rechargeRequest;
+    try {
+      rechargeRequest = await RechargeRequest.create({
+        clientId,
+        amount: consumed.amount,
+        paymentReference,
+        reference: consumed.reference,
+        intentId: consumed._id,
+        status: RECHARGE_STATUS.PENDING,
+      });
+    } catch (createErr) {
+      // Unique reference collision or a concurrent submission: return the one
+      // request that already exists instead of creating another.
+      if (createErr && createErr.code === 11000) {
+        const existing = await RechargeRequest.findOne({ intentId: consumed._id }).exec()
+          || await RechargeRequest.findOne({ reference: consumed.reference }).exec();
+        if (existing) {
+          return res.status(200).json({ duplicate: true, request: serializeRechargeRequest(existing) });
+        }
+      }
+      // Roll the window back so a transient failure can be retried instead of
+      // leaving a consumed intent with no recharge request behind it.
+      await RechargeIntent.updateOne(
+        { _id: consumed._id, status: RECHARGE_INTENT_STATUS.CONSUMED },
+        { $set: { status: RECHARGE_INTENT_STATUS.OPEN, consumedAt: null } }
+      ).exec();
+      throw createErr;
+    }
+
+    // Notify the main admin of the new request. Recipient is resolved with the
+    // same main-admin lookup used by the other notification hooks.
+    try {
+      const { mainAdminIdentifier } = require('../config');
+      const adminUser = await User.findOne({ identifier: mainAdminIdentifier }).exec();
+      if (adminUser) {
+        await createNotification({
+          recipientId: adminUser._id,
+          type: NOTIFICATION_TYPES.RECHARGE_REQUEST_SUBMITTED,
+          title: 'New Recharge Request',
+          message: `Client ${req.user.identifier} submitted a recharge request for ₹${rechargeRequest.amount}.`,
+          relatedEntity: {
+            entityType: ENTITY_TYPES.RECHARGE_REQUEST,
+            entityId: rechargeRequest._id,
+          },
+          notifyByEmail: true,
+        });
+      }
+    } catch (notifErr) {
+      console.error('Failed to notify admin of recharge request:', notifErr.message);
+    }
+
+    return res.status(201).json({
+      duplicate: false,
+      request: serializeRechargeRequest(rechargeRequest),
+    });
+  } catch (err) {
+    console.error('[RECHARGE PAID] Failed:', err.message);
+    return res.status(500).json({ error: 'Failed to submit recharge payment' });
   }
 });
 
@@ -515,6 +821,7 @@ router.get('/wallet/recharge-requests', async (req, res) => {
       id: r._id.toString(),
       amount: r.amount,
       paymentReference: r.paymentReference,
+      reference: r.reference || null,
       status: r.status,
       createdAt: r.createdAt,
       updatedAt: r.updatedAt,

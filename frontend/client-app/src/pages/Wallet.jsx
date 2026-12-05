@@ -2,6 +2,7 @@ import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import api from '../services/api';
 import Header from '../components/Header';
+import UpiRechargePanel from '../components/UpiRechargePanel';
 import { isAuthenticated } from '../services/authService';
 import { readCache, cachedFetch, invalidate } from '../services/smartCache';
 
@@ -37,6 +38,10 @@ const Wallet = () => {
   const [pendingSubscriptionRequests, setPendingSubscriptionRequests] = useState([]);
   const [activeSection, setActiveSection] = useState(null); // null | 'recharge' | 'subscription'
   const [showAddMoneyModal, setShowAddMoneyModal] = useState(false);
+  // Dynamic UPI recharge. One shared flow feeds both recharge surfaces:
+  // surface 'modal' (Request Wallet Recharge) and 'inline' (Upgrade Credits).
+  const [upiFlow, setUpiFlow] = useState({ surface: null, intent: null, submitting: false, paid: null, error: '' });
+  const [intentLoading, setIntentLoading] = useState(false);
   const [showSubModal, setShowSubModal] = useState(false);
   const [subModalPlan, setSubModalPlan] = useState(null);
   const [subTransactionId, setSubTransactionId] = useState('');
@@ -352,6 +357,86 @@ const Wallet = () => {
     } finally {
       setRechargeSubmitting(false);
     }
+  };
+
+  // ===== Dynamic UPI recharge =====
+  // Availability travels with the existing wallet payload — no extra request.
+  const paymentConfig = walletData?.paymentConfig || null;
+  const upiReady = Boolean(paymentConfig?.enabled && paymentConfig?.upiId);
+
+  // The Upgrade Credits form only covers wallet recharge (credit packs + custom
+  // amount). Subscription Plans keep their own purchase flow untouched.
+  const inlineUpiEligible = upiReady && (planTab === 'PACK' || creditPlans.length === 0);
+  const inlineUpiActive = Boolean(inlineUpiEligible && showRechargeForm && upiFlow.surface === 'inline' && upiFlow.intent);
+  const inlineUpiAmount = selectedPlan ? selectedPlan.price : parseFloat(rechargeAmount);
+
+  const showWalletToast = (message, duration = 3500) => {
+    setToast(message);
+    setTimeout(() => setToast(null), duration);
+  };
+
+  const resetUpiFlow = () => {
+    setUpiFlow({ surface: null, intent: null, submitting: false, paid: null, error: '' });
+  };
+
+  // Creates the server-side intent that carries the exact amount, UPI ID and
+  // reference. Nothing is credited and no recharge request exists yet.
+  const startUpiPayment = async (amount, surface) => {
+    if (!upiReady) {
+      showWalletToast('UPI recharge is not available right now');
+      return;
+    }
+    const numericAmount = typeof amount === 'number' ? amount : parseFloat(amount);
+    if (!numericAmount || Number.isNaN(numericAmount) || numericAmount < 1) {
+      showWalletToast('Please select a plan or enter a valid amount');
+      return;
+    }
+    setIntentLoading(true);
+    try {
+      const response = await api.post('/client/wallet/recharge/intent', { amount: numericAmount });
+      const intent = response.data?.intent;
+      if (!intent) throw new Error('Missing payment intent');
+      setUpiFlow({ surface, intent, submitting: false, paid: null, error: '' });
+    } catch (err) {
+      showWalletToast(err.response?.data?.error || 'Failed to start UPI payment', 4500);
+    } finally {
+      setIntentLoading(false);
+    }
+  };
+
+  const handleModalContinue = () => {
+    startUpiPayment(parseFloat(rechargeAmount), 'modal');
+  };
+
+  // "I've Paid" submits the intent for manual admin verification. The wallet is
+  // never credited here; only an admin approval can add credits.
+  const submitUpiPaid = async () => {
+    const intent = upiFlow.intent;
+    if (!intent || upiFlow.submitting || upiFlow.paid) return;
+    setUpiFlow(prev => ({ ...prev, submitting: true, error: '' }));
+    try {
+      const response = await api.post(`/client/wallet/recharge/${intent.id}/paid`, {});
+      const request = response.data?.request || { amount: intent.amount, reference: intent.reference };
+      setUpiFlow(prev => ({ ...prev, submitting: false, paid: request, error: '' }));
+      // Same single history refresh the existing manual flow performs.
+      try {
+        const requestsResponse = await api.get('/client/wallet/recharge-requests');
+        setRechargeRequests(requestsResponse.data.requests || []);
+      } catch (refreshErr) {
+        // The submitted state stays on screen; history revalidates on next visit.
+      }
+      invalidate(WALLET_CACHE_KEY);
+    } catch (err) {
+      setUpiFlow(prev => ({
+        ...prev,
+        submitting: false,
+        error: err.response?.data?.error || 'Failed to submit payment. Please try again.'
+      }));
+    }
+  };
+
+  const closeUpiFlow = () => {
+    resetUpiFlow();
   };
 
   if (loading) {
@@ -909,8 +994,35 @@ const Wallet = () => {
           </div>
         )}
 
+        {/* UPI payment screen for the Upgrade Credits form (wallet recharge only) */}
+        {showRechargeForm && inlineUpiActive && (
+          <div style={{
+            backgroundColor: '#fff',
+            borderRadius: '20px',
+            padding: '24px',
+            marginBottom: '24px',
+            boxShadow: '0 1px 3px rgba(0,0,0,0.06)'
+          }}>
+            <UpiRechargePanel
+              intent={upiFlow.intent}
+              paidRequest={upiFlow.paid}
+              submitting={upiFlow.submitting}
+              error={upiFlow.error}
+              onPaid={submitUpiPaid}
+              onBack={closeUpiFlow}
+              onDone={() => {
+                setShowRechargeForm(false);
+                setRechargeAmount('');
+                setPaymentRef('');
+                setSelectedPlan(null);
+                resetUpiFlow();
+              }}
+            />
+          </div>
+        )}
+
         {/* Recharge Form - Upgrade Credits */}
-        {showRechargeForm && (
+        {showRechargeForm && !inlineUpiActive && (
           <div style={{
             backgroundColor: '#fff',
             borderRadius: '20px',
@@ -1039,7 +1151,7 @@ const Wallet = () => {
 
             {/* Payment Reference - Only show after plan selection or when using manual amount */}
             {(selectedPlan || (creditPlans.length === 0 && rechargeAmount)) && (
-              <form onSubmit={handleRechargeSubmit}>
+              <form onSubmit={inlineUpiEligible ? (e) => { e.preventDefault(); startUpiPayment(inlineUpiAmount, 'inline'); } : handleRechargeSubmit}>
                 {selectedPlan && (
                   <div style={{
                     padding: '16px',
@@ -1053,29 +1165,33 @@ const Wallet = () => {
                     </p>
                   </div>
                 )}
-                <div style={{marginBottom: '20px'}}>
-                  <label style={{display: 'block', fontSize: '14px', fontWeight: '600', color: '#334155', marginBottom: '8px'}}>Payment Reference / UTR</label>
-                  <input
-                    type="text"
-                    value={paymentRef}
-                    onChange={(e) => setPaymentRef(e.target.value)}
-                    required
-                    placeholder="Transaction ID or UTR number"
-                    style={{
-                      width: '100%',
-                      padding: '14px 16px',
-                      fontSize: '14px',
-                      border: '2px solid #e2e8f0',
-                      borderRadius: '12px',
-                      outline: 'none',
-                      boxSizing: 'border-box'
-                    }}
-                  />
-                </div>
+                {/* Manual UTR entry stays for the non-UPI path (subscription plans tab
+                    and the legacy flow). Hidden while paying by UPI QR. */}
+                {!inlineUpiEligible && (
+                  <div style={{marginBottom: '20px'}}>
+                    <label style={{display: 'block', fontSize: '14px', fontWeight: '600', color: '#334155', marginBottom: '8px'}}>Payment Reference / UTR</label>
+                    <input
+                      type="text"
+                      value={paymentRef}
+                      onChange={(e) => setPaymentRef(e.target.value)}
+                      required
+                      placeholder="Transaction ID or UTR number"
+                      style={{
+                        width: '100%',
+                        padding: '14px 16px',
+                        fontSize: '14px',
+                        border: '2px solid #e2e8f0',
+                        borderRadius: '12px',
+                        outline: 'none',
+                        boxSizing: 'border-box'
+                      }}
+                    />
+                  </div>
+                )}
                 <div style={{display: 'flex', gap: '12px'}}>
                   <button
                     type="button"
-                    onClick={() => { setShowRechargeForm(false); setSelectedPlan(null); }}
+                    onClick={() => { setShowRechargeForm(false); setSelectedPlan(null); resetUpiFlow(); }}
                     style={{
                       flex: 1,
                       padding: '14px',
@@ -1092,7 +1208,7 @@ const Wallet = () => {
                   </button>
                   <button
                     type="submit"
-                    disabled={rechargeSubmitting}
+                    disabled={rechargeSubmitting || intentLoading}
                     style={{
                       flex: 1,
                       padding: '14px',
@@ -1102,11 +1218,11 @@ const Wallet = () => {
                       fontWeight: '600',
                       borderRadius: '12px',
                       border: 'none',
-                      cursor: rechargeSubmitting ? 'not-allowed' : 'pointer',
-                      opacity: rechargeSubmitting ? 0.6 : 1
+                      cursor: rechargeSubmitting || intentLoading ? 'not-allowed' : 'pointer',
+                      opacity: rechargeSubmitting || intentLoading ? 0.6 : 1
                     }}
                   >
-                    {rechargeSubmitting ? 'Submitting...' : 'Submit Request'}
+                    {intentLoading ? 'Preparing...' : inlineUpiEligible ? 'Continue to Payment' : rechargeSubmitting ? 'Submitting...' : 'Submit Request'}
                   </button>
                 </div>
               </form>
@@ -1359,9 +1475,9 @@ const Wallet = () => {
                             hour: '2-digit', minute: '2-digit'
                           })}
                         </p>
-                        {req.paymentReference && (
+                        {(req.reference || req.paymentReference) && (
                           <p style={{fontSize: '11px', color: '#64748b', margin: '4px 0 0 0'}}>
-                            Ref: {req.paymentReference}
+                            Ref: {req.reference || req.paymentReference}
                           </p>
                         )}
                       </div>
@@ -1375,7 +1491,7 @@ const Wallet = () => {
                         backgroundColor: req.status === 'APPROVED' ? '#dcfce7' : req.status === 'REJECTED' ? '#fee2e2' : '#fef3c7',
                         color: req.status === 'APPROVED' ? '#15803d' : req.status === 'REJECTED' ? '#dc2626' : '#92400e'
                       }}>
-                        {req.status === 'APPROVED' ? 'Approved' : req.status === 'REJECTED' ? 'Rejected' : 'Pending'}
+                        {req.status === 'APPROVED' ? 'Approved' : req.status === 'REJECTED' ? 'Rejected' : 'Awaiting Verification'}
                       </span>
                     </div>
                   ))}
@@ -1506,11 +1622,11 @@ const Wallet = () => {
         }
       `}</style>
 
-      {/* Add Money Modal */}
+      {/* Request Wallet Recharge Modal */}
       {showAddMoneyModal && (
         <>
           <div 
-            onClick={() => setShowAddMoneyModal(false)}
+            onClick={() => { setShowAddMoneyModal(false); resetUpiFlow(); }}
             style={{
               position: 'fixed', inset: 0,
               backgroundColor: 'rgba(15,23,42,0.6)',
@@ -1530,124 +1646,147 @@ const Wallet = () => {
             zIndex: 90,
             boxShadow: '0 25px 50px -12px rgba(0,0,0,0.25)'
           }}>
-            <h3 style={{fontSize: '20px', fontWeight: '700', color: '#0f172a', margin: '0 0 20px 0'}}>Recharge Wallet</h3>
-            <div style={{marginBottom: '16px'}}>
-              <label style={{display: 'block', fontSize: '14px', fontWeight: '600', color: '#334155', marginBottom: '8px'}}>
-                Amount (₹)
-              </label>
-              <input
-                type="number"
-                placeholder="Enter amount"
-                value={rechargeAmount}
-                onChange={(e) => setRechargeAmount(e.target.value)}
-                min="1"
-                style={{
-                  width: '100%',
-                  padding: '14px 16px',
-                  fontSize: '16px',
-                  fontWeight: '600',
-                  border: '2px solid #e2e8f0',
-                  borderRadius: '12px',
-                  outline: 'none',
-                  boxSizing: 'border-box'
-                }}
-              />
-            </div>
-            <div style={{marginBottom: '20px'}}>
-              <label style={{display: 'block', fontSize: '14px', fontWeight: '600', color: '#334155', marginBottom: '8px'}}>
-                UTR / Transaction ID
-              </label>
-              <input
-                type="text"
-                placeholder="Enter payment reference"
-                value={paymentRef}
-                onChange={(e) => setPaymentRef(e.target.value)}
-                style={{
-                  width: '100%',
-                  padding: '14px 16px',
-                  fontSize: '14px',
-                  border: '2px solid #e2e8f0',
-                  borderRadius: '12px',
-                  outline: 'none',
-                  boxSizing: 'border-box'
-                }}
-              />
-            </div>
-            <div style={{display: 'flex', gap: '12px'}}>
-              <button
-                type="button"
-                onClick={() => {
+            {upiFlow.surface === 'modal' && upiFlow.intent ? (
+              <UpiRechargePanel
+                intent={upiFlow.intent}
+                paidRequest={upiFlow.paid}
+                submitting={upiFlow.submitting}
+                error={upiFlow.error}
+                onPaid={submitUpiPaid}
+                onBack={closeUpiFlow}
+                onDone={() => {
                   setShowAddMoneyModal(false);
                   setRechargeAmount('');
                   setPaymentRef('');
+                  resetUpiFlow();
                 }}
-                style={{
-                  flex: 1,
-                  padding: '14px',
-                  backgroundColor: 'transparent',
-                  color: '#64748b',
-                  fontSize: '14px',
-                  fontWeight: '600',
-                  borderRadius: '12px',
-                  border: '2px solid #e2e8f0',
-                  cursor: 'pointer'
-                }}
-              >
-                Cancel
-              </button>
-              <button
-                onClick={async () => {
-                  if (!rechargeAmount || parseFloat(rechargeAmount) < 1) {
-                    setToast('Please enter a valid amount');
-                    setTimeout(() => setToast(null), 3000);
-                    return;
-                  }
-                  if (!paymentRef.trim()) {
-                    setToast('Please enter UTR / Transaction ID');
-                    setTimeout(() => setToast(null), 3000);
-                    return;
-                  }
-                  setRechargeSubmitting(true);
-                  try {
-                    await api.post('/client/wallet/recharge', {
-                      amount: parseFloat(rechargeAmount),
-                      paymentReference: paymentRef.trim()
-                    });
-                    setToast('Request submitted. Waiting for admin approval.');
-                    setTimeout(() => setToast(null), 4000);
-                    setRechargeAmount('');
-                    setPaymentRef('');
-                    setShowAddMoneyModal(false);
-                    // Refresh recharge requests
-                    const requestsResponse = await api.get('/client/wallet/recharge-requests');
-                    setRechargeRequests(requestsResponse.data.requests || []);
-                    // New request submitted — invalidate the cached wallet payload.
-                    invalidate(WALLET_CACHE_KEY);
-                  } catch (err) {
-                    const msg = err.response?.data?.error || 'Failed to submit request';
-                    setToast(msg);
-                    setTimeout(() => setToast(null), 4000);
-                  } finally {
-                    setRechargeSubmitting(false);
-                  }
-                }}
-                disabled={rechargeSubmitting}
-                style={{
-                  flex: 1,
-                  padding: '14px',
-                  background: 'linear-gradient(135deg, #6366f1 0%, #4f46e5 100%)',
-                  color: '#fff',
-                  fontSize: '14px',
-                  fontWeight: '700',
-                  borderRadius: '12px',
-                  border: 'none',
-                  cursor: rechargeSubmitting ? 'not-allowed' : 'pointer',
-                  opacity: rechargeSubmitting ? 0.6 : 1
-                }}
-              >
-                {rechargeSubmitting ? 'Submitting...' : 'Submit Request'}
-              </button>
-            </div>
+              />
+            ) : (
+              <>
+                <h3 style={{fontSize: '20px', fontWeight: '700', color: '#0f172a', margin: '0 0 20px 0'}}>Recharge Wallet</h3>
+                <div style={{marginBottom: '16px'}}>
+                  <label style={{display: 'block', fontSize: '14px', fontWeight: '600', color: '#334155', marginBottom: '8px'}}>
+                    Amount (₹)
+                  </label>
+                  <input
+                    type="number"
+                    placeholder="Enter amount"
+                    value={rechargeAmount}
+                    onChange={(e) => setRechargeAmount(e.target.value)}
+                    min="1"
+                    style={{
+                      width: '100%',
+                      padding: '14px 16px',
+                      fontSize: '16px',
+                      fontWeight: '600',
+                      border: '2px solid #e2e8f0',
+                      borderRadius: '12px',
+                      outline: 'none',
+                      boxSizing: 'border-box'
+                    }}
+                  />
+                </div>
+                {/* Manual UTR entry is only needed when UPI recharge is unavailable. */}
+                {!upiReady && (
+                  <div style={{marginBottom: '20px'}}>
+                    <label style={{display: 'block', fontSize: '14px', fontWeight: '600', color: '#334155', marginBottom: '8px'}}>
+                      UTR / Transaction ID
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="Enter payment reference"
+                      value={paymentRef}
+                      onChange={(e) => setPaymentRef(e.target.value)}
+                      style={{
+                        width: '100%',
+                        padding: '14px 16px',
+                        fontSize: '14px',
+                        border: '2px solid #e2e8f0',
+                        borderRadius: '12px',
+                        outline: 'none',
+                        boxSizing: 'border-box'
+                      }}
+                    />
+                  </div>
+                )}
+                <div style={{display: 'flex', gap: '12px'}}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowAddMoneyModal(false);
+                      setRechargeAmount('');
+                      setPaymentRef('');
+                      resetUpiFlow();
+                    }}
+                    style={{
+                      flex: 1,
+                      padding: '14px',
+                      backgroundColor: 'transparent',
+                      color: '#64748b',
+                      fontSize: '14px',
+                      fontWeight: '600',
+                      borderRadius: '12px',
+                      border: '2px solid #e2e8f0',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    onClick={upiReady ? handleModalContinue : async () => {
+                      if (!rechargeAmount || parseFloat(rechargeAmount) < 1) {
+                        setToast('Please enter a valid amount');
+                        setTimeout(() => setToast(null), 3000);
+                        return;
+                      }
+                      if (!paymentRef.trim()) {
+                        setToast('Please enter UTR / Transaction ID');
+                        setTimeout(() => setToast(null), 3000);
+                        return;
+                      }
+                      setRechargeSubmitting(true);
+                      try {
+                        await api.post('/client/wallet/recharge', {
+                          amount: parseFloat(rechargeAmount),
+                          paymentReference: paymentRef.trim()
+                        });
+                        setToast('Request submitted. Waiting for admin approval.');
+                        setTimeout(() => setToast(null), 4000);
+                        setRechargeAmount('');
+                        setPaymentRef('');
+                        setShowAddMoneyModal(false);
+                        // Refresh recharge requests
+                        const requestsResponse = await api.get('/client/wallet/recharge-requests');
+                        setRechargeRequests(requestsResponse.data.requests || []);
+                        // New request submitted — invalidate the cached wallet payload.
+                        invalidate(WALLET_CACHE_KEY);
+                      } catch (err) {
+                        const msg = err.response?.data?.error || 'Failed to submit request';
+                        setToast(msg);
+                        setTimeout(() => setToast(null), 4000);
+                      } finally {
+                        setRechargeSubmitting(false);
+                      }
+                    }}
+                    disabled={rechargeSubmitting || intentLoading}
+                    style={{
+                      flex: 1,
+                      padding: '14px',
+                      background: 'linear-gradient(135deg, #6366f1 0%, #4f46e5 100%)',
+                      color: '#fff',
+                      fontSize: '14px',
+                      fontWeight: '700',
+                      borderRadius: '12px',
+                      border: 'none',
+                      cursor: rechargeSubmitting || intentLoading ? 'not-allowed' : 'pointer',
+                      opacity: rechargeSubmitting || intentLoading ? 0.6 : 1
+                    }}
+                  >
+                    {intentLoading ? 'Preparing...' : upiReady ? 'Continue to Payment' : rechargeSubmitting ? 'Submitting...' : 'Submit Request'}
+                  </button>
+                </div>
+              </>
+            )}
           </div>
         </>
       )}

@@ -375,7 +375,7 @@ router.get('/recharge-requests', async (req, res) => {
     }
 
     const requests = await RechargeRequest.find(filter)
-      .populate('clientId', 'identifier')
+      .populate('clientId', 'identifier profile.name')
       .populate('reviewedBy', 'identifier')
       .sort({ createdAt: -1 })
       .exec();
@@ -385,8 +385,10 @@ router.get('/recharge-requests', async (req, res) => {
         id: r._id.toString(),
         clientId: r.clientId._id.toString(),
         clientIdentifier: r.clientId.identifier,
+        clientName: r.clientId?.profile?.name || r.clientId?.identifier || '',
         amount: r.amount,
         paymentReference: r.paymentReference,
+        reference: r.reference || null,
         status: r.status,
         reviewedBy: r.reviewedBy ? r.reviewedBy._id.toString() : null,
         reviewedByIdentifier: r.reviewedBy ? r.reviewedBy.identifier : null,
@@ -8066,6 +8068,9 @@ router.get('/settings', async (req, res) => {
         whatsappNumber: settings.whatsappNumber || '',
         planInquiryWhatsApp: settings.planInquiryWhatsApp || Settings.DEFAULT_PLAN_INQUIRY_WHATSAPP || '',
         planInquiryWhatsAppEnabled: Boolean(settings.planInquiryWhatsAppEnabled),
+        upiId: settings.upiId || '',
+        upiPayeeName: settings.upiPayeeName || 'Go Viral Ads',
+        upiEnabled: Boolean(settings.upiEnabled),
         socialLinks: settings.socialLinks || { facebook: '', instagram: '', twitter: '', linkedin: '', youtube: '' },
         downloadApp: serializeDownloadApp(settings),
         subscriptionReminders: settings.subscriptionReminders || {
@@ -8091,7 +8096,7 @@ router.patch('/settings', async (req, res) => {
     const _caller = await User.findById(req.user.id).populate('customRole');
     if (!_caller || _caller.customRole) return res.status(403).json({ error: 'Forbidden' });
 
-    const { agencyName, agencyAddress, supportEmail, gstNumber, logoUrl, phoneNumber, websiteUrl, whatsappNumber, planInquiryWhatsApp, planInquiryWhatsAppEnabled, socialLinks, downloadApp, subscriptionReminders } = req.body || {};
+    const { agencyName, agencyAddress, supportEmail, gstNumber, logoUrl, phoneNumber, websiteUrl, whatsappNumber, planInquiryWhatsApp, planInquiryWhatsAppEnabled, upiId, upiPayeeName, upiEnabled, socialLinks, downloadApp, subscriptionReminders } = req.body || {};
     
     const updates = {};
     if (agencyName !== undefined) updates.agencyName = agencyName.trim();
@@ -8117,6 +8122,33 @@ router.patch('/settings', async (req, res) => {
     // Plan Inquiry WhatsApp visibility toggle (default OFF). Boolean only.
     if (planInquiryWhatsAppEnabled !== undefined) {
       updates.planInquiryWhatsAppEnabled = Boolean(planInquiryWhatsAppEnabled);
+    }
+
+    // Wallet recharge UPI collection account. Empty is allowed ("not configured
+    // yet"); any non-empty value must look like a VPA (name@bank). The UPI ID is
+    // stored only here — it is never hardcoded in the application.
+    if (upiId !== undefined) {
+      const normalizedUpiId = String(upiId || '').trim();
+      if (normalizedUpiId && !/^[a-zA-Z0-9._-]{2,256}@[a-zA-Z]{2,64}$/.test(normalizedUpiId)) {
+        return res.status(400).json({ error: 'UPI ID must be a valid VPA (e.g. yourname@bank)' });
+      }
+      updates.upiId = normalizedUpiId;
+    }
+    if (upiPayeeName !== undefined) {
+      const normalizedPayeeName = String(upiPayeeName || '').trim().slice(0, 80);
+      updates.upiPayeeName = normalizedPayeeName || 'Go Viral Ads';
+    }
+    if (upiEnabled !== undefined) {
+      updates.upiEnabled = Boolean(upiEnabled);
+    }
+    // UPI recharge can only be switched on when an effective UPI ID exists.
+    if (updates.upiEnabled === true) {
+      const effectiveUpiId = updates.upiId !== undefined
+        ? updates.upiId
+        : ((await Settings.getSettings()).upiId || '');
+      if (!effectiveUpiId) {
+        return res.status(400).json({ error: 'Configure a UPI ID before enabling UPI recharge' });
+      }
     }
     if (socialLinks !== undefined && typeof socialLinks === 'object') {
       updates.socialLinks = {};
@@ -8208,6 +8240,9 @@ router.patch('/settings', async (req, res) => {
         whatsappNumber: settings.whatsappNumber || '',
         planInquiryWhatsApp: settings.planInquiryWhatsApp || Settings.DEFAULT_PLAN_INQUIRY_WHATSAPP || '',
         planInquiryWhatsAppEnabled: Boolean(settings.planInquiryWhatsAppEnabled),
+        upiId: settings.upiId || '',
+        upiPayeeName: settings.upiPayeeName || 'Go Viral Ads',
+        upiEnabled: Boolean(settings.upiEnabled),
         socialLinks: settings.socialLinks || {},
         downloadApp: serializeDownloadApp(settings),
         subscriptionReminders: settings.subscriptionReminders || {
