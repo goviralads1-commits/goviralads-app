@@ -103,10 +103,13 @@ const Recharges = () => {
             <div className="bg-white shadow sm:rounded-lg mb-8">
               <div className="px-4 py-5 sm:p-6">
                 <h3 className="text-lg leading-6 font-medium text-gray-900">
-                  {actionType === 'approve' ? 'Approve' : 'Reject'} Recharge Request
+                  {actionType === 'approve' ? 'Approve / Payment Received' : 'Reject'} Recharge Request
                 </h3>
                 <p className="mt-1 text-sm text-gray-500">
                   Request from {selectedRequest.clientName || selectedRequest.clientIdentifier} for ₹{selectedRequest.amount.toFixed(2)}
+                </p>
+                <p className="mt-1 text-xs text-gray-400">
+                  Keep this request In Progress until the bank credit is actually verified.
                 </p>
                 <div className="mt-5">
                   <form onSubmit={handleActionSubmit} className="space-y-4">
@@ -132,10 +135,11 @@ const Recharges = () => {
                           setShowActionForm(false);
                           setSelectedRequest(null);
                           setActionType('');
+                          setAdminNotes('');
                         }}
                         className="inline-flex items-center px-3 py-2 border border-gray-300 shadow-sm text-sm leading-4 font-medium rounded-md text-gray-700 bg-white hover:bg-gray-50 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500"
                       >
-                        Cancel
+                        Keep In Progress
                       </button>
                       <button
                         type="submit"
@@ -146,7 +150,7 @@ const Recharges = () => {
                             : 'bg-red-600 hover:bg-red-700'
                         } disabled:opacity-50`}
                       >
-                        {actionSubmitting ? 'Processing...' : actionType === 'approve' ? 'Approve Request' : 'Reject Request'}
+                        {actionSubmitting ? 'Processing...' : actionType === 'approve' ? 'Approve / Payment Received' : 'Reject Request'}
                       </button>
                     </div>
                   </form>
@@ -195,14 +199,17 @@ const Recharges = () => {
                         ₹{request.amount.toFixed(2)}
                       </td>
                       <td className="px-6 py-4 whitespace-nowrap text-sm font-mono text-gray-600">
-                        {request.reference || '-'}
+                        <div>{request.reference || '-'}</div>
+                        <div className="text-xs font-sans text-gray-400">
+                          {request.paymentMethod === 'UPI' ? 'UPI' : 'Manual UTR'}
+                        </div>
                       </td>
                       <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
                         {new Date(request.createdAt).toLocaleString()}
                       </td>
                       <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
                         <span className="px-2 inline-flex text-xs leading-5 font-semibold rounded-full bg-yellow-100 text-yellow-800">
-                          {request.status === 'PENDING' ? 'Awaiting Admin Verification' : request.status}
+                          {request.status === 'PENDING' ? 'Payment In Progress' : request.status}
                         </span>
                       </td>
                       <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
@@ -276,7 +283,10 @@ const Recharges = () => {
                         ₹{request.amount.toFixed(2)}
                       </td>
                       <td className="px-6 py-4 whitespace-nowrap text-sm font-mono text-gray-600">
-                        {request.reference || '-'}
+                        <div>{request.reference || '-'}</div>
+                        <div className="text-xs font-sans text-gray-400">
+                          {request.paymentMethod === 'UPI' ? 'UPI' : 'Manual UTR'}
+                        </div>
                       </td>
                       <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
                         {new Date(request.createdAt).toLocaleString()}

@@ -86,6 +86,21 @@ const subscriptionRequestSchema = new mongoose.Schema(
       type: String,
       default: null,
     },
+    // How the client says they paid: UPI (attempt recorded from the app) or
+    // null for the legacy manual-UTR purchase form.
+    paymentMethod: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    // The payment window this request was created from. Used for idempotent
+    // replay only; legacy requests predate it and leave it empty.
+    intentId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'RechargeIntent',
+      default: null,
+      index: true,
+    },
   },
   {
     timestamps: true,

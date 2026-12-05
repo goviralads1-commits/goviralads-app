@@ -3,12 +3,38 @@ const mongoose = require('mongoose');
 // A RechargeIntent is a short-lived, server-issued UPI payment window.
 // It holds the authoritative amount and the UPI ID that was shown to the
 // client, so the amount/reference can never be tampered with on submission.
-// Creating or consuming an intent NEVER touches the wallet.
+// Creating or consuming an intent NEVER touches the wallet or a subscription.
 const RECHARGE_INTENT_STATUS = Object.freeze({
   OPEN: 'OPEN',
   CONSUMED: 'CONSUMED',
   EXPIRED: 'EXPIRED',
 });
+
+// What the payment is for. A wallet top-up becomes a RechargeRequest on Pay;
+// a subscription plan becomes a SubscriptionRequest on Pay. The two purposes
+// never share an open payment window.
+const PAYMENT_INTENT_PURPOSE = Object.freeze({
+  WALLET_RECHARGE: 'WALLET_RECHARGE',
+  SUBSCRIPTION: 'SUBSCRIPTION',
+});
+
+// Immutable plan + coupon pricing captured when the window is issued, so the
+// amount encoded in the QR is exactly the amount recorded on the request even
+// if an admin edits the plan while the client is paying.
+const subscriptionSnapshotSchema = new mongoose.Schema(
+  {
+    planName: { type: String, default: null },
+    planPrice: { type: Number, default: 0 },
+    planCredits: { type: Number, default: 0 },
+    planBonusCredits: { type: Number, default: 0 },
+    planValidityDays: { type: Number, default: 30 },
+    couponCode: { type: String, default: null },
+    couponDiscount: { type: Number, default: 0 },
+    finalPrice: { type: Number, default: 0 },
+    totalCredits: { type: Number, default: 0 },
+  },
+  { _id: false }
+);
 
 const rechargeIntentSchema = new mongoose.Schema(
   {
@@ -17,6 +43,25 @@ const rechargeIntentSchema = new mongoose.Schema(
       ref: 'User',
       required: true,
       index: true,
+    },
+    // What this window pays for. Defaults to a wallet recharge so intents
+    // issued before this field existed keep their original meaning.
+    purpose: {
+      type: String,
+      enum: Object.values(PAYMENT_INTENT_PURPOSE),
+      default: PAYMENT_INTENT_PURPOSE.WALLET_RECHARGE,
+      required: true,
+      index: true,
+    },
+    // Only set for a SUBSCRIPTION window.
+    planId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'CreditPlan',
+      default: null,
+    },
+    subscriptionSnapshot: {
+      type: subscriptionSnapshotSchema,
+      default: null,
     },
     // Human-readable order reference embedded in the UPI URI (tr/tn).
     reference: {
@@ -72,10 +117,14 @@ const rechargeIntentSchema = new mongoose.Schema(
 
 // Fast lookups for the single-open-intent rule and for client-side history.
 rechargeIntentSchema.index({ clientId: 1, status: 1, createdAt: -1 });
+// The single-open-intent rule is scoped per purpose so a plan payment window
+// and a wallet top-up window can coexist without expiring each other.
+rechargeIntentSchema.index({ clientId: 1, purpose: 1, status: 1, createdAt: -1 });
 
 const RechargeIntent = mongoose.model('RechargeIntent', rechargeIntentSchema);
 
 module.exports = {
   RechargeIntent,
   RECHARGE_INTENT_STATUS,
+  PAYMENT_INTENT_PURPOSE,
 };

@@ -4,7 +4,7 @@ const crypto = require('crypto');
 const Wallet = require('../models/Wallet');
 const { WalletTransaction, TRANSACTION_TYPES } = require('../models/WalletTransaction');
 const { RechargeRequest, RECHARGE_STATUS } = require('../models/RechargeRequest');
-const { RechargeIntent, RECHARGE_INTENT_STATUS } = require('../models/RechargeIntent');
+const { RechargeIntent, RECHARGE_INTENT_STATUS, PAYMENT_INTENT_PURPOSE } = require('../models/RechargeIntent');
 const Settings = require('../models/Settings');
 const { Task, TASK_STATUS } = require('../models/Task');
 const { Category } = require('../models/Category');
@@ -80,8 +80,15 @@ function buildUpiPaymentUri({ upiId, payeeName, amount, reference }) {
 }
 
 function serializeRechargeIntent(intent) {
+  const purpose = intent.purpose || PAYMENT_INTENT_PURPOSE.WALLET_RECHARGE;
   return {
     id: intent._id.toString(),
+    purpose,
+    planId: intent.planId?.toString() || null,
+    planName: intent.subscriptionSnapshot?.planName || null,
+    // Credits agreed at checkout (base + plan bonus + any bonus-coupon credits).
+    // Admin approval grants exactly this number from the same snapshot.
+    totalCredits: intent.subscriptionSnapshot?.totalCredits ?? null,
     amount: intent.amount,
     reference: intent.reference,
     upiUri: intent.upiUri,
@@ -99,6 +106,8 @@ function serializeRechargeRequest(request) {
     amount: request.amount,
     paymentReference: request.paymentReference,
     reference: request.reference || null,
+    // Legacy UPI requests predate this field but still carry an intentId.
+    paymentMethod: request.paymentMethod || (request.intentId ? 'UPI' : null),
     status: request.status,
     createdAt: request.createdAt,
   };
@@ -122,6 +131,83 @@ async function getClientPaymentConfig() {
     console.error('[WALLET] payment config lookup failed:', err.message);
     return { enabled: false, upiId: '', payeeName: 'Go Viral Ads' };
   }
+}
+
+// Same settings document and availability rule as wallet recharge: UPI is
+// usable only when it is enabled AND a UPI ID is configured.
+async function getUpiPaymentSettings() {
+  const settings = await Settings.findOne({ key: 'global' })
+    .select('upiEnabled upiId upiPayeeName')
+    .lean()
+    .exec();
+  const upiId = settings?.upiId ? String(settings.upiId).trim() : '';
+  if (!settings || !settings.upiEnabled || !upiId) return null;
+  return { upiId, payeeName: (settings.upiPayeeName || '').trim() || 'Go Viral Ads' };
+}
+
+// Subscription payments share the recharge reference format but use a distinct
+// prefix so an admin can tell a plan payment from a wallet top-up at a glance.
+function generateSubscriptionReference() {
+  return generateRechargeReference().replace(/^RCG-/, 'SUB-');
+}
+
+// Plan pricing + coupon maths for the UPI intent. Mirrors the existing manual
+// purchase endpoint exactly (same discount rounding, same bonus addition), so
+// the amount paid is the amount recorded.
+async function buildSubscriptionOrder(plan, couponCode) {
+  const planCredits = Number(plan.credits) || 0;
+  const planBonusCredits = Number(plan.bonusCredits) || 0;
+
+  let finalPrice = Number(plan.price) || 0;
+  let totalCredits = planCredits + planBonusCredits;
+  let couponDiscount = 0;
+  let appliedCouponCode = null;
+
+  if (couponCode) {
+    const now = new Date();
+    const coupon = await Coupon.findOne({ code: String(couponCode).toUpperCase().trim() }).exec();
+    if (!coupon) return { error: 'Invalid coupon code' };
+    if (!coupon.isActive) return { error: 'Coupon is not active' };
+    if (coupon.expiryDate && coupon.expiryDate < now) {
+      return { error: 'Coupon has expired' };
+    }
+    appliedCouponCode = coupon.code;
+    if (coupon.type === 'discount') {
+      couponDiscount = coupon.value;
+      finalPrice = Math.max(0, finalPrice * (1 - coupon.value / 100));
+      finalPrice = Math.round(finalPrice * 100) / 100;
+    } else if (coupon.type === 'bonus') {
+      totalCredits += coupon.value;
+    }
+  }
+
+  return {
+    planCredits,
+    planBonusCredits,
+    planValidityDays: Number(plan.validityDays) || 30,
+    finalPrice,
+    totalCredits,
+    couponDiscount,
+    appliedCouponCode,
+  };
+}
+
+// Subscription requests carry a payment method and reference so the admin can
+// verify the bank credit. `amount` is included because the shared UPI panel
+// renders it for both wallet and subscription attempts.
+function serializeSubscriptionRequest(request) {
+  return {
+    id: request._id.toString(),
+    planId: request.planId?.toString() || null,
+    planName: request.planName,
+    amount: request.finalPrice,
+    finalPrice: request.finalPrice,
+    totalCredits: request.totalCredits,
+    reference: request.transactionId || null,
+    paymentMethod: request.paymentMethod || null,
+    status: request.status,
+    createdAt: request.createdAt,
+  };
 }
 
 // GAP-FIX: the AUTO-mode completion transitions on client reads used to create NO
@@ -366,6 +452,7 @@ router.post('/wallet/recharge/intent', async (req, res) => {
     // click / back-and-forward), expire it when the client changed the amount.
     const openIntent = await RechargeIntent.findOne({
       clientId,
+      purpose: PAYMENT_INTENT_PURPOSE.WALLET_RECHARGE,
       status: RECHARGE_INTENT_STATUS.OPEN,
       expiresAt: { $gt: now },
     }).exec();
@@ -382,7 +469,12 @@ router.post('/wallet/recharge/intent', async (req, res) => {
 
     // Expire any stale windows for this client (single cheap update).
     await RechargeIntent.updateMany(
-      { clientId, status: RECHARGE_INTENT_STATUS.OPEN, expiresAt: { $lte: now } },
+      {
+        clientId,
+        purpose: PAYMENT_INTENT_PURPOSE.WALLET_RECHARGE,
+        status: RECHARGE_INTENT_STATUS.OPEN,
+        expiresAt: { $lte: now },
+      },
       { $set: { status: RECHARGE_INTENT_STATUS.EXPIRED } }
     ).exec();
 
@@ -397,6 +489,7 @@ router.post('/wallet/recharge/intent', async (req, res) => {
       try {
         intent = await RechargeIntent.create({
           clientId,
+          purpose: PAYMENT_INTENT_PURPOSE.WALLET_RECHARGE,
           reference,
           amount,
           upiIdSnapshot: upiId,
@@ -420,12 +513,19 @@ router.post('/wallet/recharge/intent', async (req, res) => {
   }
 });
 
-// POST /client/wallet/recharge/:intentId/paid
-// "I've Paid" submits the payment window for manual bank verification. Amount
-// and reference come from the stored intent, never from the request body. The
-// intent is consumed atomically, so repeats cannot create a second request and
-// the wallet is never credited here.
-router.post('/wallet/recharge/:intentId/paid', async (req, res) => {
+// POST /client/payment-intents/:intentId/attempt
+// Records a payment ATTEMPT (not a confirmed payment) for manual bank
+// verification BEFORE the client is sent to their UPI app. Amount and reference
+// come from the stored intent, never from the request body. The intent is
+// consumed atomically, so repeated Pay taps cannot create a second request, and
+// nothing is credited or activated here.
+//
+// One window serves exactly one purpose:
+//   WALLET_RECHARGE -> a PENDING RechargeRequest (wallet credits after approval)
+//   SUBSCRIPTION    -> a PENDING SubscriptionRequest (plan activation after approval)
+// Subscription attempts NEVER create a RechargeRequest and never pass through
+// wallet recharge approval.
+const recordPaymentAttempt = async (req, res) => {
   try {
     const clientId = req.user.id;
     const { intentId } = req.params;
@@ -439,11 +539,21 @@ router.post('/wallet/recharge/:intentId/paid', async (req, res) => {
       return res.status(404).json({ error: 'Payment request not found' });
     }
 
-    // Idempotent replay: one intent maps to at most one recharge request.
+    const purpose = intent.purpose || PAYMENT_INTENT_PURPOSE.WALLET_RECHARGE;
+    const isSubscription = purpose === PAYMENT_INTENT_PURPOSE.SUBSCRIPTION;
+
+    // Idempotent replay: one intent maps to at most one request.
     if (intent.status !== RECHARGE_INTENT_STATUS.OPEN) {
-      const existing = await RechargeRequest.findOne({ intentId: intent._id }).exec();
+      const existing = isSubscription
+        ? await SubscriptionRequest.findOne({ intentId: intent._id }).exec()
+        : await RechargeRequest.findOne({ intentId: intent._id }).exec();
       if (existing) {
-        return res.status(200).json({ duplicate: true, request: serializeRechargeRequest(existing) });
+        return res.status(200).json({
+          duplicate: true,
+          request: isSubscription
+            ? serializeSubscriptionRequest(existing)
+            : serializeRechargeRequest(existing),
+        });
       }
       return res.status(409).json({ error: 'This payment window is no longer valid. Generate a new QR code.' });
     }
@@ -457,13 +567,34 @@ router.post('/wallet/recharge/:intentId/paid', async (req, res) => {
       return res.status(409).json({ error: 'This payment window has expired. Generate a new QR code.' });
     }
 
-    // Preserve the existing limit of 3 pending recharge requests.
-    const pendingCount = await RechargeRequest.countDocuments({
-      clientId,
-      status: RECHARGE_STATUS.PENDING,
-    }).exec();
-    if (pendingCount >= 3) {
-      return res.status(400).json({ error: 'Maximum 3 pending recharge requests allowed' });
+    if (isSubscription && !intent.planId) {
+      return res.status(409).json({ error: 'This payment request is no longer valid. Please start again.' });
+    }
+
+    // Subscription duplicate guard: a second pending request for the same plan
+    // is refused BEFORE the UPI app opens, so no money moves against it.
+    if (isSubscription) {
+      const pendingSamePlan = await SubscriptionRequest.findOne({
+        clientId,
+        planId: intent.planId,
+        status: SUBSCRIPTION_REQUEST_STATUS.PENDING,
+        intentId: { $ne: intent._id },
+      }).exec();
+      if (pendingSamePlan) {
+        return res.status(409).json({ error: 'A subscription request for this plan is already pending approval' });
+      }
+    }
+
+    // Preserve the existing limit of 3 pending WALLET recharge requests.
+    // Subscription purchases never pass through RechargeRequest approval.
+    if (!isSubscription) {
+      const pendingCount = await RechargeRequest.countDocuments({
+        clientId,
+        status: RECHARGE_STATUS.PENDING,
+      }).exec();
+      if (pendingCount >= 3) {
+        return res.status(400).json({ error: 'Maximum 3 pending recharge requests allowed' });
+      }
     }
 
     // Single-use atomic consumption: a double click can never mint two requests.
@@ -479,11 +610,91 @@ router.post('/wallet/recharge/:intentId/paid', async (req, res) => {
     ).exec();
 
     if (!consumed) {
-      const existing = await RechargeRequest.findOne({ intentId: intent._id }).exec();
+      const existing = isSubscription
+        ? await SubscriptionRequest.findOne({ intentId: intent._id }).exec()
+        : await RechargeRequest.findOne({ intentId: intent._id }).exec();
       if (existing) {
-        return res.status(200).json({ duplicate: true, request: serializeRechargeRequest(existing) });
+        return res.status(200).json({
+          duplicate: true,
+          request: isSubscription
+            ? serializeSubscriptionRequest(existing)
+            : serializeRechargeRequest(existing),
+        });
       }
       return res.status(409).json({ error: 'This payment window is no longer valid. Generate a new QR code.' });
+    }
+
+    // Roll the window back so a transient failure can be retried instead of
+    // leaving a consumed intent with no request behind it.
+    const rollbackIntent = () => RechargeIntent.updateOne(
+      { _id: consumed._id, status: RECHARGE_INTENT_STATUS.CONSUMED },
+      { $set: { status: RECHARGE_INTENT_STATUS.OPEN, consumedAt: null } }
+    ).exec();
+
+    if (isSubscription) {
+      const snapshot = consumed.subscriptionSnapshot || {};
+      let subRequest;
+      try {
+        subRequest = await SubscriptionRequest.create({
+          clientId,
+          planId: consumed.planId,
+          planName: snapshot.planName || 'Subscription Plan',
+          planPrice: snapshot.planPrice || consumed.amount,
+          planCredits: snapshot.planCredits || 0,
+          planBonusCredits: snapshot.planBonusCredits || 0,
+          planValidityDays: snapshot.planValidityDays || 30,
+          couponCode: snapshot.couponCode || null,
+          couponDiscount: snapshot.couponDiscount || 0,
+          finalPrice: snapshot.finalPrice || consumed.amount,
+          totalCredits: snapshot.totalCredits || 0,
+          transactionId: consumed.reference,
+          paymentMethod: 'UPI',
+          intentId: consumed._id,
+          status: SUBSCRIPTION_REQUEST_STATUS.PENDING,
+        });
+      } catch (createErr) {
+        await rollbackIntent();
+        throw createErr;
+      }
+
+      // Immediate admin notification: an attempt exists and must be verified
+      // against the real bank credit. Approval stays in Subscription Requests.
+      try {
+        const clientUser = await User.findById(clientId).select('identifier profile.name').lean().exec();
+        const clientLabel = clientUser?.profile?.name || clientUser?.identifier || req.user.identifier;
+        const attemptedAt = new Date(subRequest.createdAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' });
+        const admins = await User.find({ role: { $in: ['ADMIN', 'MAIN_ADMIN'] } }).select('_id').lean().exec();
+        for (const admin of admins) {
+          await createNotification({
+            recipientId: admin._id,
+            type: NOTIFICATION_TYPES.SUBSCRIPTION_REQUEST_SUBMITTED,
+            title: 'UPI Payment Attempt – Subscription Verification Required',
+            message: `${clientLabel} initiated a UPI payment of ₹${subRequest.finalPrice} for ${subRequest.planName} (Ref: ${subRequest.transactionId}). Payment method: UPI. Attempted at ${attemptedAt}. Status: Payment In Progress.`,
+            relatedEntity: { entityType: 'SUBSCRIPTION_REQUEST', entityId: subRequest._id },
+            notifyByEmail: true,
+            notifyByPush: true,
+            // Admin subscription requests are reviewed on the admin wallet page.
+            pushUrl: '/wallet',
+          });
+        }
+        // Preserve the existing client confirmation notification for plan requests.
+        await createNotification({
+          recipientId: clientId,
+          type: 'NEW_UPDATE',
+          title: 'Subscription Request Submitted',
+          message: `Your request for ${subRequest.planName} (₹${subRequest.finalPrice}) has been submitted. Awaiting admin approval.`,
+          relatedEntity: { entityType: 'SUBSCRIPTION_REQUEST', entityId: subRequest._id },
+          notifyByPush: true,
+          pushUrl: '/wallet?scrollToSubscription=true',
+        });
+      } catch (notifErr) {
+        console.error('Failed to notify admin of subscription payment attempt:', notifErr.message);
+      }
+
+      return res.status(201).json({
+        duplicate: false,
+        request: serializeSubscriptionRequest(subRequest),
+      });
     }
 
     const submittedRef = typeof req.body?.paymentReference === 'string' ? req.body.paymentReference.trim() : '';
@@ -497,6 +708,7 @@ router.post('/wallet/recharge/:intentId/paid', async (req, res) => {
         paymentReference,
         reference: consumed.reference,
         intentId: consumed._id,
+        paymentMethod: 'UPI',
         status: RECHARGE_STATUS.PENDING,
       });
     } catch (createErr) {
@@ -509,31 +721,33 @@ router.post('/wallet/recharge/:intentId/paid', async (req, res) => {
           return res.status(200).json({ duplicate: true, request: serializeRechargeRequest(existing) });
         }
       }
-      // Roll the window back so a transient failure can be retried instead of
-      // leaving a consumed intent with no recharge request behind it.
-      await RechargeIntent.updateOne(
-        { _id: consumed._id, status: RECHARGE_INTENT_STATUS.CONSUMED },
-        { $set: { status: RECHARGE_INTENT_STATUS.OPEN, consumedAt: null } }
-      ).exec();
+      await rollbackIntent();
       throw createErr;
     }
 
-    // Notify the main admin of the new request. Recipient is resolved with the
+    // Notify the main admin immediately: a payment attempt exists and must be
+    // verified against the actual bank credit. Recipient is resolved with the
     // same main-admin lookup used by the other notification hooks.
     try {
       const { mainAdminIdentifier } = require('../config');
       const adminUser = await User.findOne({ identifier: mainAdminIdentifier }).exec();
       if (adminUser) {
+        const clientUser = await User.findById(clientId).select('identifier profile.name').lean().exec();
+        const clientLabel = clientUser?.profile?.name || clientUser?.identifier || req.user.identifier;
+        const attemptedAt = new Date(rechargeRequest.createdAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' });
         await createNotification({
           recipientId: adminUser._id,
           type: NOTIFICATION_TYPES.RECHARGE_REQUEST_SUBMITTED,
-          title: 'New Recharge Request',
-          message: `Client ${req.user.identifier} submitted a recharge request for ₹${rechargeRequest.amount}.`,
+          title: 'UPI Payment Attempt – Verification Required',
+          message: `${clientLabel} initiated a UPI payment of ₹${rechargeRequest.amount} (Ref: ${rechargeRequest.reference}). Payment method: UPI. Attempted at ${attemptedAt}. Status: Payment In Progress.`,
           relatedEntity: {
             entityType: ENTITY_TYPES.RECHARGE_REQUEST,
             entityId: rechargeRequest._id,
           },
           notifyByEmail: true,
+          notifyByPush: true,
+          // Admin push opens the Recharge Requests queue, not a client page.
+          pushUrl: '/recharges',
         });
       }
     } catch (notifErr) {
@@ -545,10 +759,15 @@ router.post('/wallet/recharge/:intentId/paid', async (req, res) => {
       request: serializeRechargeRequest(rechargeRequest),
     });
   } catch (err) {
-    console.error('[RECHARGE PAID] Failed:', err.message);
-    return res.status(500).json({ error: 'Failed to submit recharge payment' });
+    console.error('[PAYMENT ATTEMPT] Failed:', err.message);
+    return res.status(500).json({ error: 'Failed to submit payment' });
   }
-});
+};
+
+router.post('/payment-intents/:intentId/attempt', recordPaymentAttempt);
+// Backward-compatible alias for clients still running the previous bundle.
+// It records an attempt too — the name is legacy, not a confirmation.
+router.post('/wallet/recharge/:intentId/paid', recordPaymentAttempt);
 
 // GET /client/credit-plans - Get active credit plans for wallet upgrade
 // NOTE: This only returns plan definitions - does NOT modify wallet logic
@@ -729,6 +948,138 @@ router.post('/credit-plans/:id/purchase', async (req, res) => {
   }
 });
 
+// POST /client/credit-plans/:id/payment-intent
+// Issues the same short-lived UPI payment window used by wallet recharge, but
+// tagged SUBSCRIPTION and priced from an immutable snapshot of the plan and the
+// applied coupon. Nothing is created until the client taps Pay, and no credits
+// are granted until an admin approves the resulting SubscriptionRequest.
+router.post('/credit-plans/:id/payment-intent', async (req, res) => {
+  try {
+    const clientId = req.user.id;
+    const { id } = req.params;
+    const { couponCode } = req.body || {};
+
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(404).json({ error: 'Subscription plan not found or inactive' });
+    }
+
+    const plan = await CreditPlan.findById(id).exec();
+    if (!plan || !plan.isActive) {
+      return res.status(404).json({ error: 'Subscription plan not found or inactive' });
+    }
+
+    // Existing duplicate rule: one pending request per plan.
+    const existingPendingSamePlan = await SubscriptionRequest.findOne({
+      clientId,
+      planId: plan._id,
+      status: SUBSCRIPTION_REQUEST_STATUS.PENDING,
+    }).exec();
+    if (existingPendingSamePlan) {
+      return res.status(400).json({ error: 'Request already pending for this plan' });
+    }
+
+    const upi = await getUpiPaymentSettings();
+    if (!upi) {
+      return res.status(400).json({ error: 'UPI payments are not available right now' });
+    }
+
+    const order = await buildSubscriptionOrder(plan, couponCode);
+    if (order.error) {
+      return res.status(400).json({ error: order.error });
+    }
+    if (!Number.isFinite(order.finalPrice) || order.finalPrice < 1) {
+      return res.status(400).json({ error: 'This plan is not available for UPI payment' });
+    }
+
+    const now = new Date();
+
+    // One open subscription window per client. Reuse it only for the exact same
+    // plan + coupon, otherwise expire it and issue a fresh reference.
+    const openIntent = await RechargeIntent.findOne({
+      clientId,
+      purpose: PAYMENT_INTENT_PURPOSE.SUBSCRIPTION,
+      status: RECHARGE_INTENT_STATUS.OPEN,
+      expiresAt: { $gt: now },
+    }).exec();
+
+    if (openIntent) {
+      const sameOrder =
+        String(openIntent.planId) === String(plan._id) &&
+        openIntent.amount === order.finalPrice &&
+        Number(openIntent.subscriptionSnapshot?.totalCredits) === Number(order.totalCredits) &&
+        (openIntent.subscriptionSnapshot?.couponCode || null) === (order.appliedCouponCode || null);
+      if (sameOrder) {
+        return res.status(200).json({ intent: serializeRechargeIntent(openIntent), reused: true });
+      }
+      await RechargeIntent.updateOne(
+        { _id: openIntent._id, status: RECHARGE_INTENT_STATUS.OPEN },
+        { $set: { status: RECHARGE_INTENT_STATUS.EXPIRED } }
+      ).exec();
+    }
+
+    // Expire any stale subscription windows for this client.
+    await RechargeIntent.updateMany(
+      {
+        clientId,
+        purpose: PAYMENT_INTENT_PURPOSE.SUBSCRIPTION,
+        status: RECHARGE_INTENT_STATUS.OPEN,
+        expiresAt: { $lte: now },
+      },
+      { $set: { status: RECHARGE_INTENT_STATUS.EXPIRED } }
+    ).exec();
+
+    const expiresAt = new Date(now.getTime() + 60 * 60 * 1000);
+    const snapshot = {
+      planName: plan.name,
+      planPrice: Number(plan.price) || 0,
+      planCredits: order.planCredits,
+      planBonusCredits: order.planBonusCredits,
+      planValidityDays: order.planValidityDays,
+      couponCode: order.appliedCouponCode,
+      couponDiscount: order.couponDiscount,
+      finalPrice: order.finalPrice,
+      totalCredits: order.totalCredits,
+    };
+
+    // Retry only on a rare reference collision; the unique index is the guard.
+    let intent = null;
+    let lastErr = null;
+    for (let attempt = 0; attempt < 3 && !intent; attempt += 1) {
+      const reference = generateSubscriptionReference();
+      try {
+        intent = await RechargeIntent.create({
+          clientId,
+          purpose: PAYMENT_INTENT_PURPOSE.SUBSCRIPTION,
+          planId: plan._id,
+          subscriptionSnapshot: snapshot,
+          reference,
+          amount: order.finalPrice,
+          upiIdSnapshot: upi.upiId,
+          upiPayeeNameSnapshot: upi.payeeName,
+          upiUri: buildUpiPaymentUri({
+            upiId: upi.upiId,
+            payeeName: upi.payeeName,
+            amount: order.finalPrice,
+            reference,
+          }),
+          status: RECHARGE_INTENT_STATUS.OPEN,
+          expiresAt,
+        });
+      } catch (err) {
+        lastErr = err;
+        if (!err || err.code !== 11000) throw err;
+      }
+    }
+
+    if (!intent) throw lastErr || new Error('Failed to generate a unique payment reference');
+
+    return res.status(201).json({ intent: serializeRechargeIntent(intent) });
+  } catch (err) {
+    console.error('[SUBSCRIPTION INTENT] Failed:', err.message);
+    return res.status(500).json({ error: 'Failed to create subscription payment request' });
+  }
+});
+
 // GET /client/subscription-requests - Get client's subscription requests
 router.get('/subscription-requests', async (req, res) => {
   try {
@@ -747,6 +1098,8 @@ router.get('/subscription-requests', async (req, res) => {
         finalPrice: r.finalPrice,
         totalCredits: r.totalCredits,
         couponCode: r.couponCode,
+        transactionId: r.transactionId || null,
+        paymentMethod: r.paymentMethod || null,
         status: r.status,
         createdAt: r.createdAt,
         rejectionReason: r.rejectionReason,
@@ -822,6 +1175,7 @@ router.get('/wallet/recharge-requests', async (req, res) => {
       amount: r.amount,
       paymentReference: r.paymentReference,
       reference: r.reference || null,
+      paymentMethod: r.paymentMethod || (r.intentId ? 'UPI' : null),
       status: r.status,
       createdAt: r.createdAt,
       updatedAt: r.updatedAt,

@@ -389,6 +389,8 @@ router.get('/recharge-requests', async (req, res) => {
         amount: r.amount,
         paymentReference: r.paymentReference,
         reference: r.reference || null,
+        // Legacy UPI requests predate this field but still carry an intentId.
+        paymentMethod: r.paymentMethod || (r.intentId ? 'UPI' : null),
         status: r.status,
         reviewedBy: r.reviewedBy ? r.reviewedBy._id.toString() : null,
         reviewedByIdentifier: r.reviewedBy ? r.reviewedBy.identifier : null,
@@ -700,6 +702,7 @@ router.get('/subscription-requests', async (req, res) => {
         couponCode: r.couponCode,
         couponDiscount: r.couponDiscount,
         transactionId: r.transactionId || null,
+        paymentMethod: r.paymentMethod || null,
         status: r.status,
         reviewedBy: r.reviewedBy ? r.reviewedBy._id.toString() : null,
         reviewedByIdentifier: r.reviewedBy ? r.reviewedBy.identifier : null,
@@ -794,21 +797,25 @@ router.post('/subscription-requests/:id/approve', async (req, res) => {
           throw new Error('Invalid clientId in request');
         }
 
-        // Fetch plan (source of truth)
-        const plan = await CreditPlan.findById(updatedRequest.planId).session(session).exec();
-        if (!plan) {
-          throw new Error('Plan not found');
-        }
-
-        // Calculate credits
-        const baseCredits = Number(plan.credits) || 0;
-        const bonusCredits = Number(plan.bonusCredits) || 0;
-        const creditsToAdd = baseCredits + bonusCredits;
-        const validityDays = Number(plan.validityDays) || 0;
-        const planPrice = Number(plan.price) || 0;
+        // Grant EXACTLY what was agreed when the client paid. The request carries
+        // an immutable snapshot (price, credits, plan bonus, coupon bonus,
+        // validity), so the live CreditPlan is intentionally NOT consulted here:
+        // plan edits made after purchase must never change this activation.
+        const snapshotPlanCredits = Number(updatedRequest.planCredits) || 0;
+        const snapshotPlanBonusCredits = Number(updatedRequest.planBonusCredits) || 0;
+        const snapshotTotalCredits = Number(updatedRequest.totalCredits);
+        // totalCredits already includes any bonus-coupon credits shown at checkout.
+        const creditsToAdd = Number.isFinite(snapshotTotalCredits) && snapshotTotalCredits > 0
+          ? snapshotTotalCredits
+          : snapshotPlanCredits + snapshotPlanBonusCredits;
+        const validityDays = Number(updatedRequest.planValidityDays) || 30;
+        // paidAmount = money actually paid after any discount coupon.
+        // planPrice = list price of the plan bought (upgrade comparison baseline).
+        const paidAmount = Number(updatedRequest.finalPrice) || 0;
+        const planPrice = Number(updatedRequest.planPrice) || 0;
 
         if (creditsToAdd <= 0) {
-          throw new Error('Invalid plan: credits must be greater than 0');
+          throw new Error('Invalid subscription snapshot: credits must be greater than 0');
         }
 
         // Get or create wallet (safe initialization)
@@ -832,7 +839,7 @@ router.post('/subscription-requests/:id/approve', async (req, res) => {
             $inc: { subscriptionCredits: creditsToAdd },
             $set: {
               subscriptionExpiresAt: newExpiry,
-              currentPlanId: plan._id,
+              currentPlanId: updatedRequest.planId,
               currentPlanPrice: planPrice
             }
           },
@@ -848,9 +855,9 @@ router.post('/subscription-requests/:id/approve', async (req, res) => {
         transaction = await WalletTransaction.create([{
           walletId: wallet._id,
           type: 'SUBSCRIPTION_PURCHASE',
-          amount: -planPrice,
+          amount: -paidAmount,
           credits: creditsToAdd,
-          description: `Subscription Plan: ${plan.name}`,
+          description: `Subscription Plan: ${updatedRequest.planName}`,
           referenceId: updatedRequest._id,
         }], { session });
         transaction = transaction[0];
@@ -892,7 +899,7 @@ router.post('/subscription-requests/:id/approve', async (req, res) => {
         recipientId: updatedRequest.clientId,
         type: 'SUBSCRIPTION_REQUEST_APPROVED',
         title: 'Subscription Approved',
-        message: `Your subscription request for ${updatedRequest.planName} has been approved. ${updatedRequest.totalCredits} credits added!`,
+        message: `Your subscription request for ${updatedRequest.planName} has been approved. ${transaction.credits} credits added!`,
         relatedEntity: { entityType: 'SUBSCRIPTION_REQUEST', entityId: updatedRequest._id },
         notifyByEmail: true,
         notifyByPush: true,
@@ -906,7 +913,7 @@ router.post('/subscription-requests/:id/approve', async (req, res) => {
       id: updatedRequest._id.toString(),
       clientId: updatedRequest.clientId.toString(),
       planName: updatedRequest.planName,
-      totalCredits: updatedRequest.totalCredits,
+      totalCredits: transaction.credits,
       status: updatedRequest.status,
       walletBalance: (Number(updatedWallet.walletCredits) || 0) + (Number(updatedWallet.subscriptionCredits) || 0),
       subscriptionCredits: updatedWallet.subscriptionCredits,

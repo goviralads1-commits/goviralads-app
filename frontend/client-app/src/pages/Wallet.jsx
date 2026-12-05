@@ -246,8 +246,14 @@ const Wallet = () => {
   const handleSubscriptionPurchase = (planId, plan) => {
     if (!isAuthenticated()) { navigate('/login'); return; }
     setSubModalPlan({ planId, plan });
-    setSubTransactionId('');
     setSubTransactionError('');
+    // UPI enabled: reuse the same method + QR + Pay + Payment In Progress flow
+    // used by recharge. UPI disabled: keep the manual UTR request form.
+    if (upiReady) {
+      startSubscriptionUpiPayment(planId);
+      return;
+    }
+    setSubTransactionId('');
     setShowSubModal(true);
   };
 
@@ -364,8 +370,8 @@ const Wallet = () => {
   const paymentConfig = walletData?.paymentConfig || null;
   const upiReady = Boolean(paymentConfig?.enabled && paymentConfig?.upiId);
 
-  // The Upgrade Credits form only covers wallet recharge (credit packs + custom
-  // amount). Subscription Plans keep their own purchase flow untouched.
+  // The Upgrade Credits form covers wallet recharge (credit packs + custom
+  // amount). Subscription Plans use the same UPI panel from their own modal.
   const inlineUpiEligible = upiReady && (planTab === 'PACK' || creditPlans.length === 0);
   const inlineUpiActive = Boolean(inlineUpiEligible && showRechargeForm && upiFlow.surface === 'inline' && upiFlow.intent);
   const inlineUpiAmount = selectedPlan ? selectedPlan.price : parseFloat(rechargeAmount);
@@ -404,38 +410,83 @@ const Wallet = () => {
     }
   };
 
+  // Creates the subscription payment window. Pricing (plan + applied coupon) is
+  // computed on the server, so the QR carries the exact payable amount and a
+  // unique reference. No SubscriptionRequest exists until the client taps Pay.
+  const startSubscriptionUpiPayment = async (planId) => {
+    setPurchasingPlan(planId);
+    try {
+      const response = await api.post(`/client/credit-plans/${planId}/payment-intent`, {
+        couponCode: couponCode.trim() || undefined,
+      });
+      const intent = response.data?.intent;
+      if (!intent) throw new Error('Missing payment intent');
+      setUpiFlow({ surface: 'subscription', intent, submitting: false, paid: null, error: '' });
+      setShowSubModal(true);
+    } catch (err) {
+      showWalletToast(err.response?.data?.error || 'Failed to start UPI payment', 4500);
+      setSubModalPlan(null);
+    } finally {
+      setPurchasingPlan(null);
+    }
+  };
+
   const handleModalContinue = () => {
     startUpiPayment(parseFloat(rechargeAmount), 'modal');
   };
 
-  // "I've Paid" submits the intent for manual admin verification. The wallet is
-  // never credited here; only an admin approval can add credits.
-  const submitUpiPaid = async () => {
+  // Pay records the payment attempt BEFORE the UPI app opens. Nothing is
+  // credited or activated here; only an admin approval can do that. Repeated
+  // taps reuse the same request (server-side idempotency on the payment
+  // window) and return true so the panel can hand the UPI URI to the OS chooser.
+  const submitUpiPaymentAttempt = async () => {
     const intent = upiFlow.intent;
-    if (!intent || upiFlow.submitting || upiFlow.paid) return;
+    if (!intent) return false;
+    // Already recorded for this order — reuse it instead of creating another.
+    if (upiFlow.paid) return true;
+    if (upiFlow.submitting) return false;
     setUpiFlow(prev => ({ ...prev, submitting: true, error: '' }));
     try {
-      const response = await api.post(`/client/wallet/recharge/${intent.id}/paid`, {});
+      const response = await api.post(`/client/payment-intents/${intent.id}/attempt`, {});
       const request = response.data?.request || { amount: intent.amount, reference: intent.reference };
       setUpiFlow(prev => ({ ...prev, submitting: false, paid: request, error: '' }));
-      // Same single history refresh the existing manual flow performs.
-      try {
-        const requestsResponse = await api.get('/client/wallet/recharge-requests');
-        setRechargeRequests(requestsResponse.data.requests || []);
-      } catch (refreshErr) {
-        // The submitted state stays on screen; history revalidates on next visit.
+      if (intent.purpose === 'SUBSCRIPTION') {
+        // The plan card must immediately show Payment In Progress.
+        try {
+          const subResponse = await api.get('/client/subscription-requests');
+          setPendingSubscriptionRequests(
+            (subResponse.data.requests || []).filter(r => r.status === 'PENDING')
+          );
+        } catch (refreshErr) {
+          // The in-progress state stays on screen; history revalidates on next visit.
+        }
+        clearCoupon();
+      } else {
+        // Same single history refresh the existing manual flow performs.
+        try {
+          const requestsResponse = await api.get('/client/wallet/recharge-requests');
+          setRechargeRequests(requestsResponse.data.requests || []);
+        } catch (refreshErr) {
+          // The in-progress state stays on screen; history revalidates on next visit.
+        }
       }
       invalidate(WALLET_CACHE_KEY);
+      return true;
     } catch (err) {
       setUpiFlow(prev => ({
         ...prev,
         submitting: false,
-        error: err.response?.data?.error || 'Failed to submit payment. Please try again.'
+        error: err.response?.data?.error || 'Failed to record this payment. Please try again.'
       }));
+      return false;
     }
   };
 
   const closeUpiFlow = () => {
+    if (upiFlow.surface === 'subscription') {
+      setShowSubModal(false);
+      setSubModalPlan(null);
+    }
     resetUpiFlow();
   };
 
@@ -722,7 +773,8 @@ const Wallet = () => {
                 const planId = plan.id || plan._id;
                 const isCurrentPlan = subscription?.planId === planId || walletData?.currentPlanId === planId;
                 const isBuying = purchasingPlan === planId;
-                const isPendingApproval = pendingSubscriptionRequests.some(r => r.planId === planId);
+                const pendingRequest = pendingSubscriptionRequests.find(r => r.planId === planId);
+                const isPendingApproval = Boolean(pendingRequest);
                 const isBestValue = index === 0 && !isCurrentPlan && !isPendingApproval;
                 
                 return (
@@ -758,7 +810,7 @@ const Wallet = () => {
                         color: '#fff', fontSize: '9px', fontWeight: '700',
                         padding: '4px 12px', borderRadius: '20px', letterSpacing: '0.5px',
                         boxShadow: '0 2px 8px rgba(245,158,11,0.4)'
-                      }}>PENDING APPROVAL</span>
+                      }}>{pendingRequest?.paymentMethod === 'UPI' ? 'PAYMENT IN PROGRESS' : 'PENDING APPROVAL'}</span>
                     )}
                     {!isPendingApproval && isBestValue && (
                       <span style={{
@@ -1008,7 +1060,7 @@ const Wallet = () => {
               paidRequest={upiFlow.paid}
               submitting={upiFlow.submitting}
               error={upiFlow.error}
-              onPaid={submitUpiPaid}
+              onPay={submitUpiPaymentAttempt}
               onBack={closeUpiFlow}
               onDone={() => {
                 setShowRechargeForm(false);
@@ -1491,7 +1543,7 @@ const Wallet = () => {
                         backgroundColor: req.status === 'APPROVED' ? '#dcfce7' : req.status === 'REJECTED' ? '#fee2e2' : '#fef3c7',
                         color: req.status === 'APPROVED' ? '#15803d' : req.status === 'REJECTED' ? '#dc2626' : '#92400e'
                       }}>
-                        {req.status === 'APPROVED' ? 'Approved' : req.status === 'REJECTED' ? 'Rejected' : 'Awaiting Verification'}
+                        {req.status === 'APPROVED' ? 'Approved' : req.status === 'REJECTED' ? 'Rejected' : req.type === 'SUBSCRIPTION' ? 'Pending Approval' : 'Payment In Progress'}
                       </span>
                     </div>
                   ))}
@@ -1652,7 +1704,7 @@ const Wallet = () => {
                 paidRequest={upiFlow.paid}
                 submitting={upiFlow.submitting}
                 error={upiFlow.error}
-                onPaid={submitUpiPaid}
+                onPay={submitUpiPaymentAttempt}
                 onBack={closeUpiFlow}
                 onDone={() => {
                   setShowAddMoneyModal(false);
@@ -1791,8 +1843,40 @@ const Wallet = () => {
         </>
       )}
 
-      {/* Subscription Purchase Modal */}
-      {showSubModal && subModalPlan && (
+      {/* Subscription UPI Payment Modal — same panel as wallet recharge */}
+      {showSubModal && subModalPlan && upiFlow.surface === 'subscription' && upiFlow.intent && (
+        <div style={{
+          position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.5)',
+          display: 'flex', alignItems: 'center', justifyContent: 'center',
+          zIndex: 9999, padding: '16px'
+        }}>
+          <div style={{
+            background: '#fff', borderRadius: '20px', padding: '24px',
+            width: '100%', maxWidth: '440px', maxHeight: '90vh', overflowY: 'auto',
+            boxShadow: '0 20px 60px rgba(0,0,0,0.2)'
+          }}>
+            <UpiRechargePanel
+              intent={upiFlow.intent}
+              paidRequest={upiFlow.paid}
+              submitting={upiFlow.submitting}
+              error={upiFlow.error}
+              purpose="SUBSCRIPTION"
+              onPay={submitUpiPaymentAttempt}
+              onBack={closeUpiFlow}
+              onDone={() => {
+                setShowSubModal(false);
+                setSubModalPlan(null);
+                setSubTransactionId('');
+                resetUpiFlow();
+                clearCoupon();
+              }}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* Subscription Purchase Modal (manual UTR fallback when UPI is unavailable) */}
+      {showSubModal && subModalPlan && !(upiFlow.surface === 'subscription' && upiFlow.intent) && (
         <div style={{
           position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.5)',
           display: 'flex', alignItems: 'center', justifyContent: 'center',

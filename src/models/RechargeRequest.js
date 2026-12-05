@@ -39,6 +39,13 @@ const rechargeRequestSchema = new mongoose.Schema(
       ref: 'RechargeIntent',
       default: null,
     },
+    // How the client attempted to pay. Additive and optional so legacy manual
+    // UTR requests keep working unchanged. createdAt is the attempt timestamp.
+    paymentMethod: {
+      type: String,
+      trim: true,
+      default: null,
+    },
     status: {
       type: String,
       enum: Object.values(RECHARGE_STATUS),

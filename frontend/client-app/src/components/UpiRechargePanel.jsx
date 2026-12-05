@@ -5,15 +5,22 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 // The amount, UPI ID and reference ALWAYS come from the server-issued intent —
 // nothing here is editable, so a client can never change what is paid for.
 // The QR is rendered client-side from the intent's UPI URI; the qrcode library
-// is imported lazily so it is only downloaded when this panel actually opens.
-// Submitting "I've Paid" NEVER credits the wallet: it only creates a PENDING
-// request that an admin verifies against the actual bank credit.
+// is imported lazily so it is only downloaded once the client picks UPI.
+//
+// Pay flow:
+//   1. The client picks a payment method (UPI now; Card is visibly unavailable).
+//   2. Tapping Pay records the payment attempt on the server FIRST, then hands
+//      the exact UPI URI to the operating system's app chooser.
+//   3. The panel shows "Payment In Progress" — never "Payment Successful".
+//      Only an admin approval can confirm the bank credit.
 
 const formatAmount = (value) =>
   `₹${Number(value || 0).toLocaleString('en-IN', {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   })}`;
+
+const formatCredits = (value) => Number(value || 0).toLocaleString('en-IN');
 
 const formatCountdown = (totalSeconds) => {
   const safe = Math.max(0, totalSeconds);
@@ -56,17 +63,31 @@ const SummaryRow = ({ label, children }) => (
   </div>
 );
 
-const UpiRechargePanel = ({ intent, paidRequest, submitting, error, onPaid, onBack, onDone }) => {
+const UpiRechargePanel = ({ intent, paidRequest, submitting, error, onPay, onBack, onDone, purpose = 'WALLET_RECHARGE' }) => {
+  const isSubscription = purpose === 'SUBSCRIPTION';
+  // Credits come from the server snapshot, so the number shown here is exactly
+  // what admin approval grants (it already includes bonus-coupon credits).
+  const snapshotCredits = Number(intent.totalCredits);
+  const hasSnapshotCredits = isSubscription && Number.isFinite(snapshotCredits) && snapshotCredits > 0;
+  const grantedCredits = Number(paidRequest?.totalCredits ?? intent.totalCredits);
+  const hasGrantedCredits = isSubscription && Number.isFinite(grantedCredits) && grantedCredits > 0;
+  const [method, setMethod] = useState(null); // null | 'UPI' | 'CARD'
   const [qrDataUrl, setQrDataUrl] = useState('');
   const [qrFailed, setQrFailed] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [payError, setPayError] = useState('');
+  // Returning from the UPI app only proves the browser regained focus — it is
+  // never treated as payment confirmation.
+  const [returnedFromApp, setReturnedFromApp] = useState(false);
   const [secondsLeft, setSecondsLeft] = useState(() =>
     Math.max(0, Math.floor((new Date(intent.expiresAt).getTime() - Date.now()) / 1000))
   );
   const copyTimerRef = useRef(null);
+  const leftAppRef = useRef(false);
 
-  // Lazy-load the QR renderer only while this panel is mounted.
+  // Lazy-load the QR renderer only when the client actually chooses UPI.
   useEffect(() => {
+    if (method !== 'UPI') return undefined;
     let cancelled = false;
     setQrDataUrl('');
     setQrFailed(false);
@@ -90,7 +111,7 @@ const UpiRechargePanel = ({ intent, paidRequest, submitting, error, onPaid, onBa
     return () => {
       cancelled = true;
     };
-  }, [intent.upiUri]);
+  }, [intent.upiUri, method]);
 
   // One-second countdown; stops at zero.
   useEffect(() => {
@@ -103,6 +124,29 @@ const UpiRechargePanel = ({ intent, paidRequest, submitting, error, onPaid, onBa
     }, 1000);
     return () => clearInterval(timer);
   }, [intent.expiresAt]);
+
+  // Detect the browser regaining focus/visibility after the UPI app opened.
+  // The page must have been hidden at least once first, so the click that
+  // opened the app cannot be mistaken for a return.
+  useEffect(() => {
+    if (!paidRequest) return undefined;
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        leftAppRef.current = true;
+      } else if (leftAppRef.current) {
+        setReturnedFromApp(true);
+      }
+    };
+    const handleFocus = () => {
+      if (leftAppRef.current) setReturnedFromApp(true);
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('focus', handleFocus);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('focus', handleFocus);
+    };
+  }, [paidRequest]);
 
   useEffect(() => () => {
     if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
@@ -123,38 +167,93 @@ const UpiRechargePanel = ({ intent, paidRequest, submitting, error, onPaid, onBa
     copyTimerRef.current = setTimeout(() => setCopied(false), 2000);
   };
 
-  // Hands the EXACT same UPI URI that the QR encodes to the operating system, so
-  // Android/iOS show their installed UPI app chooser. Nothing about the amount,
-  // VPA or reference is recomputed here.
-  const openUpiApp = () => {
-    window.location.href = intent.upiUri;
+  // Records the attempt on the server BEFORE opening the UPI app. If recording
+  // fails the app is never opened, so the client cannot pay against an
+  // untracked order.
+  const handlePay = async () => {
+    if (submitting || expired) return;
+    setPayError('');
+    const recorded = await onPay();
+    if (!recorded) return;
+    try {
+      // Hands the EXACT same UPI URI that the QR encodes to the operating
+      // system, so Android/iOS show their installed UPI app chooser.
+      window.location.href = intent.upiUri;
+    } catch {
+      setPayError('Could not open a UPI app. Scan the QR above or copy the UPI ID.');
+    }
   };
 
-  // ---- Submitted state: same screen, no extra confirmation step ----
+  // ---- Payment attempt recorded: verification pending, never "success" ----
   if (paidRequest) {
     return (
       <div style={{ padding: '4px 0' }}>
         <div style={{ textAlign: 'center', marginBottom: '18px' }}>
           <div style={{
             width: '54px', height: '54px', borderRadius: '50%', margin: '0 auto 12px auto',
-            backgroundColor: '#dcfce7', color: '#15803d', fontSize: '26px', fontWeight: '700',
+            backgroundColor: '#e0e7ff', color: '#4338ca', fontSize: '26px', fontWeight: '700',
             display: 'flex', alignItems: 'center', justifyContent: 'center'
           }}>
-            ✓
+            ⏳
           </div>
           <h3 style={{ fontSize: '18px', fontWeight: '800', color: '#0f172a', margin: '0 0 6px 0' }}>
-            Payment Submitted – Awaiting Admin Verification
+            Payment In Progress
           </h3>
-          <p style={{ fontSize: '13px', color: '#64748b', margin: 0 }}>
-            Credits are added only after an admin confirms the bank credit.
+          <p style={{ fontSize: '13px', color: '#64748b', margin: 0, lineHeight: 1.5 }}>
+            {isSubscription
+              ? 'Your payment request has been sent for verification. Your subscription will be activated after Admin approval.'
+              : 'Your payment request has been sent for verification. Your credits will be added after Admin approval.'}
           </p>
         </div>
 
-        <div style={{ backgroundColor: '#f8fafc', borderRadius: '14px', padding: '14px 16px', marginBottom: '18px' }}>
+        <div style={{ backgroundColor: '#f8fafc', borderRadius: '14px', padding: '14px 16px', marginBottom: '16px' }}>
+          {isSubscription && intent.planName && (
+            <SummaryRow label="Plan">{intent.planName}</SummaryRow>
+          )}
+          {hasGrantedCredits && (
+            <SummaryRow label="Credits">{formatCredits(grantedCredits)}</SummaryRow>
+          )}
           <SummaryRow label="Amount">{formatAmount(paidRequest.amount)}</SummaryRow>
           <SummaryRow label="Order Reference">{paidRequest.reference || intent.reference}</SummaryRow>
-          <SummaryRow label="Status">Awaiting Admin Verification</SummaryRow>
+          <SummaryRow label="Payment Method">UPI</SummaryRow>
+          <SummaryRow label="Status">
+            <span style={{ color: '#4338ca' }}>Payment In Progress</span>
+          </SummaryRow>
         </div>
+
+        {returnedFromApp && (
+          <p style={{ fontSize: '12px', color: '#64748b', margin: '0 0 14px 0', textAlign: 'center' }}>
+            Returned from your UPI app. Verification is still pending — nothing is credited yet.
+          </p>
+        )}
+
+        {/* Desktop cannot open a UPI app, so the QR the client was shown stays
+            available until they finish paying. */}
+        {!isMobile && (
+          <div style={{ textAlign: 'center', marginBottom: '16px' }}>
+            <p style={{ fontSize: '12px', color: '#64748b', margin: '0 0 8px 0' }}>
+              Still need to pay? Scan this QR with your phone.
+            </p>
+            {qrDataUrl && (
+              <img
+                src={qrDataUrl}
+                alt={`UPI QR code for ${intent.reference}`}
+                width={150}
+                height={150}
+                style={{ borderRadius: '10px', border: '1px solid #e2e8f0', display: 'block', margin: '0 auto 6px auto' }}
+              />
+            )}
+            <p style={{ fontSize: '12px', color: '#475569', margin: 0, wordBreak: 'break-all' }}>
+              UPI ID: {intent.upiId}
+            </p>
+          </div>
+        )}
+
+        <p style={{ fontSize: '12px', color: '#94a3b8', margin: '0 0 16px 0', lineHeight: 1.5, textAlign: 'center' }}>
+          {isSubscription
+            ? 'You can close this screen. This plan stays marked as Payment In Progress until Admin approval.'
+            : 'You can close this screen and check this same request in Recharge History at any time.'}
+        </p>
 
         <button
           type="button"
@@ -171,14 +270,124 @@ const UpiRechargePanel = ({ intent, paidRequest, submitting, error, onPaid, onBa
     );
   }
 
-  // ---- Awaiting payment ----
+  // ---- Step 1: payment method selection ----
+  if (method === null || method === 'CARD') {
+    const cardSelected = method === 'CARD';
+    return (
+      <div style={{ padding: '4px 0' }}>
+        <h3 style={{ fontSize: '18px', fontWeight: '800', color: '#0f172a', margin: '0 0 6px 0' }}>
+          Choose Payment Method
+        </h3>
+        <p style={{ fontSize: '13px', color: '#64748b', margin: '0 0 16px 0' }}>
+          Amount to pay: <b style={{ color: '#0f172a' }}>{formatAmount(intent.amount)}</b>
+        </p>
+        {isSubscription && intent.planName && (
+          <p style={{ fontSize: '13px', color: '#64748b', margin: '-8px 0 16px 0' }}>
+            Plan: <b style={{ color: '#0f172a' }}>{intent.planName}</b>
+            {hasSnapshotCredits && (
+              <span> · <b style={{ color: '#0f172a' }}>{formatCredits(snapshotCredits)} credits</b></span>
+            )}
+          </p>
+        )}
+
+        <button
+          type="button"
+          onClick={() => setMethod('UPI')}
+          style={{
+            display: 'flex', alignItems: 'center', gap: '12px', width: '100%',
+            padding: '14px 16px', marginBottom: '12px', textAlign: 'left',
+            borderRadius: '14px', border: '2px solid #6366f1', background: '#eef2ff',
+            cursor: 'pointer'
+          }}
+        >
+          <span style={{ fontSize: '22px' }}>📲</span>
+          <span style={{ flex: 1, minWidth: 0 }}>
+            <span style={{ display: 'block', fontSize: '15px', fontWeight: '700', color: '#0f172a' }}>UPI</span>
+            <span style={{ display: 'block', fontSize: '12px', color: '#64748b' }}>
+              GPay, PhonePe, Paytm or any installed UPI app
+            </span>
+          </span>
+          <span style={{
+            fontSize: '10px', fontWeight: '700', color: '#15803d', backgroundColor: '#dcfce7',
+            padding: '3px 8px', borderRadius: '10px', whiteSpace: 'nowrap'
+          }}>
+            Available
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setMethod('CARD')}
+          aria-disabled="true"
+          style={{
+            display: 'flex', alignItems: 'center', gap: '12px', width: '100%',
+            padding: '14px 16px', marginBottom: '12px', textAlign: 'left',
+            borderRadius: '14px', border: '2px solid #e2e8f0', background: '#f8fafc',
+            cursor: 'pointer'
+          }}
+        >
+          <span style={{ fontSize: '22px', opacity: 0.6 }}>💳</span>
+          <span style={{ flex: 1, minWidth: 0 }}>
+            <span style={{ display: 'block', fontSize: '15px', fontWeight: '700', color: '#94a3b8' }}>
+              Card – 5% extra
+            </span>
+            <span style={{ display: 'block', fontSize: '12px', color: '#94a3b8' }}>
+              Debit / credit card payments are not enabled yet
+            </span>
+          </span>
+          <span style={{
+            fontSize: '10px', fontWeight: '700', color: '#64748b', backgroundColor: '#e2e8f0',
+            padding: '3px 8px', borderRadius: '10px', whiteSpace: 'nowrap'
+          }}>
+            Coming Soon
+          </span>
+        </button>
+
+        {cardSelected && (
+          <div style={{
+            backgroundColor: '#fffbeb', border: '1px solid #fde68a', borderRadius: '12px',
+            padding: '12px 14px', marginBottom: '14px'
+          }}>
+            <p style={{ fontSize: '13px', color: '#92400e', margin: '0 0 10px 0', lineHeight: 1.5 }}>
+              Card payments are currently unavailable. Please choose UPI.
+            </p>
+            <button
+              type="button"
+              onClick={() => setMethod('UPI')}
+              style={{
+                width: '100%', padding: '11px', borderRadius: '10px', border: 'none',
+                background: 'linear-gradient(135deg, #6366f1 0%, #4f46e5 100%)', color: '#fff',
+                fontSize: '13px', fontWeight: '700', cursor: 'pointer'
+              }}
+            >
+              Pay with UPI instead
+            </button>
+          </div>
+        )}
+
+        <button
+          type="button"
+          onClick={onBack}
+          style={{
+            width: '100%', padding: '13px', borderRadius: '12px', border: '2px solid #e2e8f0',
+            backgroundColor: 'transparent', color: '#64748b', fontSize: '14px', fontWeight: '600',
+            cursor: 'pointer'
+          }}
+        >
+          Back
+        </button>
+      </div>
+    );
+  }
+
+  // ---- Step 2: UPI QR + Pay ----
   return (
     <div style={{ padding: '4px 0' }}>
       <h3 style={{ fontSize: '18px', fontWeight: '800', color: '#0f172a', margin: '0 0 6px 0' }}>
         Pay via UPI
       </h3>
       <p style={{ fontSize: '13px', color: '#64748b', margin: '0 0 16px 0' }}>
-        Scan the QR with GPay, PhonePe, Paytm or any UPI app, then tap “I’ve Paid”.
+        Scan the QR with GPay, PhonePe, Paytm or any UPI app.
       </p>
 
       <div style={{ display: 'flex', justifyContent: 'center', marginBottom: '16px' }}>
@@ -202,6 +411,12 @@ const UpiRechargePanel = ({ intent, paidRequest, submitting, error, onPaid, onBa
       </div>
 
       <div style={{ backgroundColor: '#f8fafc', borderRadius: '14px', padding: '12px 16px', marginBottom: '14px' }}>
+        {isSubscription && intent.planName && (
+          <SummaryRow label="Plan">{intent.planName}</SummaryRow>
+        )}
+        {hasSnapshotCredits && (
+          <SummaryRow label="Credits">{formatCredits(snapshotCredits)}</SummaryRow>
+        )}
         <SummaryRow label="Amount">
           <span style={{ fontSize: '16px', fontWeight: '800' }}>{formatAmount(intent.amount)}</span>
         </SummaryRow>
@@ -233,66 +448,65 @@ const UpiRechargePanel = ({ intent, paidRequest, submitting, error, onPaid, onBa
           : `This payment window closes in ${formatCountdown(secondsLeft)}`}
       </p>
 
-      {isMobile && !expired && (
-        <>
-          <button
-            type="button"
-            onClick={openUpiApp}
-            style={{
-              display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px',
-              width: '100%', padding: '15px 16px', marginBottom: '6px',
-              borderRadius: '14px', border: 'none',
-              background: 'linear-gradient(135deg, #6366f1 0%, #4f46e5 100%)',
-              color: '#fff', fontSize: '15px', fontWeight: '800', letterSpacing: '-0.2px',
-              cursor: 'pointer', boxShadow: '0 6px 18px rgba(79, 70, 229, 0.35)',
-              transition: 'transform 0.15s ease, box-shadow 0.15s ease'
-            }}
-          >
-            Pay {formatAmount(intent.amount)}
-          </button>
-          <p style={{ fontSize: '11px', color: '#94a3b8', margin: '0 0 14px 0', textAlign: 'center' }}>
-            Opens your installed UPI app (GPay, PhonePe, Paytm…)
-          </p>
-        </>
-      )}
+      <button
+        type="button"
+        onClick={handlePay}
+        disabled={submitting || expired}
+        style={{
+          display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px',
+          width: '100%', padding: '15px 16px', marginBottom: '6px',
+          borderRadius: '14px', border: 'none',
+          background: expired ? '#e2e8f0' : 'linear-gradient(135deg, #6366f1 0%, #4f46e5 100%)',
+          color: expired ? '#94a3b8' : '#fff', fontSize: '15px', fontWeight: '800', letterSpacing: '-0.2px',
+          cursor: submitting || expired ? 'not-allowed' : 'pointer',
+          boxShadow: expired ? 'none' : '0 6px 18px rgba(79, 70, 229, 0.35)'
+        }}
+      >
+        {submitting ? 'Recording payment…' : `Pay ${formatAmount(intent.amount)}`}
+      </button>
+      <p style={{ fontSize: '11px', color: '#94a3b8', margin: '0 0 14px 0', textAlign: 'center', lineHeight: 1.5 }}>
+        {isMobile
+          ? 'Opens your installed UPI app (GPay, PhonePe, Paytm…) after recording this attempt.'
+          : 'Scan the QR with your phone, then tap Pay to record this payment attempt.'}
+      </p>
 
-      {error && (
+      {(payError || error) && (
         <p style={{ fontSize: '13px', color: '#dc2626', margin: '0 0 12px 0', textAlign: 'center' }}>
-          {error}
+          {payError || error}
         </p>
       )}
 
       <div style={{ display: 'flex', gap: '12px' }}>
         <button
           type="button"
+          onClick={() => setMethod(null)}
+          disabled={submitting}
+          style={{
+            flex: 1, padding: '13px', borderRadius: '12px', border: '2px solid #e2e8f0',
+            backgroundColor: 'transparent', color: '#64748b', fontSize: '13px', fontWeight: '600',
+            cursor: submitting ? 'not-allowed' : 'pointer'
+          }}
+        >
+          Change method
+        </button>
+        <button
+          type="button"
           onClick={onBack}
           disabled={submitting}
           style={{
-            flex: 1, padding: '14px', borderRadius: '12px', border: '2px solid #e2e8f0',
-            backgroundColor: 'transparent', color: '#64748b', fontSize: '14px', fontWeight: '600',
+            flex: 1, padding: '13px', borderRadius: '12px', border: '2px solid #e2e8f0',
+            backgroundColor: 'transparent', color: '#64748b', fontSize: '13px', fontWeight: '600',
             cursor: submitting ? 'not-allowed' : 'pointer'
           }}
         >
           Back
         </button>
-        <button
-          type="button"
-          onClick={onPaid}
-          disabled={submitting || expired}
-          style={{
-            flex: 2, padding: '14px', borderRadius: '12px', border: 'none',
-            background: expired ? '#e2e8f0' : 'linear-gradient(135deg, #6366f1 0%, #4f46e5 100%)',
-            color: expired ? '#94a3b8' : '#fff', fontSize: '14px', fontWeight: '700',
-            cursor: submitting || expired ? 'not-allowed' : 'pointer',
-            opacity: submitting ? 0.7 : 1
-          }}
-        >
-          {submitting ? 'Submitting…' : "I've Paid"}
-        </button>
       </div>
 
       <p style={{ fontSize: '11px', color: '#94a3b8', margin: '12px 0 0 0', lineHeight: 1.5, textAlign: 'center' }}>
-        Manual verification: wallet credits are added only after an admin checks the bank credit.
+        {isSubscription
+          ? 'Manual verification: your subscription is activated only after an admin checks the bank credit.'
+          : 'Manual verification: wallet credits are added only after an admin checks the bank credit.'}
       </p>
     </div>
   );
