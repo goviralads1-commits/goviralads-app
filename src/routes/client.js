@@ -85,7 +85,7 @@ function serializeRechargeIntent(intent) {
     id: intent._id.toString(),
     purpose,
     planId: intent.planId?.toString() || null,
-    planName: intent.subscriptionSnapshot?.planName || null,
+    planName: intent.subscriptionSnapshot?.planName || intent.planLabel || null,
     // Credits agreed at checkout (base + plan bonus + any bonus-coupon credits).
     // Admin approval grants exactly this number from the same snapshot.
     totalCredits: intent.subscriptionSnapshot?.totalCredits ?? null,
@@ -151,6 +151,12 @@ function generateSubscriptionReference() {
   return generateRechargeReference().replace(/^RCG-/, 'SUB-');
 }
 
+// A service-plan order paid by UPI gets its own prefix for the same reason:
+// the bank statement line, the admin queue and the client see the intent.
+function generatePlanPurchaseReference() {
+  return generateRechargeReference().replace(/^RCG-/, 'PLN-');
+}
+
 // Plan pricing + coupon maths for the UPI intent. Mirrors the existing manual
 // purchase endpoint exactly (same discount rounding, same bonus addition), so
 // the amount paid is the amount recorded.
@@ -190,6 +196,147 @@ async function buildSubscriptionOrder(plan, couponCode) {
     couponDiscount,
     appliedCouponCode,
   };
+}
+
+// Serialized shape of the PENDING_APPROVAL Order created when a client pays
+// for service plans by UPI. The amount and reference always come from the
+// stored order (built from the intent snapshot), never from the request body.
+function serializePlanPurchaseOrder(order) {
+  return {
+    id: order._id.toString(),
+    orderId: order.orderId,
+    amount: order.totalAmount,
+    reference: order.paymentReference || null,
+    paymentMethod: order.paymentMethod,
+    paymentStatus: order.paymentStatus,
+    status: order.orderStatus,
+    createdAt: order.createdAt,
+  };
+}
+
+// Event A – "UPI Checkout Started". Fired when the client picks UPI and the
+// server issues the payment window, i.e. BEFORE any payment attempt exists.
+// At most once per window: the intent is claimed with a conditional atomic
+// update, so API retries, replays or page refreshes can never notify twice.
+// This event never implies that a payment was attempted or succeeded.
+async function notifyAdminPlanCheckoutStarted(intent, clientId) {
+  try {
+    const claimed = await RechargeIntent.findOneAndUpdate(
+      { _id: intent._id, checkoutNotifiedAt: null },
+      { $set: { checkoutNotifiedAt: new Date() } },
+      { new: true }
+    ).exec();
+    if (!claimed) return;
+
+    const { mainAdminIdentifier } = require('../config');
+    const adminUser = await User.findOne({ identifier: mainAdminIdentifier }).exec();
+    if (!adminUser) return;
+
+    const clientUser = await User.findById(clientId).select('identifier profile.name').lean().exec();
+    const clientLabel = clientUser?.profile?.name || clientUser?.identifier || 'Client';
+
+    await createNotification({
+      recipientId: adminUser._id,
+      type: NOTIFICATION_TYPES.NEW_ORDER,
+      title: 'UPI Checkout Started – Plan Order',
+      message: `Client: ${clientLabel} · Payable: ₹${claimed.amount} · Reference: ${claimed.reference} · Event status: UPI checkout started – payment NOT attempted yet. No order exists and no credits were deducted.`,
+      notifyByPush: true,
+      // No Order exists yet, so this opens the order queue rather than one order.
+      pushUrl: '/orders',
+    });
+  } catch (err) {
+    console.error('[UPI CHECKOUT STARTED] Admin notification failed:', err.message);
+  }
+}
+
+// Validates the cart and builds the exact order items the client is paying for.
+// This deliberately runs BEFORE a QR is issued, so a plan that went inactive (or
+// content the client did not provide) can never be paid for. It never touches the
+// wallet, the plans or any order — the wallet checkout keeps its own endpoint
+// and its own atomic deduction path untouched.
+async function buildPlanPurchaseDraft(rawItems, clientId) {
+  if (!Array.isArray(rawItems) || rawItems.length === 0) {
+    return { error: 'items array is required', status: 400 };
+  }
+
+  const uniquePlanIds = [...new Set(rawItems.map(item => String(item.planId || '')))];
+  if (uniquePlanIds.some(id => !mongoose.Types.ObjectId.isValid(id))) {
+    return { error: 'One or more plans not found', status: 404 };
+  }
+
+  const plans = await Task.find({ _id: { $in: uniquePlanIds } }).populate('categoryId').exec();
+  if (plans.length !== uniquePlanIds.length) {
+    return { error: 'One or more plans not found', status: 404 };
+  }
+
+  const planMap = {};
+  plans.forEach(plan => { planMap[plan._id.toString()] = plan; });
+
+  for (const plan of plans) {
+    if (!plan.isListedInPlans) return { error: `${plan.title} is not a purchasable plan`, status: 400 };
+    if (plan.clientId !== null) return { error: `${plan.title} is no longer available`, status: 400 };
+    if (!plan.isActivePlan) return { error: `${plan.title} is not active`, status: 400 };
+
+    const visibility = plan.visibility || 'PUBLIC';
+    if (visibility === 'HIDDEN') return { error: `${plan.title} is not available`, status: 400 };
+    if (visibility === 'SELECTED') {
+      const isAllowed = (plan.allowedClients || []).some(id => id.toString() === clientId);
+      if (!isAllowed) return { error: `You are not eligible for ${plan.title}`, status: 403 };
+    }
+    if (plan.targetClients && plan.targetClients.length > 0) {
+      const isTargeted = plan.targetClients.some(targetId => targetId.toString() === clientId);
+      if (!isTargeted) return { error: `You are not eligible for ${plan.title}`, status: 403 };
+    }
+  }
+
+  const validatedInputs = await validateOrderInputs(rawItems, clientId, mediaStorage.validateOrderAttachment);
+
+  const orderItems = [];
+  let totalPrice = 0;
+
+  rawItems.forEach((item, index) => {
+    const plan = planMap[String(item.planId)];
+    const quantity = Math.max(1, parseInt(item.quantity) || 1);
+    const unitPrice = plan.offerPrice || plan.creditCost || 0;
+    const itemTotalPrice = unitPrice * quantity;
+    totalPrice += itemTotalPrice;
+
+    orderItems.push({
+      planId: plan._id,
+      planTitle: plan.title,
+      planImage: plan.featureImage || (plan.planMedia && plan.planMedia[0]?.url) || null,
+      planIcon: plan.icon || '📦',
+      categoryId: plan.categoryId?._id || null,
+      categoryName: plan.categoryId?.name || null,
+      quantity,
+      unitPrice,
+      originalPrice: plan.originalPrice || plan.creditCost || null,
+      totalPrice: itemTotalPrice,
+      planSnapshot: {
+        description: plan.description || '',
+        creditCost: plan.creditCost || 0,
+        publicNotes: plan.publicNotes || '',
+        progressMode: plan.progressMode || 'AUTO',
+        progressTarget: plan.progressTarget || 100,
+        milestones: plan.milestones || [],
+        autoCompletionCap: plan.autoCompletionCap || 100,
+        allowAssignedMilestoneEdit: plan.allowAssignedMilestoneEdit === true,
+        internalNotes: plan.internalNotes || '',
+        priority: plan.priority || 'Medium',
+        showQuantityToClient: plan.showQuantityToClient !== false,
+        showCreditsToClient: plan.showCreditsToClient !== false,
+        customInputLabel: plan.customInputLabel || '',
+        defaultAssignedUsers: plan.defaultAssignedUsers || [],
+        defaultCommissionRoles: plan.defaultCommissionRoles || [],
+        defaultCostBreakdown: plan.defaultCostBreakdown || { expenses: 0, tax: 0, other: 0 },
+        commissionBaseAmount: plan.commissionBaseAmount || null,
+        deliveryDuration: plan.deliveryDuration || null,
+      },
+      inputs: validatedInputs[index] || [],
+    });
+  });
+
+  return { orderItems, totalPrice };
 }
 
 // Subscription requests carry a payment method and reference so the admin can
@@ -541,19 +688,26 @@ const recordPaymentAttempt = async (req, res) => {
 
     const purpose = intent.purpose || PAYMENT_INTENT_PURPOSE.WALLET_RECHARGE;
     const isSubscription = purpose === PAYMENT_INTENT_PURPOSE.SUBSCRIPTION;
+    const isPlanPurchase = purpose === PAYMENT_INTENT_PURPOSE.PLAN_PURCHASE;
+
+    // One intent maps to at most one record. Every replay returns that record
+    // instead of creating another one (and another payable amount).
+    const findExistingAttempt = () => {
+      if (isPlanPurchase) return Order.findOne({ intentId: intent._id }).exec();
+      if (isSubscription) return SubscriptionRequest.findOne({ intentId: intent._id }).exec();
+      return RechargeRequest.findOne({ intentId: intent._id }).exec();
+    };
+    const serializeAttempt = (record) => {
+      if (isPlanPurchase) return serializePlanPurchaseOrder(record);
+      if (isSubscription) return serializeSubscriptionRequest(record);
+      return serializeRechargeRequest(record);
+    };
 
     // Idempotent replay: one intent maps to at most one request.
     if (intent.status !== RECHARGE_INTENT_STATUS.OPEN) {
-      const existing = isSubscription
-        ? await SubscriptionRequest.findOne({ intentId: intent._id }).exec()
-        : await RechargeRequest.findOne({ intentId: intent._id }).exec();
+      const existing = await findExistingAttempt();
       if (existing) {
-        return res.status(200).json({
-          duplicate: true,
-          request: isSubscription
-            ? serializeSubscriptionRequest(existing)
-            : serializeRechargeRequest(existing),
-        });
+        return res.status(200).json({ duplicate: true, request: serializeAttempt(existing) });
       }
       return res.status(409).json({ error: 'This payment window is no longer valid. Generate a new QR code.' });
     }
@@ -568,6 +722,10 @@ const recordPaymentAttempt = async (req, res) => {
     }
 
     if (isSubscription && !intent.planId) {
+      return res.status(409).json({ error: 'This payment request is no longer valid. Please start again.' });
+    }
+
+    if (isPlanPurchase && (!Array.isArray(intent.cartItems) || intent.cartItems.length === 0)) {
       return res.status(409).json({ error: 'This payment request is no longer valid. Please start again.' });
     }
 
@@ -586,8 +744,9 @@ const recordPaymentAttempt = async (req, res) => {
     }
 
     // Preserve the existing limit of 3 pending WALLET recharge requests.
-    // Subscription purchases never pass through RechargeRequest approval.
-    if (!isSubscription) {
+    // Subscription purchases and plan orders never pass through RechargeRequest
+    // approval, so the wallet recharge queue is never affected by them.
+    if (!isSubscription && !isPlanPurchase) {
       const pendingCount = await RechargeRequest.countDocuments({
         clientId,
         status: RECHARGE_STATUS.PENDING,
@@ -610,16 +769,9 @@ const recordPaymentAttempt = async (req, res) => {
     ).exec();
 
     if (!consumed) {
-      const existing = isSubscription
-        ? await SubscriptionRequest.findOne({ intentId: intent._id }).exec()
-        : await RechargeRequest.findOne({ intentId: intent._id }).exec();
+      const existing = await findExistingAttempt();
       if (existing) {
-        return res.status(200).json({
-          duplicate: true,
-          request: isSubscription
-            ? serializeSubscriptionRequest(existing)
-            : serializeRechargeRequest(existing),
-        });
+        return res.status(200).json({ duplicate: true, request: serializeAttempt(existing) });
       }
       return res.status(409).json({ error: 'This payment window is no longer valid. Generate a new QR code.' });
     }
@@ -630,6 +782,80 @@ const recordPaymentAttempt = async (req, res) => {
       { _id: consumed._id, status: RECHARGE_INTENT_STATUS.CONSUMED },
       { $set: { status: RECHARGE_INTENT_STATUS.OPEN, consumedAt: null } }
     ).exec();
+
+    // Service-plan order paid by UPI: the attempt creates a PENDING order and
+    // NOTHING else. No credits are deducted and no tasks exist, so only the
+    // admin's bank-receipt verification can approve it.
+    if (isPlanPurchase) {
+      let order;
+      try {
+        const createdOrders = await Order.create([{
+          clientId,
+          items: consumed.cartItems,
+          subtotal: consumed.cartSubtotal,
+          discount: 0,
+          totalAmount: consumed.cartSubtotal,
+          paymentMethod: 'UPI',
+          paymentStatus: PAYMENT_STATUS.PENDING,
+          paymentReference: consumed.reference,
+          intentId: consumed._id,
+          transactionId: null,
+          orderStatus: ORDER_STATUS.PENDING_APPROVAL,
+        }]);
+        order = createdOrders[0];
+      } catch (createErr) {
+        // Unique intentId collision or a concurrent submission: return the one
+        // order that already exists instead of creating a second payable order.
+        if (createErr && createErr.code === 11000) {
+          const existing = await Order.findOne({ intentId: consumed._id }).exec();
+          if (existing) {
+            return res.status(200).json({ duplicate: true, request: serializePlanPurchaseOrder(existing) });
+          }
+        }
+        await rollbackIntent();
+        throw createErr;
+      }
+
+      // Notify the main admin immediately: an attempt exists and the actual
+      // bank credit must be verified before this order can be approved.
+      // Reached ONLY when a new Order is created: replays return earlier via
+      // findExistingAttempt()/the unique intentId index, so Event B is never
+      // duplicated by a double tap, API retry or refresh.
+      try {
+        const { mainAdminIdentifier } = require('../config');
+        const adminUser = await User.findOne({ identifier: mainAdminIdentifier }).exec();
+        const clientUser = await User.findById(clientId).select('identifier profile.name').lean().exec();
+        const clientLabel = clientUser?.profile?.name || clientUser?.identifier || req.user.identifier;
+        const attemptedAt = new Date(order.createdAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' });
+        if (adminUser) {
+          await createNotification({
+            recipientId: adminUser._id,
+            type: NOTIFICATION_TYPES.NEW_ORDER,
+            title: 'UPI Payment Attempt – Plan Order Verification Required',
+            message: `Client: ${clientLabel} · Payable: ₹${order.totalAmount} · Order: ${order.orderId} · Reference: ${consumed.reference} · Plan: ${consumed.planLabel || 'Plan order'} · Status: Payment In Progress – Awaiting Admin Verification · Attempted at ${attemptedAt}. No credits were deducted; tasks are created only after the bank receipt is verified.`,
+            relatedEntity: { entityType: ENTITY_TYPES.ORDER, entityId: order._id },
+            notifyByEmail: true,
+            notifyByPush: true,
+            // Admin push opens the order queue for this exact order.
+            pushUrl: `/orders?orderId=${order._id}`,
+          });
+        }
+        // Preserve the existing client confirmation notification for orders.
+        await createNotification({
+          recipientId: clientId,
+          type: 'NEW_UPDATE',
+          title: 'Order Payment In Progress',
+          message: `Your UPI payment of ₹${order.totalAmount} for order ${order.orderId} is awaiting admin verification. Tasks are created only after approval.`,
+          relatedEntity: { entityType: ENTITY_TYPES.ORDER, entityId: order._id },
+          notifyByPush: true,
+          pushUrl: `/orders?orderId=${order._id}`,
+        });
+      } catch (notifErr) {
+        console.error('Failed to notify admin of plan order payment attempt:', notifErr.message);
+      }
+
+      return res.status(201).json({ duplicate: false, request: serializePlanPurchaseOrder(order) });
+    }
 
     if (isSubscription) {
       const snapshot = consumed.subscriptionSnapshot || {};
@@ -5100,6 +5326,7 @@ router.get('/orders', async (req, res) => {
         totalAmount: order.totalAmount,
         paymentMethod: order.paymentMethod,
         paymentStatus: order.paymentStatus,
+        paymentReference: order.paymentReference || null,
         orderStatus: order.orderStatus,
         rejectionReason: order.rejectionReason,
         taskIds: order.taskIds,
@@ -5139,6 +5366,7 @@ router.get('/orders/:orderId', async (req, res) => {
         totalAmount: order.totalAmount,
         paymentMethod: order.paymentMethod,
         paymentStatus: order.paymentStatus,
+        paymentReference: order.paymentReference || null,
         orderStatus: order.orderStatus,
         rejectionReason: order.rejectionReason,
         tasks: (order.taskIds || []).map(t => ({
@@ -5156,6 +5384,122 @@ router.get('/orders/:orderId', async (req, res) => {
   } catch (err) {
     console.error('[CLIENT/ORDERS] Fetch single error:', err);
     return res.status(500).json({ error: 'Failed to fetch order' });
+  }
+});
+
+// POST /client/cart/payment-intent
+// Issues the same short-lived UPI payment window used by wallet recharge and
+// subscription purchases, priced from the exact cart the client is ordering.
+// Nothing is deducted and no Order exists until the client taps Pay; the order
+// that Pay creates starts PENDING_APPROVAL with paymentStatus PENDING.
+router.post('/cart/payment-intent', async (req, res) => {
+  try {
+    const clientId = req.user.id;
+    const { items } = req.body || {};
+
+    if (!Array.isArray(items) || items.length === 0) {
+      return res.status(400).json({ error: 'items array is required' });
+    }
+
+    const upi = await getUpiPaymentSettings();
+    if (!upi) {
+      return res.status(400).json({ error: 'UPI payments are not available right now' });
+    }
+
+    const draft = await buildPlanPurchaseDraft(items, clientId);
+    if (draft.error) {
+      return res.status(draft.status || 400).json({ error: draft.error });
+    }
+    if (!Number.isFinite(draft.totalPrice) || draft.totalPrice < 1) {
+      return res.status(400).json({ error: 'This cart is not available for UPI payment' });
+    }
+
+    const now = new Date();
+    const planLabel = draft.orderItems.length === 1
+      ? draft.orderItems[0].planTitle
+      : `${draft.orderItems.length} plans`;
+    const cartSignature = draft.orderItems
+      .map(item => `${item.planId}:${item.quantity}`)
+      .sort()
+      .join('|');
+
+    // One open plan window per client. Reuse it only for the exact same cart;
+    // otherwise expire it and issue a fresh reference and amount.
+    const openIntent = await RechargeIntent.findOne({
+      clientId,
+      purpose: PAYMENT_INTENT_PURPOSE.PLAN_PURCHASE,
+      status: RECHARGE_INTENT_STATUS.OPEN,
+      expiresAt: { $gt: now },
+    }).exec();
+
+    if (openIntent) {
+      const openSignature = (openIntent.cartItems || [])
+        .map(item => `${item.planId}:${item.quantity}`)
+        .sort()
+        .join('|');
+      if (openSignature === cartSignature && Number(openIntent.cartSubtotal) === draft.totalPrice) {
+        return res.status(200).json({ intent: serializeRechargeIntent(openIntent), reused: true });
+      }
+      await RechargeIntent.updateOne(
+        { _id: openIntent._id, status: RECHARGE_INTENT_STATUS.OPEN },
+        { $set: { status: RECHARGE_INTENT_STATUS.EXPIRED } }
+      ).exec();
+    }
+
+    await RechargeIntent.updateMany(
+      {
+        clientId,
+        purpose: PAYMENT_INTENT_PURPOSE.PLAN_PURCHASE,
+        status: RECHARGE_INTENT_STATUS.OPEN,
+        expiresAt: { $lte: now },
+      },
+      { $set: { status: RECHARGE_INTENT_STATUS.EXPIRED } }
+    ).exec();
+
+    const expiresAt = new Date(now.getTime() + 60 * 60 * 1000);
+
+    // Retry only on a rare reference collision; the unique index is the guard.
+    let intent = null;
+    let lastErr = null;
+    for (let attempt = 0; attempt < 3 && !intent; attempt += 1) {
+      const reference = generatePlanPurchaseReference();
+      try {
+        intent = await RechargeIntent.create({
+          clientId,
+          purpose: PAYMENT_INTENT_PURPOSE.PLAN_PURCHASE,
+          reference,
+          amount: draft.totalPrice,
+          cartItems: draft.orderItems,
+          cartSubtotal: draft.totalPrice,
+          planLabel,
+          upiIdSnapshot: upi.upiId,
+          upiPayeeNameSnapshot: upi.payeeName,
+          upiUri: buildUpiPaymentUri({
+            upiId: upi.upiId,
+            payeeName: upi.payeeName,
+            amount: draft.totalPrice,
+            reference,
+          }),
+          status: RECHARGE_INTENT_STATUS.OPEN,
+          expiresAt,
+        });
+      } catch (err) {
+        lastErr = err;
+        if (!err || err.code !== 11000) throw err;
+      }
+    }
+
+    if (!intent) throw lastErr || new Error('Failed to generate a unique payment reference');
+
+    // Event A: the admin is told the client entered UPI checkout. Sent only for
+    // a NEWLY issued window (a reused window was already notified) and claimed
+    // atomically inside the helper, so it can never be duplicated.
+    await notifyAdminPlanCheckoutStarted(intent, clientId);
+
+    return res.status(201).json({ intent: serializeRechargeIntent(intent) });
+  } catch (err) {
+    console.error('[PLAN PURCHASE INTENT] Failed:', err.message);
+    return res.status(500).json({ error: 'Failed to create plan payment request' });
   }
 });
 

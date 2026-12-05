@@ -230,7 +230,9 @@ const Orders = () => {
                   }}>
                     <span style={{ fontSize: '16px' }}>⏳</span>
                     <span style={{ fontSize: '13px', fontWeight: '600', color: '#b45309' }}>
-                      Awaiting admin approval
+                      {order.paymentMethod === 'UPI' && order.paymentStatus === 'PENDING'
+                        ? 'UPI payment in progress – awaiting admin verification'
+                        : 'Awaiting admin approval'}
                     </span>
                   </div>
                 )}
@@ -339,11 +341,47 @@ const Orders = () => {
                     display: 'flex', justifyContent: 'space-between', alignItems: 'center',
                     marginBottom: '24px'
                   }}>
-                    <span style={{ fontSize: '15px', fontWeight: '600', color: '#0f172a' }}>Total Paid</span>
-                    <span style={{ fontSize: '22px', fontWeight: '800', color: '#22c55e' }}>
+                    <span style={{ fontSize: '15px', fontWeight: '600', color: '#0f172a' }}>
+                      {selectedOrder.paymentStatus === 'PENDING' ? 'Amount' : 'Total Paid'}
+                    </span>
+                    <span style={{ fontSize: '22px', fontWeight: '800', color: selectedOrder.paymentStatus === 'PENDING' ? '#b45309' : '#22c55e' }}>
                       {formatCurrency(selectedOrder.totalAmount)}
                     </span>
                   </div>
+
+                  {/* Payment Information */}
+                  {selectedOrder.paymentMethod === 'UPI' && (
+                    <div style={{ backgroundColor: '#f8fafc', borderRadius: '12px', padding: '14px 16px', marginBottom: '24px' }}>
+                      <h4 style={{ fontSize: '14px', fontWeight: '600', color: '#64748b', margin: '0 0 10px' }}>
+                        Payment Information
+                      </h4>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', gap: '16px', marginBottom: '8px' }}>
+                        <span style={{ fontSize: '13px', color: '#64748b' }}>Method</span>
+                        <span style={{ fontSize: '13px', fontWeight: '600', color: '#0f172a' }}>UPI</span>
+                      </div>
+                      {selectedOrder.paymentReference && (
+                        <div style={{ display: 'flex', justifyContent: 'space-between', gap: '16px', marginBottom: '8px' }}>
+                          <span style={{ fontSize: '13px', color: '#64748b' }}>Reference</span>
+                          <span style={{ fontSize: '13px', fontWeight: '600', color: '#0f172a', textAlign: 'right', wordBreak: 'break-all' }}>
+                            {selectedOrder.paymentReference}
+                          </span>
+                        </div>
+                      )}
+                      <div style={{ display: 'flex', justifyContent: 'space-between', gap: '16px' }}>
+                        <span style={{ fontSize: '13px', color: '#64748b' }}>Status</span>
+                        <span style={{
+                          fontSize: '13px', fontWeight: '600',
+                          color: selectedOrder.paymentStatus === 'PAID'
+                            ? '#16a34a'
+                            : selectedOrder.paymentStatus === 'PENDING' ? '#b45309' : '#dc2626'
+                        }}>
+                          {selectedOrder.paymentStatus === 'PAID'
+                            ? 'Verified'
+                            : selectedOrder.paymentStatus === 'PENDING' ? 'Payment In Progress' : selectedOrder.paymentStatus}
+                        </span>
+                      </div>
+                    </div>
+                  )}
 
                   {/* Order Timeline */}
                   <div style={{ marginBottom: '24px' }}>
@@ -388,9 +426,15 @@ const Orders = () => {
                       <p style={{ margin: 0, fontSize: '14px', color: '#991b1b' }}>
                         {selectedOrder.rejectionReason}
                       </p>
-                      <p style={{ margin: '12px 0 0', fontSize: '13px', color: '#dc2626', fontWeight: '500' }}>
-                        💰 {formatCurrency(selectedOrder.totalAmount)} has been refunded to your wallet
-                      </p>
+                      {selectedOrder.paymentMethod === 'UPI' && selectedOrder.paymentStatus !== 'PAID' ? (
+                        <p style={{ margin: '12px 0 0', fontSize: '13px', color: '#dc2626', fontWeight: '500' }}>
+                          No payment was verified for this order, so nothing was charged.
+                        </p>
+                      ) : (
+                        <p style={{ margin: '12px 0 0', fontSize: '13px', color: '#dc2626', fontWeight: '500' }}>
+                          💰 {formatCurrency(selectedOrder.totalAmount)} has been refunded to your wallet
+                        </p>
+                      )}
                     </div>
                   )}
 

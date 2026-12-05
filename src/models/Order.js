@@ -17,6 +17,9 @@ const ORDER_STATUS = Object.freeze({
 });
 
 const PAYMENT_STATUS = Object.freeze({
+  // Only a UPI order starts PENDING: the client has recorded a payment attempt
+  // and an admin must verify the bank receipt before the order is approved.
+  PENDING: 'PENDING',
   PAID: 'PAID',
   REFUNDED: 'REFUNDED',
 });
@@ -167,13 +170,25 @@ const orderSchema = new mongoose.Schema(
     // Payment
     paymentMethod: {
       type: String,
-      enum: ['WALLET'],
+      enum: ['WALLET', 'UPI'],
       default: 'WALLET',
     },
     paymentStatus: {
       type: String,
       enum: Object.values(PAYMENT_STATUS),
       default: PAYMENT_STATUS.PAID,
+    },
+    // UPI plan orders only: the reference the client paid against and the
+    // payment window that produced this order. Both are null for wallet orders.
+    paymentReference: {
+      type: String,
+      default: null,
+      trim: true,
+    },
+    intentId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'RechargeIntent',
+      default: null,
     },
     transactionId: {
       type: mongoose.Schema.Types.ObjectId,
@@ -252,6 +267,17 @@ const orderSchema = new mongoose.Schema(
 orderSchema.index({ orderStatus: 1, createdAt: -1 });
 orderSchema.index({ clientId: 1, createdAt: -1 });
 orderSchema.index({ createdAt: -1 });
+// One UPI payment window can produce at most one Order. Partial (not sparse)
+// because every wallet order stores intentId: null, and a sparse index still
+// indexes null — which would allow only ONE such order in the collection.
+orderSchema.index(
+  { intentId: 1 },
+  {
+    name: 'order_intent_unique',
+    unique: true,
+    partialFilterExpression: { intentId: { $type: 'objectId' } },
+  }
+);
 
 // Pre-save hook to ensure orderId is unique
 // NOTE: Using async/await without next() for compatibility with session-based transactions

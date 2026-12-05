@@ -514,12 +514,30 @@ const Orders = () => {
                   <p style={{ margin: '0 0 8px', fontSize: '14px' }}>
                     <strong>Method:</strong> {selectedOrder.paymentMethod || 'WALLET'}
                   </p>
-                  <p style={{ margin: 0, fontSize: '14px' }}>
+                  <p style={{ margin: selectedOrder.paymentReference ? '0 0 8px' : 0, fontSize: '14px' }}>
                     <strong>Status:</strong>{' '}
-                    <span style={{ color: selectedOrder.paymentStatus === 'PAID' ? '#16a34a' : '#dc2626' }}>
-                      {selectedOrder.paymentStatus}
+                    <span style={{
+                      color: selectedOrder.paymentStatus === 'PAID'
+                        ? '#16a34a'
+                        : selectedOrder.paymentStatus === 'PENDING' ? '#b45309' : '#dc2626',
+                      fontWeight: '600'
+                    }}>
+                      {selectedOrder.paymentStatus === 'PENDING' ? 'PENDING – awaiting bank verification' : selectedOrder.paymentStatus}
                     </span>
                   </p>
+                  {selectedOrder.paymentReference && (
+                    <p style={{ margin: 0, fontSize: '14px' }}>
+                      <strong>Payment Reference:</strong> {selectedOrder.paymentReference}
+                    </p>
+                  )}
+                  {selectedOrder.paymentMethod === 'UPI' && selectedOrder.paymentStatus === 'PENDING' && (
+                    <div style={{
+                      marginTop: '12px', padding: '10px 12px', backgroundColor: '#fefce8',
+                      borderRadius: '8px', fontSize: '12px', color: '#a16207', lineHeight: 1.5
+                    }}>
+                      Verify the payment reference against the actual bank receipt before approving. No credits were deducted for this UPI order.
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -717,7 +735,9 @@ const Orders = () => {
               Reject Order?
             </h3>
             <p style={{ fontSize: '14px', color: '#64748b', margin: '0 0 20px' }}>
-              This will refund {formatCurrency(selectedOrder?.totalAmount)} to the client's wallet.
+              {selectedOrder?.paymentMethod === 'UPI'
+                ? 'This UPI order was never charged to the client wallet, so no wallet refund will be issued. Rejecting only closes the order.'
+                : `This will refund ${formatCurrency(selectedOrder?.totalAmount)} to the client's wallet.`}
             </p>
             
             <textarea

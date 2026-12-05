@@ -4037,6 +4037,9 @@ router.get('/orders', async (req, res) => {
         totalAmount: order.totalAmount,
         paymentMethod: order.paymentMethod,
         paymentStatus: order.paymentStatus,
+        // UPI plan orders carry the server-issued reference the admin matches
+        // against the actual bank receipt.
+        paymentReference: order.paymentReference || null,
         orderStatus: order.orderStatus,
         adminNotes: order.adminNotes,
         rejectionReason: order.rejectionReason,
@@ -4191,6 +4194,12 @@ router.post('/orders/:orderId/approve', async (req, res) => {
     
     // Update order status
     order.orderStatus = ORDER_STATUS.APPROVED;
+    // A UPI order is only payable after the admin has verified the actual bank
+    // receipt, so approving it is the verification step. Wallet orders were
+    // already PAID at checkout and are left untouched.
+    if (order.paymentMethod === 'UPI') {
+      order.paymentStatus = PAYMENT_STATUS.PAID;
+    }
     order.approvedBy = adminId;
     order.approvedAt = new Date();
     order.taskIds = createdTaskIds;
@@ -4268,6 +4277,7 @@ router.post('/orders/:orderId/approve', async (req, res) => {
       order: {
         orderId: order.orderId,
         orderStatus: order.orderStatus,
+        paymentStatus: order.paymentStatus,
         taskCount: createdTaskIds.length,
         invoiceNumber: orderInvoice?.invoiceNumber || null,
       },
@@ -4306,45 +4316,56 @@ router.post('/orders/:orderId/reject', async (req, res) => {
       return res.status(400).json({ error: `Cannot reject order with status: ${order.orderStatus}` });
     }
     
-    // Find client's wallet and refund
-    const wallet = await Wallet.findOne({ clientId: order.clientId }).session(session);
-    if (!wallet) {
-      await session.abortTransaction();
-      return res.status(404).json({ error: 'Client wallet not found' });
+    // Find client's wallet and refund. A UPI order never deducted credits, so
+    // there is nothing to refund and the wallet must never be credited here.
+    const isUpiOrder = order.paymentMethod === 'UPI';
+    let refundTx = null;
+
+    if (!isUpiOrder) {
+      const wallet = await Wallet.findOne({ clientId: order.clientId }).session(session);
+      if (!wallet) {
+        await session.abortTransaction();
+        return res.status(404).json({ error: 'Client wallet not found' });
+      }
+
+      // Create refund transaction
+      refundTx = await WalletTransaction.create([{
+        walletId: wallet._id,
+        type: TRANSACTION_TYPES.ORDER_REFUND || 'ORDER_REFUND',
+        amount: order.totalAmount,
+        description: `Refund for rejected order ${order.orderId}${reason ? ': ' + reason : ''}`,
+        referenceId: order._id,
+        referenceModel: 'Order',
+      }], { session });
+
+      // Update wallet balance — use walletCredits (new system), never legacy balance
+      await Wallet.findByIdAndUpdate(wallet._id, { $inc: { walletCredits: order.totalAmount } }, { session });
     }
-    
-    // Create refund transaction
-    const refundTx = await WalletTransaction.create([{
-      walletId: wallet._id,
-      type: TRANSACTION_TYPES.ORDER_REFUND || 'ORDER_REFUND',
-      amount: order.totalAmount,
-      description: `Refund for rejected order ${order.orderId}${reason ? ': ' + reason : ''}`,
-      referenceId: order._id,
-      referenceModel: 'Order',
-    }], { session });
-    
-    // Update wallet balance — use walletCredits (new system), never legacy balance
-    await Wallet.findByIdAndUpdate(wallet._id, { $inc: { walletCredits: order.totalAmount } }, { session });
-    
+
     // Update order status
     order.orderStatus = ORDER_STATUS.REJECTED;
-    order.paymentStatus = PAYMENT_STATUS.REFUNDED;
+    order.paymentStatus = isUpiOrder ? order.paymentStatus : PAYMENT_STATUS.REFUNDED;
     order.rejectedBy = adminId;
     order.rejectedAt = new Date();
     order.rejectionReason = reason || 'Order rejected by admin';
-    order.refundedAt = new Date();
-    order.refundTransactionId = refundTx[0]._id;
+    if (!isUpiOrder) {
+      order.refundedAt = new Date();
+      order.refundTransactionId = refundTx[0]._id;
+    }
     await order.save({ session });
     
     await session.commitTransaction();
     
     // Notify client (outside transaction)
     try {
+      const rejectionMessage = isUpiOrder
+        ? `Your order ${order.orderId} was rejected. No credits were deducted for this UPI payment.${reason ? ' Reason: ' + reason : ''}`
+        : `Your order ${order.orderId} was rejected. ${order.totalAmount} credits have been refunded to your wallet.${reason ? ' Reason: ' + reason : ''}`;
       await createNotification({
         recipientId: order.clientId,
         type: NOTIFICATION_TYPES.ORDER_REJECTED || 'ORDER_REJECTED',
         title: 'Order Rejected',
-        message: `Your order ${order.orderId} was rejected. ${order.totalAmount} credits have been refunded to your wallet.${reason ? ' Reason: ' + reason : ''}`,
+        message: rejectionMessage,
         relatedEntity: {
           entityType: ENTITY_TYPES.ORDER || 'ORDER',
           entityId: order._id,
@@ -4356,7 +4377,9 @@ router.post('/orders/:orderId/reject', async (req, res) => {
       console.log('[PUSH TRIGGER] ORDER_REJECTED - order._id:', order._id, 'clientId:', order.clientId);
       await pushNotificationService.sendToUser(order.clientId, {
         title: 'Order Rejected',
-        body: `Your order ${order.orderId} was rejected. ${order.totalAmount} credits refunded.${reason ? ' Reason: ' + reason : ''}`
+        body: isUpiOrder
+          ? `Your order ${order.orderId} was rejected.${reason ? ' Reason: ' + reason : ''}`
+          : `Your order ${order.orderId} was rejected. ${order.totalAmount} credits refunded.${reason ? ' Reason: ' + reason : ''}`
       }, {
         type: 'order_event',
         orderId: String(order._id),
@@ -4369,11 +4392,14 @@ router.post('/orders/:orderId/reject', async (req, res) => {
     
     return res.status(200).json({
       success: true,
-      message: `Order rejected and ${order.totalAmount} credits refunded.`,
+      message: isUpiOrder
+        ? 'Order rejected. No wallet refund was required for this UPI payment.'
+        : `Order rejected and ${order.totalAmount} credits refunded.`,
       order: {
         orderId: order.orderId,
         orderStatus: order.orderStatus,
-        refundAmount: order.totalAmount,
+        paymentStatus: order.paymentStatus,
+        refundAmount: isUpiOrder ? 0 : order.totalAmount,
       },
     });
   } catch (err) {

@@ -65,6 +65,8 @@ const SummaryRow = ({ label, children }) => (
 
 const UpiRechargePanel = ({ intent, paidRequest, submitting, error, onPay, onBack, onDone, purpose = 'WALLET_RECHARGE' }) => {
   const isSubscription = purpose === 'SUBSCRIPTION';
+  // A service-plan order (Plans tab / Cart) pays for plans, not credits.
+  const isPlanPurchase = purpose === 'PLAN_PURCHASE';
   // Credits come from the server snapshot, so the number shown here is exactly
   // what admin approval grants (it already includes bonus-coupon credits).
   const snapshotCredits = Number(intent.totalCredits);
@@ -202,13 +204,15 @@ const UpiRechargePanel = ({ intent, paidRequest, submitting, error, onPay, onBac
           <p style={{ fontSize: '13px', color: '#64748b', margin: 0, lineHeight: 1.5 }}>
             {isSubscription
               ? 'Your payment request has been sent for verification. Your subscription will be activated after Admin approval.'
-              : 'Your payment request has been sent for verification. Your credits will be added after Admin approval.'}
+              : isPlanPurchase
+                ? 'Your payment request has been sent for verification. Your order will be approved and your tasks created only after Admin approval.'
+                : 'Your payment request has been sent for verification. Your credits will be added after Admin approval.'}
           </p>
         </div>
 
         <div style={{ backgroundColor: '#f8fafc', borderRadius: '14px', padding: '14px 16px', marginBottom: '16px' }}>
-          {isSubscription && intent.planName && (
-            <SummaryRow label="Plan">{intent.planName}</SummaryRow>
+          {(isSubscription || isPlanPurchase) && intent.planName && (
+            <SummaryRow label={isPlanPurchase ? 'Order' : 'Plan'}>{intent.planName}</SummaryRow>
           )}
           {hasGrantedCredits && (
             <SummaryRow label="Credits">{formatCredits(grantedCredits)}</SummaryRow>
@@ -252,7 +256,9 @@ const UpiRechargePanel = ({ intent, paidRequest, submitting, error, onPay, onBac
         <p style={{ fontSize: '12px', color: '#94a3b8', margin: '0 0 16px 0', lineHeight: 1.5, textAlign: 'center' }}>
           {isSubscription
             ? 'You can close this screen. This plan stays marked as Payment In Progress until Admin approval.'
-            : 'You can close this screen and check this same request in Recharge History at any time.'}
+            : isPlanPurchase
+              ? 'You can close this screen. This order stays marked as Payment In Progress until Admin verification.'
+              : 'You can close this screen and check this same request in Recharge History at any time.'}
         </p>
 
         <button
@@ -287,6 +293,11 @@ const UpiRechargePanel = ({ intent, paidRequest, submitting, error, onPay, onBac
             {hasSnapshotCredits && (
               <span> · <b style={{ color: '#0f172a' }}>{formatCredits(snapshotCredits)} credits</b></span>
             )}
+          </p>
+        )}
+        {isPlanPurchase && intent.planName && (
+          <p style={{ fontSize: '13px', color: '#64748b', margin: '-8px 0 16px 0' }}>
+            Order: <b style={{ color: '#0f172a' }}>{intent.planName}</b>
           </p>
         )}
 
@@ -334,12 +345,6 @@ const UpiRechargePanel = ({ intent, paidRequest, submitting, error, onPay, onBac
             <span style={{ display: 'block', fontSize: '12px', color: '#94a3b8' }}>
               Debit / credit card payments are not enabled yet
             </span>
-          </span>
-          <span style={{
-            fontSize: '10px', fontWeight: '700', color: '#64748b', backgroundColor: '#e2e8f0',
-            padding: '3px 8px', borderRadius: '10px', whiteSpace: 'nowrap'
-          }}>
-            Coming Soon
           </span>
         </button>
 
@@ -411,8 +416,8 @@ const UpiRechargePanel = ({ intent, paidRequest, submitting, error, onPay, onBac
       </div>
 
       <div style={{ backgroundColor: '#f8fafc', borderRadius: '14px', padding: '12px 16px', marginBottom: '14px' }}>
-        {isSubscription && intent.planName && (
-          <SummaryRow label="Plan">{intent.planName}</SummaryRow>
+        {(isSubscription || isPlanPurchase) && intent.planName && (
+          <SummaryRow label={isPlanPurchase ? 'Order' : 'Plan'}>{intent.planName}</SummaryRow>
         )}
         {hasSnapshotCredits && (
           <SummaryRow label="Credits">{formatCredits(snapshotCredits)}</SummaryRow>

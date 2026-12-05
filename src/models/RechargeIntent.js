@@ -11,11 +11,13 @@ const RECHARGE_INTENT_STATUS = Object.freeze({
 });
 
 // What the payment is for. A wallet top-up becomes a RechargeRequest on Pay;
-// a subscription plan becomes a SubscriptionRequest on Pay. The two purposes
-// never share an open payment window.
+// a subscription plan becomes a SubscriptionRequest on Pay; a service-plan
+// order (Plans tab / Cart) becomes a PENDING_APPROVAL Order on Pay. The three
+// purposes never share an open payment window.
 const PAYMENT_INTENT_PURPOSE = Object.freeze({
   WALLET_RECHARGE: 'WALLET_RECHARGE',
   SUBSCRIPTION: 'SUBSCRIPTION',
+  PLAN_PURCHASE: 'PLAN_PURCHASE',
 });
 
 // Immutable plan + coupon pricing captured when the window is issued, so the
@@ -61,6 +63,29 @@ const rechargeIntentSchema = new mongoose.Schema(
     },
     subscriptionSnapshot: {
       type: subscriptionSnapshotSchema,
+      default: null,
+    },
+    // Only set for a PLAN_PURCHASE window: the exact plans, quantities and
+    // client checkout inputs captured when the QR was issued. The Order created
+    // on Pay is built from this snapshot, so neither the amount nor the ordered
+    // work can change between QR generation and payment.
+    cartItems: {
+      type: [mongoose.Schema.Types.Mixed],
+      default: [],
+    },
+    cartSubtotal: {
+      type: Number,
+      default: 0,
+    },
+    planLabel: {
+      type: String,
+      default: null,
+    },
+    // Set ONCE, atomically, when the admin has been notified that this client
+    // entered UPI checkout (Event A). It is a notification-deduplication marker
+    // only: it never implies a payment attempt, approval or success.
+    checkoutNotifiedAt: {
+      type: Date,
       default: null,
     },
     // Human-readable order reference embedded in the UPI URI (tr/tn).

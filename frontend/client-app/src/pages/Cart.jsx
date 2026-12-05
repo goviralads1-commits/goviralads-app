@@ -4,6 +4,7 @@ import { useCart } from '../context/CartContext';
 import api from '../services/api';
 import Header from '../components/Header';
 import OrderContentUpload from '../components/OrderContentUpload';
+import UpiRechargePanel from '../components/UpiRechargePanel';
 import { invalidate } from '../services/smartCache';
 
 const Cart = () => {
@@ -16,6 +17,10 @@ const Cart = () => {
   const [itemInputs, setItemInputs] = useState({});
   const [modalItems, setModalItems] = useState([]);
   const [uploadStates, setUploadStates] = useState({});
+  // Plans can be paid with existing credits (unchanged) or by UPI. The UPI
+  // window is server-issued, so the QR amount is the exact cart total.
+  const [paymentMethod, setPaymentMethod] = useState('WALLET');
+  const [planUpi, setPlanUpi] = useState({ intent: null, loading: false, submitting: false, paid: null, error: '' });
   const updateUnitInput = (planId, unitIndex, changes) => {
     setItemInputs(prev => {
       const inputs = [...(prev[planId] || [])];
@@ -98,6 +103,10 @@ const Cart = () => {
 
   const handleConfirmPurchase = async () => {
     if (purchasing || !isFormValid) return;
+    if (paymentMethod === 'UPI') {
+      startPlanUpiPayment();
+      return;
+    }
     setPurchasing(true);
 
     try {
@@ -153,7 +162,87 @@ const Cart = () => {
     }
   };
 
+  // Creates the server-side UPI window for this exact cart. Nothing is deducted
+  // and no order exists until the client taps Pay.
+  const startPlanUpiPayment = async () => {
+    if (planUpi.loading || purchasing) return;
+    const items = modalItems.map(item => ({
+      planId: item.id,
+      quantity: item.quantity || 1,
+      inputs: itemInputs[item.id] || [],
+    }));
+    setPlanUpi(prev => ({ ...prev, loading: true, error: '' }));
+    try {
+      const response = await api.post('/client/cart/payment-intent', { items });
+      const intent = response.data?.intent;
+      if (!intent) throw new Error('Missing payment intent');
+      setPlanUpi({ intent, loading: false, submitting: false, paid: null, error: '' });
+    } catch (err) {
+      setPlanUpi(prev => ({
+        ...prev,
+        loading: false,
+        error: err.response?.data?.error || 'Failed to start UPI payment',
+      }));
+    }
+  };
+
+  // Pay records the attempt BEFORE the UPI app opens. The server creates a
+  // PENDING_APPROVAL order with no credit deduction; only an admin approval can
+  // verify the bank receipt and create the tasks.
+  const submitPlanUpiAttempt = async () => {
+    if (!planUpi.intent) return false;
+    if (planUpi.paid) return true;
+    if (planUpi.submitting) return false;
+    setPlanUpi(prev => ({ ...prev, submitting: true, error: '' }));
+    try {
+      const response = await api.post(`/client/payment-intents/${planUpi.intent.id}/attempt`, {});
+      const request = response.data?.request || {
+        amount: planUpi.intent.amount,
+        reference: planUpi.intent.reference,
+      };
+      setPlanUpi(prev => ({ ...prev, submitting: false, paid: request, error: '' }));
+      // The order now exists server-side, so the cart has done its job.
+      clearCart();
+      invalidate('client::tasks::v1');
+      invalidate('client::support::v1');
+      invalidate('client::dashboard::v1');
+      invalidate('client::wallet::v1');
+      return true;
+    } catch (err) {
+      setPlanUpi(prev => ({
+        ...prev,
+        submitting: false,
+        error: err.response?.data?.error || 'Failed to record this payment. Please try again.',
+      }));
+      return false;
+    }
+  };
+
+  const closePlanUpi = () => {
+    setPlanUpi({ intent: null, loading: false, submitting: false, paid: null, error: '' });
+  };
+
+  const finishPlanUpi = () => {
+    const orderId = planUpi.paid?.id;
+    closePlanUpi();
+    setShowConfirmModal(false);
+    setItemInputs({});
+    setModalItems([]);
+    setUploadStates({});
+    setPurchasing(false);
+    navigate(orderId ? `/orders?orderId=${orderId}` : '/orders');
+  };
+
   const insufficientBalance = walletBalance !== null && walletBalance < cartTotal;
+
+  const closeConfirmModal = () => {
+    if (purchasing) return;
+    closePlanUpi();
+    setShowConfirmModal(false);
+    setItemInputs({});
+    setModalItems([]);
+    setUploadStates({});
+  };
 
   // Validation: all required per-quantity inputs must be filled
   const isFormValid = modalItems.length > 0 &&
@@ -379,13 +468,12 @@ const Cart = () => {
             </div>
             <button
               onClick={handleProceedToCheckout}
-              disabled={insufficientBalance}
               style={{
                 flex: 1.5, padding: '18px 24px', 
-                backgroundColor: insufficientBalance ? '#6c757d' : '#28a745', 
+                backgroundColor: '#28a745', 
                 color: '#fff', fontSize: '16px', fontWeight: '700', borderRadius: '16px', border: 'none',
-                cursor: insufficientBalance ? 'not-allowed' : 'pointer', 
-                boxShadow: insufficientBalance ? 'none' : '0 6px 20px rgba(40,167,69,0.4)'
+                cursor: 'pointer', 
+                boxShadow: '0 6px 20px rgba(40,167,69,0.4)'
               }}
             >
               Proceed to Checkout
@@ -405,6 +493,19 @@ const Cart = () => {
             backgroundColor: '#fff', borderRadius: '24px', padding: '32px', 
             maxWidth: '440px', width: '100%', maxHeight: '80vh', overflowY: 'auto'
           }}>
+            {planUpi.intent ? (
+              <UpiRechargePanel
+                purpose="PLAN_PURCHASE"
+                intent={planUpi.intent}
+                paidRequest={planUpi.paid}
+                submitting={planUpi.submitting}
+                error={planUpi.error}
+                onPay={submitPlanUpiAttempt}
+                onBack={closePlanUpi}
+                onDone={finishPlanUpi}
+              />
+            ) : (
+            <>
             <h2 style={{ fontSize: '22px', fontWeight: '800', color: '#1a1a2e', margin: '0 0 8px 0', textAlign: 'center' }}>
               Confirm Order
             </h2>
@@ -427,7 +528,9 @@ const Cart = () => {
             </div>
 
             <p style={{ fontSize: '13px', color: '#6c757d', textAlign: 'center', marginBottom: '24px' }}>
-              Credits will be deducted immediately. Order will be reviewed by admin.
+              {paymentMethod === 'UPI'
+                ? 'Nothing is deducted now. Pay the exact amount by UPI; tasks are created only after admin verifies the payment.'
+                : 'Credits will be deducted immediately. Order will be reviewed by admin.'}
             </p>
 
             {/* Per-Quantity Required Inputs */}
@@ -491,10 +594,72 @@ const Cart = () => {
               );
             })}
 
+            {/* Payment Method */}
+            <div style={{ marginBottom: '20px' }}>
+              <p style={{ fontSize: '13px', fontWeight: '700', color: '#0f172a', margin: '0 0 10px 0' }}>Payment Method</p>
+
+              <button
+                type="button"
+                onClick={() => setPaymentMethod('WALLET')}
+                disabled={purchasing || planUpi.loading}
+                style={{
+                  display: 'flex', alignItems: 'center', gap: '12px', width: '100%',
+                  padding: '12px 14px', marginBottom: '10px', textAlign: 'left',
+                  borderRadius: '14px', border: `2px solid ${paymentMethod === 'WALLET' ? '#6366f1' : '#e2e8f0'}`,
+                  background: paymentMethod === 'WALLET' ? '#eef2ff' : '#fff', cursor: 'pointer'
+                }}
+              >
+                <span style={{ fontSize: '20px' }}>💳</span>
+                <span style={{ flex: 1, minWidth: 0 }}>
+                  <span style={{ display: 'block', fontSize: '14px', fontWeight: '700', color: '#0f172a' }}>Pay via Wallet</span>
+                  <span style={{ display: 'block', fontSize: '12px', color: '#64748b' }}>
+                    {walletBalance !== null
+                      ? `${walletBalance.toLocaleString()} credits available`
+                      : 'Use your existing subscription / wallet credits'}
+                  </span>
+                </span>
+                {paymentMethod === 'WALLET' && (
+                  <span style={{ fontSize: '11px', fontWeight: '700', color: '#4338ca' }}>Selected</span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setPaymentMethod('UPI')}
+                disabled={purchasing || planUpi.loading}
+                style={{
+                  display: 'flex', alignItems: 'center', gap: '12px', width: '100%',
+                  padding: '12px 14px', textAlign: 'left',
+                  borderRadius: '14px', border: `2px solid ${paymentMethod === 'UPI' ? '#6366f1' : '#e2e8f0'}`,
+                  background: paymentMethod === 'UPI' ? '#eef2ff' : '#fff', cursor: 'pointer'
+                }}
+              >
+                <span style={{ fontSize: '20px' }}>📲</span>
+                <span style={{ flex: 1, minWidth: 0 }}>
+                  <span style={{ display: 'block', fontSize: '14px', fontWeight: '700', color: '#0f172a' }}>Pay via UPI</span>
+                  <span style={{ display: 'block', fontSize: '12px', color: '#64748b' }}>
+                    Pay ₹{cartTotal.toLocaleString()} with GPay, PhonePe or Paytm
+                  </span>
+                </span>
+                {paymentMethod === 'UPI' && (
+                  <span style={{ fontSize: '11px', fontWeight: '700', color: '#4338ca' }}>Selected</span>
+                )}
+              </button>
+
+              {paymentMethod === 'WALLET' && insufficientBalance && (
+                <p style={{ fontSize: '12px', color: '#dc2626', margin: '10px 0 0 0' }}>
+                  Not enough credits for this order. Choose Pay via UPI instead.
+                </p>
+              )}
+              {planUpi.error && (
+                <p style={{ fontSize: '12px', color: '#dc2626', margin: '10px 0 0 0' }}>{planUpi.error}</p>
+              )}
+            </div>
+
             <div style={{ display: 'flex', gap: '12px' }}>
               <button 
-                onClick={() => { setShowConfirmModal(false); setItemInputs({}); setModalItems([]); setUploadStates({}); }}
-                disabled={purchasing}
+                onClick={closeConfirmModal}
+                disabled={purchasing || planUpi.loading}
                 style={{ 
                   flex: 1, padding: '14px', backgroundColor: '#f1f3f5', color: '#495057', 
                   fontSize: '15px', fontWeight: '600', borderRadius: '12px', border: 'none', cursor: 'pointer'
@@ -504,16 +669,16 @@ const Cart = () => {
               </button>
               <button 
                 onClick={handleConfirmPurchase}
-                disabled={purchasing || !isFormValid}
+                disabled={purchasing || planUpi.loading || !isFormValid || (paymentMethod === 'WALLET' && insufficientBalance)}
                 style={{ 
                   flex: 1.5, padding: '14px', 
-                  backgroundColor: (purchasing || !isFormValid) ? '#6c757d' : '#28a745', 
+                  backgroundColor: (purchasing || planUpi.loading || !isFormValid || (paymentMethod === 'WALLET' && insufficientBalance)) ? '#6c757d' : '#28a745', 
                   color: '#fff', fontSize: '15px', fontWeight: '700', borderRadius: '12px', border: 'none', 
                   cursor: purchasing ? 'not-allowed' : 'pointer',
                   display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px'
                 }}
               >
-                {purchasing ? (
+                {purchasing || planUpi.loading ? (
                   <>
                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" style={{ animation: 'spin 1s linear infinite' }}>
                       <circle cx="12" cy="12" r="10" strokeOpacity="0.25" />
@@ -522,10 +687,12 @@ const Cart = () => {
                     Processing...
                   </>
                 ) : (
-                  'Place Order'
+                  paymentMethod === 'UPI' ? 'Continue to UPI Payment' : 'Place Order'
                 )}
               </button>
             </div>
+            </>
+            )}
           </div>
         </div>
       )}
