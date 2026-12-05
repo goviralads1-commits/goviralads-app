@@ -56,6 +56,36 @@ const PlanChatModal = ({
   // on every message update (which reset the timer and caused needless churn).
   const inquiryRef = useRef(null);
   useEffect(() => { inquiryRef.current = inquiry; }, [inquiry]);
+  // Mobile keyboard handling: the sheet is pinned to the *visual* viewport, so
+  // an open soft keyboard shrinks the panel instead of pushing its header off
+  // screen. Only the messages area consumes that shrink; the header and the
+  // composer stay put. Closing the keyboard grows the visual viewport back, so
+  // the sheet returns to its normal dimensions with no extra state to reset.
+  const [visualViewport, setVisualViewport] = useState(null);
+  useEffect(() => {
+    if (!open || typeof window === 'undefined' || !window.visualViewport) {
+      setVisualViewport(null);
+      return undefined;
+    }
+    const vv = window.visualViewport;
+    let frame = null;
+    // rAF-coalesced: resize/scroll fire rapidly while the keyboard animates.
+    const sync = () => {
+      if (frame) return;
+      frame = window.requestAnimationFrame(() => {
+        frame = null;
+        setVisualViewport({ height: vv.height, offsetTop: vv.offsetTop });
+      });
+    };
+    sync();
+    vv.addEventListener('resize', sync);
+    vv.addEventListener('scroll', sync);
+    return () => {
+      if (frame) window.cancelAnimationFrame(frame);
+      vv.removeEventListener('resize', sync);
+      vv.removeEventListener('scroll', sync);
+    };
+  }, [open]);
 
   const rememberSession = useCallback((id, patch) => {
     if (!id) return;
@@ -298,6 +328,21 @@ const PlanChatModal = ({
     ? (lastMessage.length > 60 ? `${lastMessage.slice(0, 60)}…` : lastMessage)
     : 'Tap to reopen your conversation';
 
+  // A visual viewport noticeably shorter than the window means the soft keyboard
+  // is open. The sheet then fills the remaining height so its composer sits
+  // directly above the keyboard; the messages area is the only part that
+  // shrinks and scrolls.
+  const keyboardOpen = Boolean(visualViewport) && typeof window !== 'undefined'
+    && window.innerHeight - visualViewport.height > 120;
+  const overlayViewport = visualViewport
+    ? {
+        top: `${Math.max(0, visualViewport.offsetTop)}px`,
+        left: 0, right: 0,
+        height: `${Math.max(0, visualViewport.height)}px`,
+        bottom: 'auto',
+      }
+    : { inset: 0 };
+
   return (
     <>
       {/* Minimized floating bar. The offset is supplied by the host page so it
@@ -345,7 +390,8 @@ const PlanChatModal = ({
       <div
         onClick={handleClose}
         style={{
-          position: 'fixed', inset: 0, backgroundColor: 'rgba(0,0,0,0.5)',
+          position: 'fixed', ...overlayViewport,
+          backgroundColor: 'rgba(0,0,0,0.5)',
           zIndex: 2000, display: minimized ? 'none' : 'flex',
           alignItems: 'flex-end', justifyContent: 'center',
         }}
@@ -354,8 +400,10 @@ const PlanChatModal = ({
         onClick={(e) => e.stopPropagation()}
         style={{
           width: '100%', maxWidth: '520px',
-          height: maximized ? '100dvh' : '80vh',
-          maxHeight: maximized ? '100dvh' : '720px',
+          // 100% of the visual-viewport overlay: full height when maximized or
+          // while the keyboard is open, otherwise the usual 80vh sheet.
+          height: (maximized || keyboardOpen) ? '100%' : '80%',
+          maxHeight: (maximized || keyboardOpen) ? '100%' : '720px',
           backgroundColor: '#fff', borderRadius: maximized ? 0 : '20px 20px 0 0',
           display: 'flex', flexDirection: 'column', overflow: 'hidden',
           boxShadow: '0 -8px 40px rgba(0,0,0,0.25)',
@@ -365,7 +413,7 @@ const PlanChatModal = ({
         <div style={{
           padding: '16px 18px', paddingTop: maximized ? 'calc(16px + env(safe-area-inset-top))' : '16px',
           borderBottom: '1px solid #eef0f2',
-          display: 'flex', alignItems: 'center', gap: '12px',
+          display: 'flex', alignItems: 'center', gap: '12px', flexShrink: 0,
           background: 'linear-gradient(135deg, #667eea 0%, #764ba2 100%)', color: '#fff',
         }}>
           <div style={{ flex: 1, minWidth: 0 }}>
@@ -423,7 +471,14 @@ const PlanChatModal = ({
         </div>
 
         {/* Messages */}
-        <div ref={scrollRef} style={{ flex: 1, overflowY: 'auto', padding: '16px', backgroundColor: '#f7f8fa' }}>
+        <div
+          ref={scrollRef}
+          style={{
+            flex: 1, minHeight: 0, overflowY: 'auto', padding: '16px',
+            backgroundColor: '#f7f8fa', overscrollBehavior: 'contain',
+            WebkitOverflowScrolling: 'touch',
+          }}
+        >
           {loading ? (
             <div style={{ textAlign: 'center', color: '#6c757d', fontSize: '14px', marginTop: '24px' }}>Loading conversation…</div>
           ) : messages.length === 0 ? (
@@ -478,7 +533,7 @@ const PlanChatModal = ({
         <div style={{
           padding: '12px 14px',
           paddingBottom: maximized ? 'calc(12px + env(safe-area-inset-bottom))' : '12px',
-          borderTop: '1px solid #eef0f2', display: 'flex',
+          borderTop: '1px solid #eef0f2', display: 'flex', flexShrink: 0,
           alignItems: 'flex-end', gap: '10px', backgroundColor: '#fff',
         }}>
           <textarea

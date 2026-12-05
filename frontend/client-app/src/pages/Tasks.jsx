@@ -6,6 +6,7 @@ import { isAuthenticated } from '../services/authService';
 import { readCache, cachedFetch, writeCache } from '../services/smartCache';
 import Header from '../components/Header';
 import { PresetIcon, isValidPreset } from '../components/PresetIcons';
+import TaskChatModal from '../components/TaskChatModal';
 
 // Utility: Clean description - handles HTML and plain text
 const formatDescription = (desc) => {
@@ -34,6 +35,21 @@ const Tasks = () => {
   // the existing server-computed canEditMilestone flag; no per-card fetches.
   const [changingMilestoneTaskId, setChangingMilestoneTaskId] = useState(null);
   const [milestoneFeedback, setMilestoneFeedback] = useState(null);
+  // Direct task chat: one modal instance switches conversations by taskId, so a
+  // minimized chat always restores its own task and two tasks never mix.
+  const [chatTask, setChatTask] = useState(null);
+  const [chatNonce, setChatNonce] = useState(0);
+
+  const openTaskChat = useCallback((task) => {
+    if (!task) return;
+    const id = task.id || task._id;
+    setChatTask((prev) => {
+      const prevId = prev?.id || prev?._id;
+      return prevId === id ? prev : { id, title: task.title };
+    });
+    // Re-requesting the open/minimized task must re-surface it, not remount it.
+    setChatNonce((n) => n + 1);
+  }, []);
 
   const fetchTasks = useCallback(async () => {
     // /client/tasks has no public variant: a logged-out visitor would only get
@@ -716,7 +732,7 @@ const Tasks = () => {
                     pre-completion display-only projection of the SAME calculation
                     => "Commission in process". Falls back to Credits Used for
                     task owners with the existing privacy gate. */}
-                <div style={{ borderTop: '1px solid #f1f5f9', padding: '10px 16px', display: 'flex', alignItems: 'center', gap: '12px' }}>
+                <div style={{ borderTop: '1px solid #f1f5f9', padding: '10px 16px', display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap', rowGap: '8px' }}>
                   {task.myCommission > 0 ? (
                     <span style={{ fontSize: '12px', fontWeight: '700', color: '#15803d', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
                       <span style={{ fontSize: '11px', color: '#94a3b8', fontWeight: '500' }}>
@@ -743,31 +759,50 @@ const Tasks = () => {
                     </span>
                   )}
 
-                  {/* Chat shortcut - existing navigation, if messages exist */}
-                  {task.messages && task.messages.length > 0 && (
-                    <span
-                      onClick={(e) => { e.stopPropagation(); navigate(`/tasks/${task.id || task._id}?scrollToChat=true`); }}
-                      style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '11px', color: '#6366f1', fontWeight: '600' }}
-                    >
-                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#6366f1" strokeWidth="2">
-                        <path d="M21 11.5a8.38 8.38 0 01-.9 3.8 8.5 8.5 0 01-7.6 4.7 8.38 8.38 0 01-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 01-.9-3.8 8.5 8.5 0 014.7-7.6 8.38 8.38 0 013.8-.9h.5a8.48 8.48 0 018 8v.5z" strokeLinecap="round" strokeLinejoin="round" />
-                      </svg>
-                      {task.messages.length}
-                    </span>
-                  )}
-
                   <span style={{ flex: 1 }} />
 
-                  {/* View Details — same existing navigation target */}
-                  <span style={{
-                    display: 'inline-flex', alignItems: 'center', gap: '4px',
-                    padding: '7px 12px', borderRadius: '8px',
-                    backgroundColor: '#f8fafc', border: '1px solid #e2e8f0',
-                    fontSize: '12px', fontWeight: '600', color: '#334155', whiteSpace: 'nowrap'
-                  }}>
-                    View Details
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><path d="M9 18l6-6-6-6" strokeLinecap="round" strokeLinejoin="round" /></svg>
-                  </span>
+                  {/* Task actions — Chat opens the existing task discussion in
+                      place; View Details keeps its existing navigation target. */}
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', justifyContent: 'flex-end', marginLeft: 'auto' }}>
+                    <button
+                      type="button"
+                      onClick={(e) => { e.stopPropagation(); openTaskChat(task); }}
+                      aria-label={`Open chat for ${task.title}`}
+                      style={{
+                        display: 'inline-flex', alignItems: 'center', gap: '5px',
+                        padding: '7px 12px', borderRadius: '8px', minHeight: '32px',
+                        backgroundColor: '#eef2ff', border: '1px solid #c7d2fe',
+                        fontSize: '12px', fontWeight: '600', color: '#4f46e5',
+                        whiteSpace: 'nowrap', cursor: 'pointer'
+                      }}
+                    >
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                        <path d="M21 11.5a8.38 8.38 0 01-.9 3.8 8.5 8.5 0 01-7.6 4.7 8.38 8.38 0 01-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 01-.9-3.8 8.5 8.5 0 014.7-7.6 8.38 8.38 0 013.8-.9h.5a8.48 8.48 0 018 8v.5z" strokeLinecap="round" strokeLinejoin="round" />
+                      </svg>
+                      Chat
+                      {task.messages && task.messages.length > 0 && (
+                        <span style={{
+                          minWidth: '18px', height: '18px', padding: '0 5px',
+                          borderRadius: '9px', backgroundColor: '#6366f1', color: '#fff',
+                          fontSize: '10px', fontWeight: '700',
+                          display: 'inline-flex', alignItems: 'center', justifyContent: 'center'
+                        }}>
+                          {task.messages.length > 99 ? '99+' : task.messages.length}
+                        </span>
+                      )}
+                    </button>
+
+                    {/* View Details — same existing navigation target */}
+                    <span style={{
+                      display: 'inline-flex', alignItems: 'center', gap: '4px',
+                      padding: '7px 12px', borderRadius: '8px',
+                      backgroundColor: '#f8fafc', border: '1px solid #e2e8f0',
+                      fontSize: '12px', fontWeight: '600', color: '#334155', whiteSpace: 'nowrap'
+                    }}>
+                      View Details
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><path d="M9 18l6-6-6-6" strokeLinecap="round" strokeLinejoin="round" /></svg>
+                    </span>
+                  </div>
                 </div>
               </div>
             );
@@ -790,6 +825,13 @@ const Tasks = () => {
           </div>
         )}
       </div>
+
+      <TaskChatModal
+        task={chatTask}
+        open={Boolean(chatTask)}
+        onClose={() => setChatTask(null)}
+        openNonce={chatNonce}
+      />
 
       <style>{`@keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.5; } }`}</style>
     </div>
