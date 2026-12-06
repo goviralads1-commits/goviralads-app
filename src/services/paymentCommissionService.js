@@ -4,11 +4,13 @@
 // PAYMENT COMMISSION SERVICE — client-level commission on money actually
 // received. This EXTENDS the existing commission infrastructure:
 //
-//   * percentages come from the existing ClientEmployeeAssignment rows
-//     (the same resolver the plan workflow uses: getClientTeamAssignedUsers),
+//   * percentages come from the USER-LEVEL assignment configured in
+//     Admin → Users → Edit User (User.commissionRecipients, keyed by User._id),
+//   * clients with no user-level assignment keep the existing Employee-based
+//     client team (getClientTeamAssignedUsers) so current payouts do not stop,
 //   * the two financial records are written by the existing shared writer
 //     (createCommissionWithLedger -> CommissionLog + EarningsLedger),
-//   * nothing about the plan-level commission configuration is changed.
+//   * nothing about the plan-level credit-consumption commission is changed.
 //
 // The commission base is ALWAYS the verified INR amount paid. Credits granted
 // (including bonus/promotional credits) are never used as the base.
@@ -24,6 +26,7 @@ const {
 } = require('../config/paymentCommission');
 const { getClientTeamAssignedUsers } = require('./taskService');
 const { createCommissionWithLedger } = require('./commissionService');
+const User = require('../models/User');
 
 const ORDER_STATUS_APPROVED = 'APPROVED';
 const ORDER_PAYMENT_METHOD_UPI = 'UPI';
@@ -75,13 +78,42 @@ function computePaymentCommissionShares(baseAmount, recipients = []) {
   return { base, entries, total };
 }
 
-// Resolve the client's commission recipients through the EXISTING client-level
-// assignment mechanism (ACTIVE ClientEmployeeAssignment -> linked Employee
-// user, assignment override > Employee default).
+// User-level recipients configured in Admin → Users. Only ACTIVE CLIENT users
+// are payable and the paying client is never their own recipient. Returns []
+// when nothing is configured (or when every configured recipient has become
+// ineligible), in which case the caller falls back to the existing team.
+async function resolveUserLevelRecipients(clientId) {
+  const client = await User.findById(clientId).select('commissionRecipients').lean();
+  const configured = normalizeRecipients(
+    (client?.commissionRecipients || [])
+      .map((recipient) => ({ userId: recipient.userId, percentage: recipient.percentage }))
+      .filter((recipient) => recipient.userId && String(recipient.userId) !== String(clientId))
+  );
+  if (configured.length === 0) return [];
+
+  const eligible = await User.find({
+    _id: { $in: configured.map((recipient) => recipient.userId) },
+    role: 'CLIENT',
+    status: 'ACTIVE',
+    isDeleted: { $ne: true },
+  }).select('_id').lean();
+  const eligibleIds = new Set(eligible.map((user) => String(user._id)));
+
+  return configured.filter((recipient) => eligibleIds.has(String(recipient.userId)));
+}
+
+// Resolve the client's payment-commission recipients. The Users-section
+// assignment is authoritative; the existing client team is only a fallback for
+// clients that have not been configured there yet.
 async function resolveClientCommissionRecipients(clientId) {
   if (!clientId) return [];
+
+  const userLevelRecipients = await resolveUserLevelRecipients(clientId);
+  if (userLevelRecipients.length > 0) return userLevelRecipients;
+
   const recipients = await getClientTeamAssignedUsers(clientId);
-  return normalizeRecipients(recipients);
+  return normalizeRecipients(recipients)
+    .filter((recipient) => String(recipient.userId) !== String(clientId));
 }
 
 // ---------------------------------------------------------------------------

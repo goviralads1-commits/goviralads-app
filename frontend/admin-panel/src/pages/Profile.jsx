@@ -80,6 +80,12 @@ const Profile = () => {
   const [createUserData, setCreateUserData] = useState({ identifier: '', password: '', confirmPassword: '', role: 'CLIENT', status: 'ACTIVE', name: '', phone: '', company: '' });
   const [clientSettings, setClientSettings] = useState({ defaultUploadFolder: '', designation: '' });
   const [designationOptions, setDesignationOptions] = useState([]);
+  // USER-LEVEL PAYMENT COMMISSION (Admin → Users). Recipients are existing
+  // CLIENT users; the Employee/Designation mechanisms are not used here.
+  const [commissionRecipients, setCommissionRecipients] = useState([]);
+  const [commissionDraft, setCommissionDraft] = useState([]);
+  const [recipientOptions, setRecipientOptions] = useState([]);
+  const [savingCommissionRecipients, setSavingCommissionRecipients] = useState(false);
   const [savingClientSettings, setSavingClientSettings] = useState(false);
   const [toast, setToast] = useState({ show: false, message: '', type: 'success' });
 
@@ -290,17 +296,22 @@ const Profile = () => {
   const fetchUserDetail = async (userId) => {
     try {
       setDetailLoading(true);
-      const [detailRes, tasksRes, walletRes, purchasesRes, responsesRes, designRes] = await Promise.all([
+      const [detailRes, tasksRes, walletRes, purchasesRes, responsesRes, designRes, assignableRes] = await Promise.all([
         api.get(`/admin/users/${userId}`),
         api.get(`/admin/users/${userId}/tasks`),
         api.get(`/admin/users/${userId}/wallet`),
         api.get(`/admin/users/${userId}/purchases`),
         api.get(`/admin/users/${userId}/responses`),
         api.get('/admin/designation-options').catch(() => ({ data: { designations: [] } })),
+        api.get('/admin/assignable-clients').catch(() => ({ data: { users: [] } })),
       ]);
       setUserDetail(detailRes.data.user);
       setClientSettings({ defaultUploadFolder: detailRes.data.user.defaultUploadFolder || '', designation: detailRes.data.user.profile?.designation || '' });
       setDesignationOptions(designRes.data.designations || []);
+      const savedRecipients = detailRes.data.commissionRecipients || [];
+      setCommissionRecipients(savedRecipients);
+      setCommissionDraft(savedRecipients.map(r => ({ userId: r.userId, percentage: r.percentage })));
+      setRecipientOptions(assignableRes.data.users || []);
       setUserStats(detailRes.data.stats);
       setUserTasks(tasksRes.data.tasks);
       setUserWallet({ balance: walletRes.data.balance, transactions: walletRes.data.transactions });
@@ -619,6 +630,54 @@ const Profile = () => {
       showToast(err.response?.data?.error || 'Failed to save settings', 'error');
     } finally {
       setSavingClientSettings(false);
+    }
+  };
+
+  const addCommissionRecipient = () => {
+    setCommissionDraft(prev => [...prev, { userId: '', percentage: '' }]);
+  };
+
+  const updateCommissionRecipient = (index, field, value) => {
+    setCommissionDraft(prev => prev.map((row, i) => i === index ? { ...row, [field]: value } : row));
+  };
+
+  const removeCommissionRecipient = (index) => {
+    setCommissionDraft(prev => prev.filter((_, i) => i !== index));
+  };
+
+  const handleSaveCommissionRecipients = async () => {
+    if (!selectedUser) return;
+
+    const cleaned = commissionDraft
+      .filter(row => row.userId)
+      .map(row => ({ userId: row.userId, percentage: Number(row.percentage) }));
+    const ids = cleaned.map(row => row.userId);
+
+    if (new Set(ids).size !== ids.length) {
+      showToast('Each recipient can only be selected once', 'error');
+      return;
+    }
+    if (cleaned.some(row => !Number.isFinite(row.percentage) || row.percentage <= 0 || row.percentage > 100)) {
+      showToast('Each percentage must be greater than 0 and at most 100', 'error');
+      return;
+    }
+    if (cleaned.reduce((sum, row) => sum + row.percentage, 0) > 100) {
+      showToast('Total commission percentage cannot exceed 100', 'error');
+      return;
+    }
+
+    try {
+      setSavingCommissionRecipients(true);
+      const res = await api.put(`/admin/users/${selectedUser.id}/commission-recipients`, { recipients: cleaned });
+      const saved = res.data.commissionRecipients || [];
+      setCommissionRecipients(saved);
+      setCommissionDraft(saved.map(r => ({ userId: r.userId, percentage: r.percentage })));
+      showToast('Commission recipients saved');
+      fetchUsers();
+    } catch (err) {
+      showToast(err.response?.data?.error || 'Failed to save commission recipients', 'error');
+    } finally {
+      setSavingCommissionRecipients(false);
     }
   };
 
@@ -1400,6 +1459,19 @@ const Profile = () => {
                         <p style={{ fontSize: '11px', fontWeight: '600', color: '#64748b', margin: 0, textTransform: 'uppercase', letterSpacing: '0.5px' }}>Total</p>
                       </div>
                     </div>
+                    {(user.commissionRecipients || []).length > 0 && (
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center', marginTop: '12px' }}>
+                        <span style={{ fontSize: '11px', fontWeight: '600', color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.5px' }}>Commission</span>
+                        {user.commissionRecipients.slice(0, 2).map(r => (
+                          <span key={r.userId} style={{ padding: '4px 10px', borderRadius: '20px', backgroundColor: '#eef2ff', color: '#4338ca', fontSize: '11px', fontWeight: '600', border: '1px solid #c7d2fe' }}>
+                            {r.name || 'User'} {r.percentage}%
+                          </span>
+                        ))}
+                        {user.commissionRecipients.length > 2 && (
+                          <span style={{ fontSize: '11px', color: '#64748b', fontWeight: '600' }}>+{user.commissionRecipients.length - 2} more</span>
+                        )}
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
@@ -1567,19 +1639,7 @@ const Profile = () => {
 
                 {/* Client Settings */}
                 <div style={{ backgroundColor: '#ffffff', borderRadius: '16px', padding: '20px', marginBottom: '20px', boxShadow: '0 1px 3px rgba(0,0,0,0.06)' }}>
-                  <h3 style={{ fontSize: '15px', fontWeight: '700', color: '#0f172a', margin: '0 0 16px 0' }}>Client Settings</h3>
-                  <div style={{ marginBottom: '16px' }}>
-                    <label style={{ display: 'block', fontSize: '13px', fontWeight: '600', color: '#475569', marginBottom: '8px' }}>Designation (Commission Role)</label>
-                    <select
-                      value={clientSettings.designation}
-                      onChange={(e) => setClientSettings({ ...clientSettings, designation: e.target.value })}
-                      style={{ width: '100%', padding: '12px 14px', fontSize: '14px', border: '1px solid #e2e8f0', borderRadius: '10px', outline: 'none', boxSizing: 'border-box', backgroundColor: '#fff' }}
-                    >
-                      <option value="">— No Designation —</option>
-                      {designationOptions.map(d => <option key={d} value={d}>{d}</option>)}
-                    </select>
-                    <p style={{ fontSize: '12px', color: '#94a3b8', margin: '8px 0 0' }}>Used to match this user to commission role slots in tasks</p>
-                  </div>
+                  <h3 style={{ fontSize: '15px', fontWeight: '700', color: '#0f172a', margin: '0 0 16px 0' }}>Account Settings</h3>
                   <div style={{ marginBottom: '16px' }}>
                     <label style={{ display: 'block', fontSize: '13px', fontWeight: '600', color: '#475569', marginBottom: '8px' }}>Default Upload Folder (Google Drive Link)</label>
                     <input
@@ -1598,6 +1658,81 @@ const Profile = () => {
                   >
                     {savingClientSettings ? 'Saving...' : 'Save Settings'}
                   </button>
+                </div>
+
+                {/* USER-LEVEL PAYMENT COMMISSION — Admin → Users only */}
+                <div style={{ backgroundColor: '#ffffff', borderRadius: '16px', padding: '20px', marginBottom: '20px', boxShadow: '0 1px 3px rgba(0,0,0,0.06)' }}>
+                  <h3 style={{ fontSize: '15px', fontWeight: '700', color: '#0f172a', margin: '0 0 6px 0' }}>Payment Commission Recipients</h3>
+                  <p style={{ fontSize: '12px', color: '#64748b', margin: '0 0 16px' }}>
+                    Earned on money actually received — approved credits recharges and direct UPI plan payments. Plan credit-consumption commission is configured separately per Plan.
+                  </p>
+
+                  {commissionRecipients.length > 0 ? (
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', marginBottom: '16px' }}>
+                      {commissionRecipients.map(r => (
+                        <span key={r.userId} style={{ padding: '6px 12px', borderRadius: '20px', backgroundColor: '#eef2ff', color: '#4338ca', fontSize: '12px', fontWeight: '600', border: '1px solid #c7d2fe' }}>
+                          {r.name || r.identifier || 'User'} — {r.percentage}%
+                        </span>
+                      ))}
+                    </div>
+                  ) : (
+                    <p style={{ fontSize: '13px', color: '#94a3b8', margin: '0 0 16px' }}>No recipients assigned.</p>
+                  )}
+
+                  {commissionDraft.map((row, idx) => {
+                    const selectedIds = commissionDraft.map(r => r.userId).filter(Boolean);
+                    return (
+                      <div key={idx} style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap', marginBottom: '10px', padding: '12px', backgroundColor: '#f8fafc', borderRadius: '10px', border: '1px solid #e2e8f0' }}>
+                        <select
+                          value={row.userId}
+                          onChange={(e) => updateCommissionRecipient(idx, 'userId', e.target.value)}
+                          style={{ flex: '1 1 220px', minWidth: '0', padding: '10px 12px', fontSize: '13px', border: '1px solid #e2e8f0', borderRadius: '8px', backgroundColor: '#fff', boxSizing: 'border-box' }}
+                        >
+                          <option value="">Select user...</option>
+                          {recipientOptions
+                            .filter(u => u.id !== selectedUser?.id && (!selectedIds.includes(u.id) || u.id === row.userId))
+                            .map(u => <option key={u.id} value={u.id}>{u.name || u.identifier}</option>)}
+                        </select>
+                        <input
+                          type="number"
+                          min="0"
+                          max="100"
+                          step="0.01"
+                          value={row.percentage}
+                          onChange={(e) => updateCommissionRecipient(idx, 'percentage', e.target.value)}
+                          placeholder="%"
+                          style={{ width: '90px', padding: '10px 12px', fontSize: '13px', border: '1px solid #e2e8f0', borderRadius: '8px', boxSizing: 'border-box' }}
+                        />
+                        <span style={{ fontSize: '13px', color: '#475569' }}>%</span>
+                        <button
+                          onClick={() => removeCommissionRecipient(idx)}
+                          style={{ padding: '8px 12px', backgroundColor: '#fef2f2', color: '#dc2626', fontSize: '12px', fontWeight: '600', borderRadius: '8px', border: '1px solid #fecaca', cursor: 'pointer' }}
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    );
+                  })}
+
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                    <button
+                      onClick={addCommissionRecipient}
+                      disabled={commissionDraft.length >= 20}
+                      style={{ padding: '10px 16px', backgroundColor: '#eef2ff', color: '#4338ca', fontSize: '13px', fontWeight: '600', borderRadius: '10px', border: '1px solid #c7d2fe', cursor: commissionDraft.length >= 20 ? 'not-allowed' : 'pointer' }}
+                    >
+                      + Add Recipient
+                    </button>
+                    <button
+                      onClick={handleSaveCommissionRecipients}
+                      disabled={savingCommissionRecipients}
+                      style={{ padding: '10px 20px', backgroundColor: '#6366f1', color: '#fff', fontSize: '13px', fontWeight: '600', borderRadius: '10px', border: 'none', cursor: savingCommissionRecipients ? 'not-allowed' : 'pointer', opacity: savingCommissionRecipients ? 0.6 : 1 }}
+                    >
+                      {savingCommissionRecipients ? 'Saving...' : 'Save Recipients'}
+                    </button>
+                    <span style={{ fontSize: '12px', color: '#64748b' }}>
+                      Total: {commissionDraft.reduce((sum, r) => sum + (Number(r.percentage) || 0), 0)}% (max 100%)
+                    </span>
+                  </div>
                 </div>
 
                 {/* Quick Actions */}

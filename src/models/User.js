@@ -37,6 +37,19 @@ const userSchema = new mongoose.Schema(
         share: { type: Number, default: 100 }
       }]
     },
+    // USER-LEVEL PAYMENT COMMISSION (Admin → Users → Edit User).
+    // Recipients are existing CLIENT users keyed by User._id — never Employee
+    // records and never Designation/Commission Role. Commission is earned on
+    // money actually received (verified recharge / direct UPI plan payment).
+    // Deliberately separate from commissionSettings (legacy, unused by the
+    // payment resolver) so no historical value is reinterpreted.
+    commissionRecipients: [{
+      _id: false,
+      userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+      percentage: { type: Number, min: 0, max: 100, default: 0 },
+    }],
+    commissionRecipientsUpdatedAt: { type: Date, default: null },
+    commissionRecipientsUpdatedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
     status: {
       type: String,
       enum: ['ACTIVE', 'SUSPENDED', 'DISABLED', 'PENDING_APPROVAL'],

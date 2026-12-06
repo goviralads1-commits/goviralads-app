@@ -6195,8 +6195,8 @@ router.get('/my-commissions', async (req, res) => {
 
     // Commission users can only select clients they are actually assigned to:
     //   * the existing task assignment forms, or
-    //   * the client-level team assignment that drives payment commission
-    //     (ClientEmployeeAssignment -> linked Employee user).
+    //   * the existing client-level team assignment, or
+    //   * the USER-LEVEL payment assignment configured in Admin → Users.
     // Either way only their OWN commission rows are ever returned.
     const assignedTaskFilter = {
       isListedInPlans: { $ne: true },
@@ -6218,8 +6218,16 @@ router.get('/my-commissions', async (req, res) => {
             status: 'ACTIVE',
           })
         : [];
+      // USER-LEVEL PAYMENT COMMISSION: clients this user is configured as a
+      // recipient for. Additive to the task/team sources; it only widens which
+      // clients this user may FILTER their own history by.
+      const userLevelClientIds = await User.distinct('_id', {
+        commissionRecipients: { $elemMatch: { userId: new mongoose.Types.ObjectId(clientId) } },
+        role: 'CLIENT',
+        isDeleted: { $ne: true },
+      });
       const authorizedClientIds = [...new Set(
-        [...taskClientIds, ...teamClientIds].map((id) => id.toString())
+        [...taskClientIds, ...teamClientIds, ...userLevelClientIds].map((id) => id.toString())
       )];
       const authorizedClientIdSet = new Set(authorizedClientIds);
 

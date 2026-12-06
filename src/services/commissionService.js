@@ -165,14 +165,21 @@ const uidOf = (u) => (u && u._id ? u._id : u);
 // (projectUserCommission) consume this ONE calculation, so preview and
 // settlement amounts can never drift.
 //
-// Only a PLAN-sourced task may settle plan-level commission. Historical tasks
-// carry no explicit source (or the PLAN default) and keep the existing
-// behaviour. PAYMENT tasks were commissioned at the verified payment, and
-// CREDITS tasks were commissioned when the client recharged those credits —
-// settling either again would pay twice for the same money.
+// Plan-level commission is the CREDIT-CONSUMPTION commission: it is earned when
+// the credits spent on a plan's task are actually consumed. It is INDEPENDENT of
+// payment commission (money received) — a client can pay payment commission on
+// the recharge AND plan commission when those credits are spent, and a client
+// with no user-level payment recipient still settles plan commission here.
+//
+// A PAYMENT-sourced task is a direct money purchase (UPI): no credits are
+// consumed, and that same money was already commissioned as payment commission,
+// so settling again would pay twice for one event.
+//
+// Historical tasks carry no explicit source and keep the existing behaviour.
+// The commissionEarned guard below still makes settlement exactly-once.
 function isPlanCommissionEligible(task) {
   if (!task) return false;
-  return !task.commissionSource || task.commissionSource === 'PLAN';
+  return task.commissionSource !== 'PAYMENT';
 }
 
 function computeCommissionAmounts(task) {

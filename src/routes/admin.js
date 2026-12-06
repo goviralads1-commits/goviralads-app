@@ -4339,11 +4339,13 @@ router.post('/orders/:orderId/approve', async (req, res) => {
       orderTeamAssignedUsers = await getClientTeamAssignedUsers(order.clientId);
     }
 
-    // COMMISSION SOURCE for every task created by this approval:
-    //   UPI                -> PAYMENT (commissioned once at the verified payment)
-    //   wallet/sub credits -> CREDITS (commissioned once at recharge; spending
-    //                         them must not pay a second commission)
-    //   zero credits spent -> PLAN (legacy behaviour, no credits were used)
+    // COMMISSION SOURCE for every task created by this approval (AUDIT ONLY):
+    //   UPI                -> PAYMENT (money received, no credits consumed)
+    //   wallet/sub credits -> CREDITS (credits consumed)
+    //   zero credits spent -> PLAN (legacy behaviour)
+    // The label records how the task was funded. It never depends on whether a
+    // user-level payment recipient is configured, so payment commission can
+    // never suppress the plan credit-consumption commission.
     const orderCreditsSpent = (Number(order.walletCreditsUsed) || 0) + (Number(order.subscriptionCreditsUsed) || 0);
     const orderCommissionSource = order.paymentMethod === 'UPI'
       ? 'PAYMENT'
@@ -4430,8 +4432,8 @@ router.post('/orders/:orderId/approve', async (req, res) => {
     // Trigger: THIS approved order, and only when the client actually paid by
     // UPI (approving a UPI order is the bank-receipt verification). Wallet and
     // subscription-credit orders deduct already-commissioned credits, so they
-    // earn nothing here AND their tasks are marked CREDITS so plan commission
-    // cannot settle either.
+    // earn nothing here; those credits are instead commissioned when the plan's
+    // task is completed (plan credit-consumption commission).
     try {
       const commissionSource = resolveApprovedUpiOrderCommission(order);
       if (commissionSource) {
@@ -5123,6 +5125,18 @@ router.get('/users', async (req, res) => {
 
     const total = await User.countDocuments(filter).exec();
 
+    // USER-LEVEL PAYMENT COMMISSION — recipient names for the Users section.
+    // One extra lookup for the whole page (never per row).
+    const recipientIdsForPage = [...new Set(
+      users.flatMap((u) => (u.commissionRecipients || []).map((r) => String(r.userId))).filter(Boolean)
+    )];
+    const recipientUsersForPage = recipientIdsForPage.length > 0
+      ? await User.find({ _id: { $in: recipientIdsForPage } }).select('identifier profile.name').lean()
+      : [];
+    const recipientNameById = new Map(
+      recipientUsersForPage.map((u) => [String(u._id), u.profile?.name || u.identifier || ''])
+    );
+
     // Get wallet and task data for each user
     const usersWithStats = await Promise.all(users.map(async (user) => {
       const wallet = await Wallet.findOne({ clientId: user._id }).exec();
@@ -5141,6 +5155,15 @@ router.get('/users', async (req, res) => {
         walletBalance: (wallet?.walletCredits || 0) + (wallet?.subscriptionCredits || 0),
         activeTasks,
         totalTasks,
+        // Assigned payment-commission recipients (id + percentage only; the
+        // name is resolved above). Empty for users with no assignment.
+        commissionRecipients: (user.commissionRecipients || [])
+          .filter((r) => r.userId)
+          .map((r) => ({
+            userId: String(r.userId),
+            name: recipientNameById.get(String(r.userId)) || '',
+            percentage: Number(r.percentage) || 0,
+          })),
         createdAt: user.createdAt,
         lastLoginAt: user.lastLoginAt,
         lastActivityAt: user.lastActivityAt,
@@ -5258,6 +5281,9 @@ router.get('/users/:userId', async (req, res) => {
       return res.status(404).json({ error: 'User not found' });
     }
 
+    // User-level payment commission recipients (Admin → Users → Edit User).
+    await user.populate('commissionRecipients.userId', 'identifier profile.name');
+
     // Get wallet
     const wallet = await Wallet.findOne({ clientId: userId }).exec();
 
@@ -5294,6 +5320,18 @@ router.get('/users/:userId', async (req, res) => {
         },
         preferences: user.preferences || {},
         defaultUploadFolder: user.defaultUploadFolder || '',
+        // USER-LEVEL PAYMENT COMMISSION — only active CLIENT recipients can be
+        // stored, and the names are returned so the Users UI can show the
+        // assigned recipients and percentages immediately after saving.
+        commissionRecipients: (user.commissionRecipients || [])
+          .filter((r) => r.userId)
+          .map((r) => ({
+            userId: r.userId?._id ? r.userId._id.toString() : String(r.userId),
+            name: r.userId?.profile?.name || '',
+            identifier: r.userId?.identifier || '',
+            percentage: Number(r.percentage) || 0,
+          })),
+        commissionRecipientsUpdatedAt: user.commissionRecipientsUpdatedAt || null,
         createdAt: user.createdAt,
         lastLoginAt: user.lastLoginAt,
         lastActivityAt: user.lastActivityAt,
@@ -5366,6 +5404,105 @@ router.patch('/users/:userId', async (req, res) => {
   } catch (err) {
     console.error('Failed to update user:', err);
     return res.status(500).json({ error: 'Failed to update user' });
+  }
+});
+
+// PUT /admin/users/:userId/commission-recipients — User-level payment commission
+// assignment. This is the ONLY assignment entry point (Admin → Users → Edit
+// User); the Employees/Designation mechanisms are intentionally NOT used.
+// Recipients are existing ACTIVE CLIENT users keyed by User._id. The paying
+// client can never be their own recipient, so payment commission can never
+// reach the payer's own Earnings.
+router.put('/users/:userId/commission-recipients', async (req, res) => {
+  try {
+    // SECURITY: only the main admin manages commission assignment
+    const caller = await User.findById(req.user.id).populate('customRole');
+    if (!caller || caller.customRole) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
+
+    const { userId } = req.params;
+    const { recipients } = req.body || {};
+
+    if (!Array.isArray(recipients)) {
+      return res.status(400).json({ error: 'recipients must be an array' });
+    }
+    if (recipients.length > 20) {
+      return res.status(400).json({ error: 'At most 20 commission recipients are allowed' });
+    }
+
+    const client = await User.findById(userId).exec();
+    if (!client) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+    if (client.role !== ROLES.CLIENT) {
+      return res.status(400).json({ error: 'Commission recipients can only be assigned to CLIENT users' });
+    }
+
+    const seen = new Set();
+    const normalized = [];
+    let totalPercentage = 0;
+
+    for (const entry of recipients) {
+      const recipientId = String(entry?.userId || '').trim();
+      const percentage = Number(entry?.percentage);
+
+      if (!mongoose.Types.ObjectId.isValid(recipientId)) {
+        return res.status(400).json({ error: 'Invalid commission recipient' });
+      }
+      if (!Number.isFinite(percentage) || percentage <= 0 || percentage > 100) {
+        return res.status(400).json({ error: 'Each commission percentage must be greater than 0 and at most 100' });
+      }
+      if (recipientId === String(client._id)) {
+        return res.status(400).json({ error: 'A client cannot be their own commission recipient' });
+      }
+      if (seen.has(recipientId)) {
+        return res.status(400).json({ error: 'Duplicate commission recipient' });
+      }
+
+      seen.add(recipientId);
+      totalPercentage += percentage;
+      normalized.push({ userId: recipientId, percentage });
+    }
+
+    if (totalPercentage > 100) {
+      return res.status(400).json({ error: 'Total commission percentage cannot exceed 100' });
+    }
+
+    if (normalized.length > 0) {
+      const eligibleUsers = await User.find({
+        _id: { $in: normalized.map((r) => r.userId) },
+        role: ROLES.CLIENT,
+        status: 'ACTIVE',
+        isDeleted: { $ne: true },
+      }).select('_id').lean();
+
+      if (eligibleUsers.length !== normalized.length) {
+        return res.status(400).json({ error: 'One or more commission recipients are not eligible active users' });
+      }
+    }
+
+    client.commissionRecipients = normalized;
+    client.commissionRecipientsUpdatedAt = new Date();
+    client.commissionRecipientsUpdatedBy = req.user.id;
+    await client.save();
+
+    await client.populate('commissionRecipients.userId', 'identifier profile.name');
+
+    return res.status(200).json({
+      success: true,
+      commissionRecipients: (client.commissionRecipients || [])
+        .filter((r) => r.userId)
+        .map((r) => ({
+          userId: r.userId?._id ? r.userId._id.toString() : String(r.userId),
+          name: r.userId?.profile?.name || '',
+          identifier: r.userId?.identifier || '',
+          percentage: Number(r.percentage) || 0,
+        })),
+    });
+  } catch (err) {
+    console.error('Failed to update commission recipients:', err);
+    return res.status(500).json({ error: 'Failed to update commission recipients' });
   }
 });
 

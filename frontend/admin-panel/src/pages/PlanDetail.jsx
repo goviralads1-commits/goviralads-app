@@ -1118,12 +1118,12 @@ const PlanDetail = () => {
 
           {/* DEFAULT COMMISSION SETUP */}
           <div style={{ marginBottom: '24px', padding: '20px', backgroundColor: '#fffbeb', borderRadius: '14px', border: '2px solid #fde68a' }}>
-            <h4 style={{ fontSize: '13px', fontWeight: '700', color: '#475569', textTransform: 'uppercase', letterSpacing: '0.06em', marginBottom: '6px' }}>💰 Default Commission Splits</h4>
-            <p style={{ fontSize: '12px', color: '#94a3b8', marginBottom: '16px', margin: '0 0 16px' }}>These defaults auto-apply to tasks created from this plan when orders are approved.</p>
+            <h4 style={{ fontSize: '13px', fontWeight: '700', color: '#475569', textTransform: 'uppercase', letterSpacing: '0.06em', marginBottom: '6px' }}>💰 Plan Commission (Credit Consumption)</h4>
+            <p style={{ fontSize: '12px', color: '#94a3b8', marginBottom: '16px', margin: '0 0 16px' }}>Recipients earn commission on the credits consumed by this plan's task — never merely because the plan was purchased. These defaults are snapshotted onto tasks created from this plan.</p>
             
             {/* Default Commission Recipients (direct CLIENT Users) */}
             <div style={{ marginBottom: '20px' }}>
-              <label style={{ display: 'block', fontSize: '12px', fontWeight: '600', color: '#475569', marginBottom: '10px' }}>Default Team Members</label>
+              <label style={{ display: 'block', fontSize: '12px', fontWeight: '600', color: '#475569', marginBottom: '10px' }}>Plan Commission Recipients</label>
               {defaultAssignedUsers.map((member, idx) => {
                 const selectedUserIds = defaultAssignedUsers.map(m => m.userId).filter(Boolean);
                 return (
@@ -1156,7 +1156,7 @@ const PlanDetail = () => {
                   Total: {defaultMembersTotal}% {defaultMembersTotal > 100 && '⚠️ Exceeds 100%'}
                 </div>
               )}
-              <button type="button" onClick={addDefaultMember} disabled={defaultMembersTotal >= 100} style={{ padding: '10px 16px', fontSize: '13px', fontWeight: '600', border: '2px dashed #cbd5e1', borderRadius: '8px', backgroundColor: '#fff', color: '#475569', cursor: 'pointer', width: '100%' }}>+ Add Team Member</button>
+              <button type="button" onClick={addDefaultMember} disabled={defaultMembersTotal >= 100} style={{ padding: '10px 16px', fontSize: '13px', fontWeight: '600', border: '2px dashed #cbd5e1', borderRadius: '8px', backgroundColor: '#fff', color: '#475569', cursor: 'pointer', width: '100%' }}>+ Add Commission Recipient</button>
             </div>
 
             {/* Cost Breakdown */}
@@ -1180,7 +1180,7 @@ const PlanDetail = () => {
             
             {defaultAssignedUsers.length > 0 && (
               <div style={{ marginTop: '12px', padding: '8px 12px', backgroundColor: '#eff6ff', borderRadius: '8px', fontSize: '11px', color: '#3b82f6' }}>
-                ℹ️ When a client purchases this plan, these users will be pre-filled as commission recipients during order approval.
+                ℹ️ When a client purchases this plan, these users are snapshotted onto the task as its commission recipients. The commission itself is earned only when that task's service is completed and the credits are consumed.
               </div>
             )}
           </div>

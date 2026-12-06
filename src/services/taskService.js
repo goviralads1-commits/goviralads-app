@@ -112,9 +112,9 @@ async function purchaseTaskFromTemplate(clientId, templateId, taskOptions = {}) 
       description: template.description,
       creditCost: template.creditCost,
       creditsUsed: template.creditCost,
-      // CREDITS-FUNDED: the credits spent here were already commissioned when
-      // the client recharged them, so plan commission must not settle again.
-      // A zero-cost plan consumes no credits and keeps the existing workflow.
+      // AUDIT METADATA: records that the purchase consumed credits. It never
+      // suppresses plan commission — payment commission (on the recharge) and
+      // plan commission (on the credits consumed here) are independent.
       commissionSource: (subDeduct + walletDeduct) > 0 ? 'CREDITS' : 'PLAN',
       status: TASK_STATUS.PENDING,
       templateId: template._id,
@@ -226,9 +226,9 @@ async function assignTaskToClient(adminId, clientId, taskDetails) {
       description: taskDetails.description,
       creditCost: taskDetails.creditCost,
       creditsUsed: finalChargeAmount,
-      // CREDITS-FUNDED: an admin assignment that deducts credits is paid with
-      // already-commissioned credits, so plan commission must not settle again.
-      // A zero-cost assignment consumes no credits and keeps the old workflow.
+      // AUDIT METADATA: records that the assignment consumed credits. It never
+      // suppresses plan commission — payment commission and plan commission are
+      // independent sources.
       commissionSource: (subDeduct + walletDeduct) > 0 ? 'CREDITS' : 'PLAN',
       status: TASK_STATUS.PENDING,
       assignedBy: adminId,

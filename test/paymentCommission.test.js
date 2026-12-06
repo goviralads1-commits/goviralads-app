@@ -100,10 +100,42 @@ function buildCommissionService() {
   return { service, harness };
 }
 
-function buildPaymentCommissionService({ recipientsByClient = {}, commissionService, taskService } = {}) {
+// Minimal User stand-in for the Users-section assignment lookup. With no
+// userLevelByClient entry the resolver falls through to the existing team, so
+// every pre-existing test keeps its original behaviour.
+function buildUserModel({ userLevelByClient = {}, eligibleUserIds = null } = {}) {
+  const eligible = eligibleUserIds ? new Set(eligibleUserIds.map(String)) : null;
+  const chain = (result) => ({
+    select() { return this; },
+    lean() { return Promise.resolve(result); },
+  });
+
+  return {
+    findById(id) {
+      const rows = userLevelByClient[String(id)] || [];
+      return chain({ _id: String(id), commissionRecipients: rows });
+    },
+    find(query) {
+      const ids = ((query && query._id && query._id.$in) || []).map(String);
+      const rows = ids
+        .filter((id) => !eligible || eligible.has(id))
+        .map((id) => ({ _id: id }));
+      return chain(rows);
+    },
+  };
+}
+
+function buildPaymentCommissionService({
+  recipientsByClient = {},
+  userLevelByClient = {},
+  eligibleUserIds = null,
+  commissionService,
+  taskService,
+} = {}) {
   const calls = [];
   const service = evaluate('src/services/paymentCommissionService.js', {
     '../config/paymentCommission': { PAYMENT_COMMISSION_SOURCE, PAYMENT_COMMISSION_LABELS },
+    '../models/User': buildUserModel({ userLevelByClient, eligibleUserIds }),
     './taskService': taskService || {
       async getClientTeamAssignedUsers(clientId) {
         return recipientsByClient[String(clientId)] || [];
@@ -536,15 +568,18 @@ test('plan-level commission calculation and settlement are unchanged for normal 
   assert.equal(task.commissionEarned, 10000);
 });
 
-test('plan-level settlement and projection are suppressed for PAYMENT and CREDITS sourced tasks', async () => {
+test('plan commission is independent of payment commission for credits-funded tasks', async () => {
   const { service, harness } = buildCommissionService();
 
-  for (const commissionSource of ['PAYMENT', 'CREDITS']) {
+  // CREDITS tasks consume credits => plan credit-consumption commission.
+  // PLAN tasks are the legacy zero-credit path and keep their behaviour.
+  for (const commissionSource of ['CREDITS', 'PLAN', undefined]) {
+    const label = commissionSource || 'legacy';
     const task = {
-      _id: `task-suppressed-${commissionSource}`,
-      title: `${commissionSource} Plan Task`,
+      _id: `task-independent-${label}`,
+      title: `${label} Plan Task`,
       commissionEarned: null,
-      commissionSource,
+      ...(commissionSource ? { commissionSource } : {}),
       assignedUsers: [
         { userId: RIYA, percentage: 80 },
         { userId: DEV, percentage: 20 },
@@ -552,20 +587,42 @@ test('plan-level settlement and projection are suppressed for PAYMENT and CREDIT
       commissionBaseAmount: 10000,
     };
 
-    assert.equal(service.isPlanCommissionEligible(task), false);
-    assert.equal(service.projectUserCommission(task, RIYA), null);
+    // Eligibility never depends on the user-level payment recipients.
+    assert.equal(service.isPlanCommissionEligible(task), true, label);
+    assert.equal(service.projectUserCommission(task, RIYA), 8000, label);
+
     const result = await service.settleTaskCommissionOnCompletion(task);
-    assert.equal(result.settled, false);
-    assert.equal(task.commissionEarned, null);
-    assert.equal(task.companyEarning, undefined);
+    assert.equal(result.settled, true, label);
+    assert.equal(task.commissionEarned, 10000, label);
   }
 
+  assert.equal(harness.ledgerEntries.length, 6);
+  assert.equal(harness.commissionLogs.length, 6);
+  assert.ok(harness.ledgerEntries.every((e) => typeof e.sourceTaskId === 'string' && e.sourcePaymentId === undefined));
+});
+
+test('a PAYMENT-sourced task consumed no credits and never settles a duplicate commission', async () => {
+  const { service, harness } = buildCommissionService();
+  const task = {
+    _id: 'task-payment-sourced',
+    title: 'UPI Plan Task',
+    commissionEarned: null,
+    commissionSource: 'PAYMENT',
+    assignedUsers: [{ userId: RIYA, percentage: 80 }],
+    commissionBaseAmount: 10000,
+  };
+
+  assert.equal(service.isPlanCommissionEligible(task), false);
+  assert.equal(service.projectUserCommission(task, RIYA), null);
+  const settled = await service.settleTaskCommissionOnCompletion(task);
+  assert.equal(settled.settled, false);
+  assert.equal(task.commissionEarned, null);
   assert.equal(harness.ledgerEntries.length, 0);
   assert.equal(harness.commissionLogs.length, 0);
 });
 
 // ---------------------------------------------------------------------------
-// Newly created credits-funded plan purchases earn no plan commission
+// Plan credit-consumption commission (independent of payment commission)
 // ---------------------------------------------------------------------------
 
 test('wallet-credit and subscription-credit plan purchases are both created as CREDITS', async () => {
@@ -599,22 +656,33 @@ test('wallet-credit and subscription-credit plan purchases are both created as C
       assert.equal(walletState[field], expected, pool.label);
     }
 
-    // Completing the purchased plan settles nothing: those credits were
-    // already commissioned when the client recharged them.
+    // Buying the plan with credits settles nothing by itself.
+    assert.equal(task.commissionEarned || null, null, pool.label);
+    assert.equal(
+      harness.ledgerEntries.filter((e) => e.sourceTaskId === task._id).length,
+      0,
+      pool.label,
+    );
+
+    // Completing the purchased plan settles the SEPARATE plan commission on
+    // the credits actually consumed by that plan's task.
     task.commissionEarned = null;
     task.assignedUsers = [
       { userId: RIYA, percentage: 80 },
       { userId: DEV, percentage: 20 },
     ];
     task.commissionBaseAmount = 10000;
-    assert.equal(commissionService.projectUserCommission(task, RIYA), null, pool.label);
+    assert.equal(commissionService.projectUserCommission(task, RIYA), 8000, pool.label);
     const settled = await commissionService.settleTaskCommissionOnCompletion(task);
-    assert.equal(settled.settled, false, pool.label);
-    assert.equal(task.commissionEarned, null, pool.label);
+    assert.equal(settled.settled, true, pool.label);
+    assert.equal(task.commissionEarned, 10000, pool.label);
   }
 
-  assert.equal(harness.ledgerEntries.length, 0);
-  assert.equal(harness.commissionLogs.length, 0);
+  // Two credits-funded purchases => two plan commission rows per recipient.
+  assert.equal(harness.ledgerEntries.length, 4);
+  assert.equal(harness.commissionLogs.length, 4);
+  assert.ok(harness.ledgerEntries.every((e) => typeof e.sourceTaskId === 'string'));
+  assert.ok(harness.ledgerEntries.every((e) => e.sourcePaymentId === undefined));
 });
 
 test('a zero-cost plan purchase consumes no credits and keeps the existing PLAN behaviour', async () => {
@@ -628,7 +696,7 @@ test('a zero-cost plan purchase consumes no credits and keeps the existing PLAN 
   assert.equal(createdTasks[0].commissionSource, 'PLAN');
 });
 
-test('a direct UPI plan purchase earns PAYMENT commission only, never plan commission', async () => {
+test('a direct UPI plan purchase earns payment commission only, never plan commission', async () => {
   const { service: commissionService, harness } = buildCommissionService();
   const { service: payment } = buildPaymentCommissionService({
     recipientsByClient: { [ABC_CLIENT]: [{ userId: RIYA, percentage: 80 }, { userId: DEV, percentage: 20 }] },
@@ -648,8 +716,8 @@ test('a direct UPI plan purchase earns PAYMENT commission only, never plan commi
   assert.equal(result.distributed, true);
   assert.equal(result.base, 10000);
 
-  // The task created by that same approval is PAYMENT-sourced and therefore
-  // must not settle a second, plan-level commission.
+  // The UPI order paid money directly and consumed no credits, so its task has
+  // no credit-consumption commission: that money was already commissioned above.
   const task = {
     _id: 'task-order-upi-1',
     title: 'UPI Plan Task',
@@ -665,14 +733,14 @@ test('a direct UPI plan purchase earns PAYMENT commission only, never plan commi
   assert.equal(settled.settled, false);
   assert.equal(task.commissionEarned, null);
 
-  // Exactly the two payment rows exist; no task-linked PLAN rows at all.
+  // Exactly the two payment rows exist; no task-linked plan rows at all.
   assert.equal(harness.ledgerEntries.length, 2);
   assert.equal(harness.commissionLogs.length, 2);
   assert.ok(harness.ledgerEntries.every((e) => e.sourcePaymentId === 'order-upi-1'));
   assert.ok(harness.ledgerEntries.every((e) => e.sourceTaskId === undefined));
 });
 
-test('a credits recharge earns PAYMENT commission only, and spending those credits earns none', async () => {
+test('a credits recharge earns payment commission, and spending those credits earns plan commission', async () => {
   const { service: commissionService, harness } = buildCommissionService();
   const { service: payment } = buildPaymentCommissionService({
     recipientsByClient: { [ABC_CLIENT]: [{ userId: RIYA, percentage: 80 }, { userId: DEV, percentage: 20 }] },
@@ -702,13 +770,17 @@ test('a credits recharge earns PAYMENT commission only, and spending those credi
     commissionBaseAmount: 10000,
   };
   const settled = await commissionService.settleTaskCommissionOnCompletion(spentTask);
-  assert.equal(settled.settled, false);
-  assert.equal(spentTask.commissionEarned, null);
+  assert.equal(settled.settled, true);
+  assert.equal(spentTask.commissionEarned, 10000);
 
-  assert.equal(harness.ledgerEntries.length, 2);
-  assert.equal(harness.commissionLogs.length, 2);
-  assert.ok(harness.ledgerEntries.every((e) => e.sourcePaymentId === 'rr-1'));
-  assert.match(harness.ledgerEntries[0].note, /10000 credits granted/);
+  assert.equal(harness.ledgerEntries.length, 4);
+  assert.equal(harness.commissionLogs.length, 4);
+  const paymentRows = harness.ledgerEntries.filter((e) => e.sourcePaymentId === 'rr-1');
+  const planRows = harness.ledgerEntries.filter((e) => e.sourceTaskId === 'task-from-recharge');
+  assert.equal(paymentRows.length, 2);
+  assert.equal(planRows.length, 2);
+  // The recharge note keeps documenting the amount paid as the base.
+  assert.match(paymentRows[0].note, /10000 credits granted/);
 });
 
 test('existing historical PLAN commission records are never re-settled or modified', async () => {
@@ -808,6 +880,151 @@ test('signup-created and admin-created clients resolve the same assigned-user pe
 });
 
 // ---------------------------------------------------------------------------
+// Users-section assignment (Admin -> Users -> Edit User)
+// ---------------------------------------------------------------------------
+
+const AMIT = '65f000000000000000000003';
+const KABIR = '65f000000000000000000004';
+
+test('Users-section recipients take precedence over the client team with individual percentages', async () => {
+  const { service: commissionService, harness } = buildCommissionService();
+  const { service: payment } = buildPaymentCommissionService({
+    // The legacy employee team would pay 80/20; it must be ignored once the
+    // client has Users-section recipients.
+    recipientsByClient: { [ABC_CLIENT]: [{ userId: RIYA, percentage: 80 }, { userId: DEV, percentage: 20 }] },
+    userLevelByClient: { [ABC_CLIENT]: [{ userId: RIYA, percentage: 10 }, { userId: AMIT, percentage: 5 }] },
+    eligibleUserIds: [RIYA, AMIT],
+    commissionService,
+  });
+
+  const result = await payment.distributePaymentCommission(
+    payment.resolveApprovedRechargeCommission({
+      _id: 'rr-user-level', clientId: ABC_CLIENT, status: 'APPROVED', amount: 10000,
+    })
+  );
+
+  assert.equal(result.distributed, true);
+  assert.equal(result.base, 10000);
+  const amounts = Object.fromEntries(harness.ledgerEntries.map((e) => [e.userId, e.amount]));
+  assert.deepEqual(amounts, { [RIYA]: 1000, [AMIT]: 500 });
+  assert.equal(harness.commissionLogs.length, 2);
+  assert.ok(harness.ledgerEntries.every((e) => e.sourcePaymentId === 'rr-user-level'));
+  assert.ok(harness.ledgerEntries.every((e) => e.sourceClientId === ABC_CLIENT));
+  assert.ok(harness.ledgerEntries.every((e) => e.sourceTaskId === undefined));
+});
+
+test('a client with no Users-section recipients keeps the existing team fallback', async () => {
+  const { service: commissionService, harness } = buildCommissionService();
+  const { service: payment } = buildPaymentCommissionService({
+    recipientsByClient: { [XYZ_CLIENT]: [{ userId: RIYA, percentage: 80 }, { userId: DEV, percentage: 20 }] },
+    commissionService,
+  });
+
+  const result = await payment.distributePaymentCommission(
+    payment.resolveApprovedRechargeCommission({
+      _id: 'rr-fallback', clientId: XYZ_CLIENT, status: 'APPROVED', amount: 5000,
+    })
+  );
+
+  assert.equal(result.distributed, true);
+  const amounts = Object.fromEntries(harness.ledgerEntries.map((e) => [e.userId, e.amount]));
+  assert.deepEqual(amounts, { [RIYA]: 4000, [DEV]: 1000 });
+});
+
+test('the paying client is never a recipient and ineligible users are not payable', async () => {
+  const { service: commissionService, harness } = buildCommissionService();
+  const { service: payment } = buildPaymentCommissionService({
+    userLevelByClient: {
+      [ABC_CLIENT]: [
+        { userId: ABC_CLIENT, percentage: 40 }, // the payer: dropped
+        { userId: RIYA, percentage: 10 },       // eligible
+        { userId: KABIR, percentage: 30 },      // suspended / deleted: dropped
+      ],
+    },
+    eligibleUserIds: [RIYA],
+    commissionService,
+  });
+
+  const result = await payment.distributePaymentCommission(
+    payment.resolveApprovedRechargeCommission({
+      _id: 'rr-eligibility', clientId: ABC_CLIENT, status: 'APPROVED', amount: 10000,
+    })
+  );
+
+  assert.equal(result.distributed, true);
+  assert.equal(harness.ledgerEntries.length, 1);
+  assert.equal(harness.ledgerEntries[0].userId, RIYA);
+  assert.equal(harness.ledgerEntries[0].amount, 1000);
+  assert.ok(harness.ledgerEntries.every((e) => e.userId !== ABC_CLIENT));
+});
+
+test('re-approving the same payment never duplicates commission', async () => {
+  const { service: commissionService, harness } = buildCommissionService();
+  const { service: payment } = buildPaymentCommissionService({
+    userLevelByClient: { [ABC_CLIENT]: [{ userId: RIYA, percentage: 10 }] },
+    eligibleUserIds: [RIYA],
+    commissionService,
+  });
+
+  const source = payment.resolveApprovedUpiOrderCommission({
+    _id: 'order-retry', clientId: ABC_CLIENT, orderId: 'ORD-RETRY',
+    orderStatus: 'APPROVED', paymentStatus: 'PAID', paymentMethod: 'UPI', totalAmount: 10000,
+  });
+  const first = await payment.distributePaymentCommission(source);
+  const second = await payment.distributePaymentCommission(source);
+
+  assert.equal(first.distributed, true);
+  assert.equal(second.distributed, false);
+  assert.deepEqual(second.entries, []);
+  assert.equal(harness.ledgerEntries.length, 1);
+  assert.equal(harness.commissionLogs.length, 1);
+});
+
+test('payment commission and plan credit-consumption commission coexist for different recipients', async () => {
+  const { service: commissionService, harness } = buildCommissionService();
+  const { service: payment } = buildPaymentCommissionService({
+    userLevelByClient: { [ABC_CLIENT]: [{ userId: RIYA, percentage: 10 }] },
+    eligibleUserIds: [RIYA],
+    commissionService,
+  });
+
+  // ₹10,000 recharge -> Riya 10% = ₹1,000, based on money received.
+  const payResult = await payment.distributePaymentCommission(
+    payment.resolveApprovedRechargeCommission({
+      _id: 'rr-both', clientId: ABC_CLIENT, status: 'APPROVED', amount: 10000,
+    })
+  );
+  assert.equal(payResult.distributed, true);
+
+  // 2,000 credits consumed on an Editor plan configured with Amit at 5% -> 100.
+  const editorTask = {
+    _id: 'task-editor-both',
+    title: 'Editor Plan',
+    commissionEarned: null,
+    commissionSource: 'CREDITS',
+    assignedUsers: [{ userId: AMIT, percentage: 5 }],
+    commissionBaseAmount: 2000,
+  };
+  const settled = await commissionService.settleTaskCommissionOnCompletion(editorTask);
+  assert.equal(settled.settled, true);
+  assert.equal(editorTask.commissionEarned, 100);
+  assert.equal(editorTask.companyEarning, 1900);
+
+  const byUser = Object.fromEntries(harness.ledgerEntries.map((e) => [e.userId, e.amount]));
+  assert.deepEqual(byUser, { [RIYA]: 1000, [AMIT]: 100 });
+  assert.equal(harness.ledgerEntries.length, 2);
+
+  // Distinguishable internally: the payment row links the payment, the plan
+  // row links the task.
+  const riyaRow = harness.ledgerEntries.find((e) => e.userId === RIYA);
+  const amitRow = harness.ledgerEntries.find((e) => e.userId === AMIT);
+  assert.equal(riyaRow.sourcePaymentId, 'rr-both');
+  assert.equal(riyaRow.sourceTaskId, undefined);
+  assert.equal(amitRow.sourceTaskId, 'task-editor-both');
+  assert.equal(amitRow.sourcePaymentId, undefined);
+});
+
+// ---------------------------------------------------------------------------
 // Wiring / source guarantees
 // ---------------------------------------------------------------------------
 
@@ -848,7 +1065,30 @@ test('credits-funded task creation is tagged at every wallet-deducting path', ()
   assert.ok(taskModel.includes("enum: ['PLAN', 'PAYMENT', 'CREDITS']"));
   const commission = read('src/services/commissionService.js');
   assert.ok(commission.includes('if (!isPlanCommissionEligible(task)) return null;'));
-  assert.ok(commission.includes("return !task.commissionSource || task.commissionSource === 'PLAN';"));
+  // Direct-money (PAYMENT) tasks consume no credits; everything else settles.
+  assert.ok(commission.includes("return task.commissionSource !== 'PAYMENT';"));
+});
+
+test('the Users-section assignment is the only recipient mechanism exposed to admins', () => {
+  const admin = read('src/routes/admin.js');
+  assert.ok(admin.includes("router.put('/users/:userId/commission-recipients'"));
+  // Recipients must be existing eligible CLIENT users: never Admin, never a
+  // Designation/Commission Role lookup.
+  assert.ok(admin.includes('commissionRecipients'));
+  assert.ok(!admin.includes("commissionRecipients.role = 'ADMIN'"));
+
+  const payment = read('src/services/paymentCommissionService.js');
+  // Users-section rows are authoritative; the Employee-based team only remains
+  // as a fallback for clients that were never configured there.
+  const precedence = payment.indexOf('resolveUserLevelRecipients(clientId)');
+  const fallback = payment.indexOf('getClientTeamAssignedUsers(clientId)');
+  assert.ok(precedence > -1 && fallback > precedence);
+
+  const profile = read('frontend/admin-panel/src/pages/Profile.jsx');
+  assert.ok(profile.includes('Payment Commission Recipients'));
+  assert.ok(profile.includes('/commission-recipients'));
+  // Designation / Commission Role is no longer part of commission assignment.
+  assert.ok(!profile.includes('Designation (Commission Role)'));
 });
 
 test('client earnings endpoints expose the payment source label', () => {
