@@ -328,6 +328,13 @@ function cronFixture(scheduleOverride) {
     '../models/Task': { Task }, '../models/User': {}, '../models/Ticket': {},
     '../models/Notification': {}, './emailService': {}, './notificationService': {},
     './reminderDeliveryService': {},
+    // The scheduler delegates task-specific work to reminderService. No task is
+    // returned by the fixture, so these are never called; the mock only keeps
+    // the module graph isolated from the real reminder implementation.
+    './reminderService': {
+      getTaskReminderRecipients: async () => [],
+      processTaskReminder: async () => {},
+    },
   });
   return { ...loaded, jobs, gate, Task, queries: () => queries };
 }

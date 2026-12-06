@@ -4312,6 +4312,19 @@ router.post('/orders/:orderId/approve', async (req, res) => {
         pushUrl: taskChatUrl,
         // Read by the ORDER_APPROVED email template for its CTA.
         taskUrl: taskChatUrl,
+        // The decision email must state exactly what happened: a verified UPI
+        // payment or a wallet credit deduction. The idempotency key keeps a
+        // retried approve from producing a second email.
+        emailData: {
+          paymentMethod: order.paymentMethod,
+          orderNumber: order.orderId,
+          planNames: (order.items || []).map(item => item.planTitle).join(', '),
+          amount: order.totalAmount,
+          subscriptionCredits: Number(order.subscriptionCreditsUsed) || 0,
+          walletCredits: Number(order.walletCreditsUsed) || 0,
+          taskUrl: taskChatUrl,
+        },
+        emailIdempotencyKey: `order-approved-${order._id}`,
       });
       console.log('[ORDER PUSH] Approval notification sent to client:', order.clientId, '| task:', firstTaskId);
     } catch (notifErr) {
@@ -4367,6 +4380,10 @@ router.post('/orders/:orderId/reject', async (req, res) => {
     // there is nothing to refund and the wallet must never be credited here.
     const isUpiOrder = order.paymentMethod === 'UPI';
     let refundTx = null;
+    // Source-wise refund amounts, kept outside the block so the rejection
+    // message and email can state exactly where the credits were returned.
+    let subscriptionRefund = 0;
+    let walletRefund = 0;
 
     if (!isUpiOrder) {
       const wallet = await Wallet.findOne({ clientId: order.clientId }).session(session);
@@ -4380,8 +4397,10 @@ router.post('/orders/:orderId/reject', async (req, res) => {
       // returned to wallet credits - the behaviour that existed before.
       const hasSplit = (Number(order.subscriptionCreditsUsed) || 0) > 0
         || (Number(order.walletCreditsUsed) || 0) > 0;
-      const subscriptionRefund = hasSplit ? (Number(order.subscriptionCreditsUsed) || 0) : 0;
-      const walletRefund = hasSplit ? (Number(order.walletCreditsUsed) || 0) : order.totalAmount;
+      const subscriptionRefundUsed = hasSplit ? (Number(order.subscriptionCreditsUsed) || 0) : 0;
+      const walletRefundUsed = hasSplit ? (Number(order.walletCreditsUsed) || 0) : order.totalAmount;
+      subscriptionRefund = subscriptionRefundUsed;
+      walletRefund = walletRefundUsed;
 
       // Create refund transaction
       refundTx = await WalletTransaction.create([{
@@ -4418,7 +4437,7 @@ router.post('/orders/:orderId/reject', async (req, res) => {
     try {
       const rejectionMessage = isUpiOrder
         ? `Your order ${order.orderId} was rejected. No credits were deducted for this UPI payment.${reason ? ' Reason: ' + reason : ''}`
-        : `Your order ${order.orderId} was rejected. ${order.totalAmount} credits have been refunded to your wallet.${reason ? ' Reason: ' + reason : ''}`;
+        : `Your order ${order.orderId} was rejected. ${subscriptionRefund} subscription credits and ${walletRefund} wallet credits have been returned to their original sources.${reason ? ' Reason: ' + reason : ''}`;
       await createNotification({
         recipientId: order.clientId,
         type: NOTIFICATION_TYPES.ORDER_REJECTED || 'ORDER_REJECTED',
@@ -4429,6 +4448,18 @@ router.post('/orders/:orderId/reject', async (req, res) => {
           entityId: order._id,
         },
         notifyByEmail: true, // Email trigger for important event
+        // A UPI rejection must never claim a refund, and a wallet rejection
+        // must state the exact source-wise return. The idempotency key keeps a
+        // retried reject from producing a second email.
+        emailData: {
+          paymentMethod: order.paymentMethod,
+          orderNumber: order.orderId,
+          planNames: (order.items || []).map(item => item.planTitle).join(', '),
+          amount: order.totalAmount,
+          subscriptionCredits: subscriptionRefund,
+          walletCredits: walletRefund,
+        },
+        emailIdempotencyKey: `order-rejected-${order._id}`,
       });
 
       // PUSH NOTIFICATION to client

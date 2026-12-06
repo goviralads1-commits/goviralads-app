@@ -840,6 +840,21 @@ const recordPaymentAttempt = async (req, res) => {
             // Admin push opens Wallet Management -> Plan Requests on this exact
             // plan payment request, never a recharge queue.
             pushUrl: `/wallet?tab=planRequests&orderId=${order._id}`,
+            // Structured values for the admin email template. The idempotency
+            // key is the order id, so a retried event is accepted once by the
+            // provider. The recipient is this admin account itself, resolved by
+            // the same lookup and address rule the other admin emails use.
+            emailData: {
+              clientName: clientLabel,
+              planNames: consumed.planLabel || 'Plan order',
+              orderNumber: order.orderId,
+              orderId: String(order._id),
+              amount: order.totalAmount,
+              paymentReference: consumed.reference,
+              attemptedAt,
+              adminOrderUrl: `/wallet?tab=planRequests&orderId=${order._id}`,
+            },
+            emailIdempotencyKey: `admin-new-order-${order._id}`,
           });
         }
         // Preserve the existing client confirmation notification for orders.
@@ -2976,185 +2991,18 @@ router.get('/plans/:planId', async (req, res) => {
   }
 });
 
-// PLAN PURCHASE ENDPOINT (PHASE D - STEP 3)
+// LEGACY DIRECT PLAN PURCHASE - DISABLED
+// This endpoint used to deduct credits and create tasks in one step, bypassing
+// admin approval. No client build calls it: the cart (/client/purchase-cart)
+// is the only plan purchase path. It is kept registered so an old client
+// receives an explicit, non-destructive answer instead of a silent 404, and it
+// never deducts credits or creates a task.
 router.post('/plans/:planId/purchase', async (req, res) => {
-  try {
-    const { planId } = req.params;
-    const clientId = req.user.id;
-
-    // 1. Fetch the plan
-    const plan = await Task.findById(planId).exec();
-
-    if (!plan) {
-      return res.status(404).json({ error: 'Plan not found' });
-    }
-
-    // 2. Validate it's a plan
-    if (!plan.isListedInPlans) {
-      return res.status(400).json({ error: 'This is not a purchasable plan' });
-    }
-
-    if (plan.clientId !== null) {
-      return res.status(400).json({ error: 'This plan is no longer available' });
-    }
-
-    // 3. Check if plan is active
-    if (!plan.isActivePlan) {
-      return res.status(400).json({ error: 'This plan is not available' });
-    }
-
-    // 4. Check visibility rules
-    const visibility = plan.visibility || 'PUBLIC';
-    if (visibility === 'HIDDEN') {
-      return res.status(400).json({ error: 'This plan is not available' });
-    }
-    if (visibility === 'SELECTED') {
-      const allowedClients = plan.allowedClients || [];
-      const isAllowed = allowedClients.some(id => id.toString() === clientId);
-      if (!isAllowed) {
-        return res.status(403).json({ error: 'You are not eligible for this plan' });
-      }
-    }
-
-    // 5. Check targeting (legacy)
-    if (plan.targetClients && plan.targetClients.length > 0) {
-      const isTargeted = plan.targetClients.some(targetId => targetId.toString() === clientId);
-      if (!isTargeted) {
-        return res.status(403).json({ error: 'You are not eligible for this plan' });
-      }
-    }
-
-    // 5b. Idempotency: prevent duplicate purchase within 30 seconds
-    const thirtySecondsAgo = new Date(Date.now() - 30 * 1000);
-    const recentPurchase = await Task.findOne({
-      clientId,
-      planId: plan._id,
-      status: TASK_STATUS.PENDING_APPROVAL,
-      createdAt: { $gte: thirtySecondsAgo },
-    }).exec();
-    if (recentPurchase) {
-      return res.status(409).json({ error: 'Duplicate purchase detected. Please wait a moment.' });
-    }
-
-    // 6. Determine price
-    const price = plan.offerPrice || plan.creditCost || 0;
-
-    // 7. Get wallet
-    const wallet = await Wallet.findOne({ clientId }).exec();
-
-    if (!wallet) {
-      return res.status(404).json({ error: 'Wallet not found' });
-    }
-
-    // 8. HYBRID CREDIT DEDUCTION: subscriptionCredits first, then walletCredits
-    const now = new Date();
-    const subNotExpired = wallet.subscriptionExpiresAt && new Date(wallet.subscriptionExpiresAt) > now;
-    const availableSubCredits = subNotExpired ? (wallet.subscriptionCredits || 0) : 0;
-    const availableWalletCredits = wallet.walletCredits || 0;
-    const totalAvailable = availableSubCredits + availableWalletCredits;
-
-    if (totalAvailable < price) {
-      return res.status(400).json({ error: 'Insufficient credits' });
-    }
-
-    // Calculate deduction: subscriptionCredits FIRST, then walletCredits
-    const subDeduct = Math.min(availableSubCredits, price);
-    const remaining = price - subDeduct;
-    const walletDeduct = Math.min(availableWalletCredits, remaining);
-
-    // ATOMIC UPDATE
-    const incUpdate = {};
-    if (subDeduct > 0) incUpdate.subscriptionCredits = -subDeduct;
-    if (walletDeduct > 0) incUpdate.walletCredits = -walletDeduct;
-
-    const updatedWallet = await Wallet.findByIdAndUpdate(wallet._id, { $inc: incUpdate }, { new: true });
-
-    // Create wallet transaction
-    await WalletTransaction.create({
-      walletId: wallet._id,
-      type: subDeduct > 0 ? 'SUBSCRIPTION_DEDUCTION' : 'PLAN_PURCHASE',
-      amount: 0,
-      credits: -price,
-      description: `Plan Purchase: ${plan.title}`,
-      referenceId: null,
-    });
-
-    // 9. Clone task for client (DO NOT MODIFY ORIGINAL)
-    // Copy Plan's Default Team as snapshot (no fallback to client team)
-    const teamAssignedUsers = (plan.defaultAssignedUsers || [])
-      .filter(u => u.userId && u.percentage > 0)
-      .map(u => ({
-        userId: u.userId,
-        percentage: u.percentage,
-      }));
-
-    const newTask = await Task.create({
-      title: plan.title,
-      description: plan.description,
-      creditCost: plan.creditCost,
-      creditsUsed: price,
-      priority: plan.priority,
-      startDate: null, // Admin sets dates on approval
-      endDate: null,
-      publicNotes: plan.publicNotes,
-      internalNotes: plan.internalNotes,
-      progressMode: plan.progressMode,
-      progress: 0, // Reset progress for the work instance
-      progressTarget: plan.progressTarget, // Snapshot of plan target
-      progressAchieved: 0, // Reset achieved
-      status: TASK_STATUS.PENDING_APPROVAL, // MUST start as PENDING_APPROVAL
-      deadline: null,
-      planId: plan._id, // HARD REFERENCE to original Plan
-      categoryId: plan.categoryId, // Inherit category from Plan
-      // CLIENT ASSIGNMENT
-      clientId: clientId,
-      // PLAN FIELDS (COPIED)
-      quantity: plan.quantity,
-      showQuantityToClient: plan.showQuantityToClient,
-      showCreditsToClient: plan.showCreditsToClient,
-      isListedInPlans: false, // THIS IS A TASK, NOT A PLAN
-      isActivePlan: false,
-      targetClients: null, // CLEAR TARGETING
-      featureImage: plan.featureImage,
-      planMedia: plan.planMedia,
-      offerPrice: plan.offerPrice,
-      originalPrice: plan.originalPrice,
-      countdownEndDate: null,
-      milestones: plan.milestones || [], // Copy milestones
-      autoCompletionCap: plan.autoCompletionCap || 100,
-      // Copy the Plan default once. This Task keeps its own value so later
-      // Plan edits never overwrite the per-task admin override.
-      allowAssignedMilestoneEdit: plan.allowAssignedMilestoneEdit === true,
-      // CONTENT REQUIREMENT CONTROL (Phase 2 Step 4)
-      requireClientContent: plan.requireClientContent || false,
-      // Auto-populate from client's assigned team
-      ...(teamAssignedUsers.length > 0 ? { assignedUsers: teamAssignedUsers } : {}),
-      // Cost breakdown snapshot (frozen at purchase time — Plan edits won't affect this Task)
-      ...(plan.costBreakdown ? { costBreakdown: plan.costBreakdown } : {}),
-      ...(plan.defaultCostBreakdown ? { defaultCostBreakdown: plan.defaultCostBreakdown } : {}),
-      ...(plan.defaultCommissionRoles?.length ? { defaultCommissionRoles: plan.defaultCommissionRoles } : {}),
-      // INTERNAL: Snapshot commission base amount (₹) from plan
-      ...(plan.commissionBaseAmount ? { commissionBaseAmount: plan.commissionBaseAmount } : {}),
-      // WORKING-DAY DEADLINE SYSTEM: snapshot plan delivery duration so later
-      // Plan edits never change this task. Deadline itself is computed at
-      // approval time, when the admin sets the start date.
-      ...(plan.deliveryDuration ? { deliveryDuration: plan.deliveryDuration, deliveryDurationUnit: 'WORKING_DAYS' } : {}),
-    });
-
-    return res.status(201).json({
-      success: true,
-      task: {
-        id: newTask._id.toString(),
-        title: newTask.title,
-        status: newTask.status,
-        creditsUsed: newTask.creditsUsed,
-      },
-      walletBalance: (updatedWallet.walletCredits || 0) + (updatedWallet.subscriptionExpiresAt && new Date(updatedWallet.subscriptionExpiresAt) > new Date() ? (updatedWallet.subscriptionCredits || 0) : 0),
-    });
-  } catch (err) {
-    console.error('Plan purchase error:', err);
-    return res.status(500).json({ error: 'Failed to purchase plan' });
-  }
+  return res.status(410).json({
+    error: 'Direct plan purchase is no longer available. Add the plan to your cart and check out; every plan order requires admin approval.',
+    code: 'DIRECT_PLAN_PURCHASE_DISABLED',
+    cartUrl: '/cart',
+  });
 });
 
 // CLIENT SUBSCRIPTION ENDPOINTS (PHASE E)
@@ -3235,8 +3083,27 @@ router.post('/subscriptions/:id/purchase', async (req, res) => {
       }
     }
 
-    // 4. Determine price
+    // 4. Determine price (pricing rule unchanged)
     const price = subscription.offerPrice || subscription.totalPrice || 0;
+
+    if (!(price > 0)) {
+      return res.status(400).json({ error: 'This subscription has no payable price' });
+    }
+
+    // Duplicate guard: a bundle may have at most one pending order. The partial
+    // unique index on Order (clientId + subscriptionId) enforces this in the
+    // write itself, so two concurrent requests cannot both deduct credits.
+    const pendingOrder = await Order.findOne({
+      clientId,
+      subscriptionId: subscription._id,
+      orderStatus: ORDER_STATUS.PENDING_APPROVAL,
+    }).exec();
+    if (pendingOrder) {
+      return res.status(409).json({
+        error: 'A subscription order for this bundle is already awaiting approval',
+        existingOrderId: pendingOrder.orderId,
+      });
+    }
 
     // 5. Get wallet
     const wallet = await Wallet.findOne({ clientId }).exec();
@@ -3261,81 +3128,162 @@ router.post('/subscriptions/:id/purchase', async (req, res) => {
     const remainingBundle = price - subDeductBundle;
     const walletDeductBundle = Math.min(availableWalletCreditsBundle, remainingBundle);
 
-    // ATOMIC UPDATE
-    const incUpdateBundle = {};
-    if (subDeductBundle > 0) incUpdateBundle.subscriptionCredits = -subDeductBundle;
-    if (walletDeductBundle > 0) incUpdateBundle.walletCredits = -walletDeductBundle;
-
-    await Wallet.findByIdAndUpdate(wallet._id, { $inc: incUpdateBundle });
-
-    // Create wallet transaction
-    await WalletTransaction.create({
-      walletId: wallet._id,
-      type: subDeductBundle > 0 ? 'SUBSCRIPTION_DEDUCTION' : 'SUBSCRIPTION_PURCHASE',
-      amount: 0,
-      credits: -price,
-      description: `Bundle Purchase: ${subscription.title}`,
-      referenceId: null,
+    // Build the order items from the bundle's tasks. Each task becomes one
+    // order line, so approving the order creates exactly the tasks this bundle
+    // always produced - through the existing order approval path.
+    const orderItems = subscription.tasks.map(task => {
+      const unitPrice = Number(task.creditCost) || 0;
+      return {
+        planId: task._id,
+        planTitle: task.title,
+        planImage: task.featureImage || (task.planMedia && task.planMedia[0]?.url) || null,
+        planIcon: task.icon || '📦',
+        categoryId: task.categoryId || null,
+        categoryName: null,
+        quantity: 1,
+        unitPrice,
+        originalPrice: task.originalPrice || task.creditCost || null,
+        totalPrice: unitPrice,
+        planSnapshot: {
+          description: task.description || '',
+          creditCost: unitPrice,
+          publicNotes: task.publicNotes || '',
+          progressMode: task.progressMode || 'AUTO',
+          progressTarget: task.progressTarget || 100,
+          milestones: task.milestones || [],
+          autoCompletionCap: task.autoCompletionCap || 100,
+          allowAssignedMilestoneEdit: task.allowAssignedMilestoneEdit === true,
+          customInputLabel: '',
+          defaultAssignedUsers: [],
+          defaultCommissionRoles: task.defaultCommissionRoles || [],
+          defaultCostBreakdown: task.defaultCostBreakdown || { expenses: 0, tax: 0, other: 0 },
+          ...(task.costBreakdown ? { costBreakdown: task.costBreakdown } : {}),
+          commissionBaseAmount: task.commissionBaseAmount || null,
+          deliveryDuration: task.deliveryDuration || null,
+        },
+        inputs: [],
+      };
     });
 
-    // 7. Clone all tasks for client (DO NOT MODIFY ORIGINALS)
-    const clonedTasks = [];
-    
-    for (const task of subscription.tasks) {
-      const newTask = await Task.create({
-        title: task.title,
-        description: task.description,
-        creditCost: task.creditCost,
-        creditsUsed: 0, // Part of subscription, no individual cost
-        priority: task.priority,
-        startDate: task.startDate,
-        endDate: task.endDate,
-        publicNotes: task.publicNotes,
-        internalNotes: task.internalNotes,
-        progressMode: task.progressMode,
-        progress: task.progress,
-        status: TASK_STATUS.PENDING_APPROVAL,
-        deadline: task.deadline,
-        // Copy the source Plan/task default only at clone time; this remains
-        // an independent Task-level override afterwards.
-        allowAssignedMilestoneEdit: task.allowAssignedMilestoneEdit === true,
-        // WORKING-DAY DEADLINE SYSTEM: snapshot plan delivery duration
-        deliveryDuration: task.deliveryDuration || null,
-        planId: task._id,
-        // CLIENT ASSIGNMENT
-        clientId: clientId,
-        // PLAN FIELDS (COPIED)
-        quantity: task.quantity,
-        showQuantityToClient: task.showQuantityToClient,
-        showCreditsToClient: task.showCreditsToClient,
-        isListedInPlans: false, // NOT A PLAN
-        targetClients: null, // CLEAR TARGETING
-        featureImage: task.featureImage,
-        offerPrice: task.offerPrice,
-        originalPrice: task.originalPrice,
-        countdownEndDate: task.countdownEndDate,
-        // Cost breakdown snapshot (frozen at purchase time)
-        ...(task.costBreakdown ? { costBreakdown: task.costBreakdown } : {}),
-        ...(task.defaultCostBreakdown ? { defaultCostBreakdown: task.defaultCostBreakdown } : {}),
-        ...(task.defaultCommissionRoles?.length ? { defaultCommissionRoles: task.defaultCommissionRoles } : {}),
-        ...(task.commissionBaseAmount ? { commissionBaseAmount: task.commissionBaseAmount } : {}),
-      });
-
-      clonedTasks.push(newTask._id.toString());
+    if (orderItems.length === 0) {
+      return res.status(400).json({ error: 'This subscription has no tasks to deliver' });
     }
+
+    // Line prices keep each task's own creditCost; the bundle price stays
+    // authoritative for what is actually charged.
+    const nominalSubtotal = orderItems.reduce((sum, item) => sum + item.totalPrice, 0);
+    const subtotal = Math.max(nominalSubtotal, price);
+    const discount = subtotal - price;
+
+    // Deduct and create the pending order atomically. The balance predicate is
+    // part of the write, so a concurrent deduction cannot overdraw, and the
+    // partial unique index on subscriptionId stops a second pending order.
+    const session = await mongoose.startSession();
+    session.startTransaction();
+    let order;
+    try {
+      const balanceGuard = {};
+      if (subDeductBundle > 0) balanceGuard.subscriptionCredits = { $gte: subDeductBundle };
+      if (walletDeductBundle > 0) balanceGuard.walletCredits = { $gte: walletDeductBundle };
+
+      const incUpdateBundle = {};
+      if (subDeductBundle > 0) incUpdateBundle.subscriptionCredits = -subDeductBundle;
+      if (walletDeductBundle > 0) incUpdateBundle.walletCredits = -walletDeductBundle;
+
+      const walletUpdate = await Wallet.findOneAndUpdate(
+        { _id: wallet._id, ...balanceGuard },
+        { $inc: incUpdateBundle },
+        { new: true, session }
+      );
+
+      if (!walletUpdate) {
+        const conflict = new Error('Your credit balance changed while placing this order. Please review your bundle and try again.');
+        conflict.status = 409;
+        throw conflict;
+      }
+
+      const orderDocs = await Order.create([{
+        clientId,
+        items: orderItems,
+        subtotal,
+        discount,
+        totalAmount: price,
+        subscriptionCreditsUsed: subDeductBundle,
+        walletCreditsUsed: walletDeductBundle,
+        paymentMethod: 'WALLET',
+        paymentStatus: PAYMENT_STATUS.PAID,
+        orderStatus: ORDER_STATUS.PENDING_APPROVAL,
+        subscriptionId: subscription._id,
+      }], { session });
+
+      order = orderDocs[0];
+
+      const transactionDocs = await WalletTransaction.create([{
+        walletId: wallet._id,
+        type: 'ORDER_PAYMENT',
+        amount: -price,
+        description: `Order Payment: ${order.orderId} (${subscription.title})`,
+        referenceId: order._id,
+      }], { session });
+
+      order.transactionId = transactionDocs[0]._id;
+      await order.save({ session });
+
+      await session.commitTransaction();
+    } catch (txError) {
+      await session.abortTransaction();
+      if (txError && txError.code === 11000) {
+        return res.status(409).json({ error: 'A subscription order for this bundle is already awaiting approval' });
+      }
+      throw txError;
+    } finally {
+      session.endSession();
+    }
+
+    // Notify the main admin: the bundle is now an order awaiting approval,
+    // exactly like a cart order. Push only - only a UPI attempt needs an email.
+    try {
+      const { mainAdminIdentifier } = require('../config');
+      const adminUser = await User.findOne({ identifier: mainAdminIdentifier }).exec();
+      if (adminUser) {
+        const clientUser = await User.findById(clientId).select('identifier profile.name').lean().exec();
+        const clientLabel = clientUser?.profile?.name || clientUser?.identifier || req.user.identifier;
+        await createNotification({
+          recipientId: adminUser._id,
+          type: NOTIFICATION_TYPES.NEW_ORDER,
+          title: 'New Plan Order Awaiting Approval',
+          message: `${clientLabel} placed wallet order ${order.orderId} for ${subscription.title} (${price} credits: ${subDeductBundle} subscription + ${walletDeductBundle} wallet). Credits are deducted now; tasks are created only after approval.`,
+          relatedEntity: { entityType: ENTITY_TYPES.ORDER, entityId: order._id },
+          notifyByPush: true,
+          pushUrl: `/wallet?tab=planRequests&orderId=${order._id}`,
+        });
+      }
+    } catch (notifErr) {
+      console.error('Failed to notify admin of subscription order:', notifErr.message);
+    }
+
+    const updatedWallet = await Wallet.findOne({ clientId }).exec();
 
     return res.status(201).json({
       success: true,
+      order: {
+        id: order._id.toString(),
+        orderId: order.orderId,
+        status: order.orderStatus,
+        totalAmount: order.totalAmount,
+        createdAt: order.createdAt,
+      },
       subscription: {
         id: subscription._id.toString(),
         title: subscription.title,
       },
-      tasksCreated: clonedTasks.length,
-      walletBalance: (wallet.walletCredits || 0) + (wallet.subscriptionCredits || 0),
+      tasksCreated: 0,
+      walletBalance: (updatedWallet?.walletCredits || 0) + (updatedWallet?.subscriptionCredits || 0),
+      message: 'Order placed successfully. Awaiting admin approval.',
     });
   } catch (err) {
     console.error('Subscription purchase error:', err);
-    return res.status(500).json({ error: 'Failed to purchase subscription' });
+    return res.status(err.status || 500).json({ error: err.message || 'Failed to purchase subscription' });
   }
 });
 

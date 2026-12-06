@@ -35,15 +35,22 @@ const Subscriptions = () => {
     try {
       const response = await api.post(`/client/subscriptions/${subId}/purchase`);
 
-      // Success toast
-      setToast({ type: 'success', message: 'Subscription purchased successfully!' });
+      // A bundle purchase now becomes an order awaiting admin approval. No task
+      // exists until the admin approves it, so the client is sent to Orders.
+      const orderNumber = response.data?.order?.orderId;
+      setToast({
+        type: 'success',
+        message: orderNumber
+          ? `Order ${orderNumber} placed. Awaiting admin approval.`
+          : 'Order placed. Awaiting admin approval.',
+      });
       
       // Auto-dismiss toast
-      setTimeout(() => setToast(null), 2000);
+      setTimeout(() => setToast(null), 3000);
 
-      // Redirect to tasks after 1 second
+      // Redirect to orders after 1 second
       setTimeout(() => {
-        navigate('/tasks');
+        navigate('/orders');
       }, 1000);
     } catch (err) {
       console.error('Purchase error:', err.response?.data || err.message);

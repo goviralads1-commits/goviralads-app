@@ -125,6 +125,13 @@ async function createNotification(notificationData) {
     pushUrl,
     customEmailSubject,
     customEmailBody,
+    // Email-only options: never persisted on the Notification document.
+    // `emailData` carries structured order/plan/payment values for the
+    // template and `emailIdempotencyKey` lets the provider deduplicate a
+    // retried send. Recipient resolution stays exactly as it is for every
+    // other notification: the recipient account's own address.
+    emailData,
+    emailIdempotencyKey,
     ...notifData
   } = notificationData;
   
@@ -138,7 +145,13 @@ async function createNotification(notificationData) {
   if (notifyByEmail && notifData.recipientId) {
     console.log(`[NOTIF EMAIL] Email trigger requested for ${notifData.type} to recipient ${notifData.recipientId}`);
     // Pass custom email overrides through to the email handler
-    triggerNotificationEmail({ ...notifData, customEmailSubject, customEmailBody }).catch(err => {
+    triggerNotificationEmail({
+      ...notifData,
+      customEmailSubject,
+      customEmailBody,
+      emailData,
+      emailIdempotencyKey,
+    }).catch(err => {
       console.error('[NOTIF EMAIL] Error sending email (non-fatal):', err.message);
     });
   } else if (notifyByEmail && !notifData.recipientId) {
@@ -181,16 +194,21 @@ async function triggerNotificationEmail(notifData) {
     
     // Fetch recipient email
     const user = await User.findById(notifData.recipientId).select('email identifier').exec();
-    if (!user) {
-      console.log('[NOTIF EMAIL] User not found:', notifData.recipientId);
-      return;
-    }
-    
-    const recipientEmail = user.email || user.identifier;
-    console.log('[NOTIF EMAIL] Recipient email resolved:', recipientEmail);
-    
+
+    // Unchanged recipient resolution, shared by every notification (including
+    // the working admin flows): the recipient account's email, else its
+    // identifier. No separate admin address is introduced here.
+    const recipientEmail = user ? (user.email || user.identifier) : null;
+
+    console.log('[NOTIF EMAIL] Recipient email resolved:', recipientEmail || '(none)');
+
     if (!emailService.isValidEmail(recipientEmail)) {
-      console.log('[NOTIF EMAIL] Invalid recipient email:', recipientEmail);
+      console.error('[NOTIF EMAIL] SKIPPED - no deliverable recipient', {
+        type: notifData.type,
+        recipientId: String(notifData.recipientId),
+        userFound: !!user,
+        resolvedValue: recipientEmail || null,
+      });
       return;
     }
     
@@ -198,6 +216,14 @@ async function triggerNotificationEmail(notifData) {
     const dashboardUrl = process.env.CLIENT_URL || 'https://goviralads.com';
     const adminDashboardUrl = process.env.ADMIN_URL || 'https://admin.goviralads.com';
     const type = notifData.type || 'GENERAL';
+
+    // Structured template data (order/plan/payment details) and the provider
+    // idempotency key. `deliveryResult` is only set where a template surfaces
+    // the provider's response, so delivery is never assumed from a call alone.
+    const emailData = notifData.emailData || {};
+    const emailIdempotencyKey = notifData.emailIdempotencyKey || null;
+    const sendOptions = emailIdempotencyKey ? { idempotencyKey: emailIdempotencyKey } : undefined;
+    let deliveryResult = null;
     
     // Use specific templates for known types
     if (type === NOTIFICATION_TYPES.RECHARGE_REQUEST_SUBMITTED) {
@@ -265,45 +291,130 @@ async function triggerNotificationEmail(notifData) {
         `
       });
     } else if (type === NOTIFICATION_TYPES.RECHARGE_APPROVED || type === NOTIFICATION_TYPES.RECHARGE_REJECTED) {
-      await emailService.sendWalletUpdate(recipientEmail, {
+      deliveryResult = await emailService.sendWalletUpdate(recipientEmail, {
         amount: type === NOTIFICATION_TYPES.RECHARGE_APPROVED ? '+' : '-',
         description: notifData.message || notifData.title,
         newBalance: 'Check dashboard',
         dashboardUrl
       });
     } else if (type === NOTIFICATION_TYPES.TASK_APPROVED || type === NOTIFICATION_TYPES.TASK_CREATED) {
-      await emailService.sendNewTask(recipientEmail, {
+      deliveryResult = await emailService.sendNewTask(recipientEmail, {
         taskTitle: notifData.title,
         description: notifData.message,
         taskUrl: dashboardUrl + '/tasks'
       });
     } else if (type === NOTIFICATION_TYPES.NEW_NOTICE) {
-      await emailService.sendNewNotice(recipientEmail, {
+      deliveryResult = await emailService.sendNewNotice(recipientEmail, {
         type: 'UPDATE',
         title: notifData.title,
         content: notifData.message,
         dashboardUrl
       });
+    } else if (type === NOTIFICATION_TYPES.NEW_ORDER) {
+      // Admin email for a recorded UPI plan-order payment attempt. The in-app
+      // notification and the push are created by createNotification; this email
+      // is the durable record that links straight to the exact queue entry.
+      // The caller supplies an idempotency key, so a retried event is accepted
+      // by the provider once.
+      const adminOrderUrl = emailData.adminOrderUrl
+        || (emailData.orderId ? `/wallet?tab=planRequests&orderId=${emailData.orderId}` : '/wallet?tab=planRequests');
+      const details = [
+        ['Client', emailData.clientName || ''],
+        ['Plan', emailData.planNames || ''],
+        ['Order ID', emailData.orderNumber || ''],
+        ['Amount', emailData.amount === undefined || emailData.amount === null ? '' : `₹${emailData.amount}`],
+        ['Payment reference', emailData.paymentReference || ''],
+        ['Attempted at', emailData.attemptedAt || ''],
+      ].filter(([, value]) => value !== '');
+
+      console.log('[NOTIF EMAIL] Sending NEW_ORDER email to admin:', recipientEmail);
+
+      deliveryResult = await emailService.send({
+        to: recipientEmail,
+        subject: `⚠️ UPI Plan Order needs verification${emailData.orderNumber ? ` – ${emailData.orderNumber}` : ''}`,
+        html: `
+          <!DOCTYPE html>
+          <html>
+          <head><meta charset="utf-8"><meta name="viewport" content="width=device-width"></head>
+          <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f8fafc; padding: 20px;">
+            <div style="max-width: 520px; margin: 0 auto; background: #fff; border-radius: 16px; overflow: hidden; box-shadow: 0 4px 20px rgba(0,0,0,0.08);">
+              <div style="background: linear-gradient(135deg, #f59e0b, #d97706); padding: 32px; text-align: center;">
+                <h1 style="color: #fff; margin: 0; font-size: 23px;">⚠️ UPI Plan Order</h1>
+                <p style="color: #fef3c7; margin: 8px 0 0; font-size: 13px;">Verification required before approval</p>
+              </div>
+              <div style="padding: 32px;">
+                <h2 style="color: #1e293b; font-size: 18px; margin: 0 0 16px;">New plan payment attempt recorded</h2>
+                <p style="color: #475569; font-size: 14px; line-height: 1.6; margin: 0 0 20px;">A client recorded a UPI plan payment attempt. No credits were deducted and no tasks exist yet. Verify the bank credit, then approve or reject the order.</p>
+                <div style="background: #f8fafc; border-radius: 12px; padding: 20px; margin: 0 0 24px;">
+                  ${details.map(([label, value]) => `<div style="display: flex; justify-content: space-between; gap: 16px; padding: 6px 0; font-size: 13px;"><span style="color: #94a3b8;">${label}</span><span style="color: #1e293b; font-weight: 600; text-align: right;">${escapeHtml(String(value))}</span></div>`).join('')}
+                </div>
+                <a href="${adminDashboardUrl}${adminOrderUrl}" style="display: inline-block; padding: 14px 32px; background: linear-gradient(135deg, #f59e0b, #d97706); color: #fff; text-decoration: none; border-radius: 12px; font-weight: 700; font-size: 14px;">
+                  Review Plan Request
+                </a>
+              </div>
+              <div style="padding: 16px 32px; background: #f8fafc; text-align: center;">
+                <p style="color: #94a3b8; font-size: 12px; margin: 0;">Go Viral Ads Admin</p>
+              </div>
+            </div>
+          </body>
+          </html>
+        `
+      }, sendOptions);
     } else if (type === NOTIFICATION_TYPES.ORDER_APPROVED || type === NOTIFICATION_TYPES.ORDER_REJECTED) {
-      // Order-specific email templates
+      // Order decision emails are payment-method aware. A wallet credit
+      // deduction is never described as a UPI payment, and a UPI rejection
+      // never claims a refund that was not actually issued.
       const isApproved = type === NOTIFICATION_TYPES.ORDER_APPROVED;
+      const isUpi = emailData.paymentMethod === 'UPI';
+      const orderNumber = emailData.orderNumber || '';
+      const planNames = emailData.planNames || '';
+      const hasAmount = emailData.amount !== undefined && emailData.amount !== null && emailData.amount !== '';
+      const amount = hasAmount ? Number(emailData.amount) : null;
+      const amountLabel = hasAmount ? (isUpi ? `₹${amount}` : `${amount} credits`) : '';
+      const subscriptionCredits = Number(emailData.subscriptionCredits) || 0;
+      const walletCredits = Number(emailData.walletCredits) || 0;
       const icon = isApproved ? '✅' : '❌';
-      const statusText = isApproved ? 'Approved' : 'Rejected';
       const gradient = isApproved ? '#22c55e, #16a34a' : '#ef4444, #dc2626';
       // Approval emails carry the exact generated task: the CTA opens that task
       // with its chat already open, where the client submits the content.
-      const taskUrl = isApproved ? notifData.taskUrl : null;
-      // Approval emails carry the same title as the in-app notification.
-      const emailTitle = taskUrl ? 'Your Plan is Approved – Content Required' : `Order ${statusText}`;
-      const bodyText = isApproved 
-        ? (taskUrl
-            ? 'Your plan purchase has been approved and your task is ready. Open your task to share the required links, instructions or files through the task chat.'
-            : 'Your order has been approved and work has started. You can track progress inside your dashboard.')
-        : 'Your order has been rejected. If applicable, your wallet has been refunded. Please check your dashboard for details.';
-      
-      console.log('[NOTIF EMAIL] Sending ORDER email:', { type, to: recipientEmail });
-      
-      await emailService.send({
+      const taskUrl = isApproved ? (emailData.taskUrl || notifData.taskUrl || null) : null;
+
+      const emailTitle = isApproved
+        ? (isUpi ? 'Payment Successfully Received' : 'Your Plan Has Been Approved')
+        : 'Order Rejected';
+      const headline = isApproved
+        ? (isUpi ? 'Your Plan Has Been Approved' : 'Credits Deducted Successfully')
+        : 'Order Rejected';
+
+      let bodyText;
+      if (isApproved && isUpi) {
+        bodyText = `Payment Successfully Received. Your Plan Has Been Approved${planNames ? `: ${planNames}` : ''}.${orderNumber ? ` Order ${orderNumber}.` : ''}${amountLabel ? ` Amount received: ${amountLabel}.` : ''}`;
+        if (taskUrl) bodyText += ' Open your task to share the required links, instructions or files through the task chat.';
+      } else if (isApproved) {
+        const deductedLabel = amountLabel ? `${amountLabel} have` : 'The required credits have';
+        const splitLabel = subscriptionCredits > 0 && walletCredits > 0
+          ? ` (${subscriptionCredits} subscription credits + ${walletCredits} wallet credits)`
+          : '';
+        bodyText = `Your Plan Has Been Approved${planNames ? `: ${planNames}` : ''}.${orderNumber ? ` Order ${orderNumber}.` : ''} ${deductedLabel} been deducted successfully from your wallet${splitLabel}. No UPI payment was involved.`;
+        if (taskUrl) bodyText += ' Open your task to share the required links, instructions or files through the task chat.';
+      } else if (isUpi) {
+        bodyText = `Your order${orderNumber ? ` ${orderNumber}` : ''}${planNames ? ` for ${planNames}` : ''} was rejected. No credits were deducted for this order, so no wallet refund applies. No refund has been issued automatically; if you believe a payment was debited from your bank account, please contact support.`;
+      } else {
+        bodyText = subscriptionCredits > 0 || walletCredits > 0
+          ? `Your order${orderNumber ? ` ${orderNumber}` : ''}${planNames ? ` for ${planNames}` : ''} was rejected. ${subscriptionCredits} subscription credits and ${walletCredits} wallet credits have been returned to their original sources.`
+          : `Your order${orderNumber ? ` ${orderNumber}` : ''}${planNames ? ` for ${planNames}` : ''} was rejected. ${amountLabel || 'The deducted credits'} have been returned to your wallet.`;
+      }
+
+      const details = [
+        ['Plan', planNames],
+        ['Order ID', orderNumber],
+        ['Amount', amountLabel],
+        ['Payment method', isUpi ? 'UPI (verified)' : 'Wallet credits'],
+      ].filter(([, value]) => value !== '');
+
+      console.log('[NOTIF EMAIL] Sending ORDER email:', { type, to: recipientEmail, paymentMethod: isUpi ? 'UPI' : 'WALLET' });
+
+      deliveryResult = await emailService.send({
         to: recipientEmail,
         subject: `${icon} ${emailTitle} - Go Viral Ads`,
         html: `
@@ -311,13 +422,16 @@ async function triggerNotificationEmail(notifData) {
           <html>
           <head><meta charset="utf-8"><meta name="viewport" content="width=device-width"></head>
           <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f8fafc; padding: 20px;">
-            <div style="max-width: 500px; margin: 0 auto; background: #fff; border-radius: 16px; overflow: hidden; box-shadow: 0 4px 20px rgba(0,0,0,0.08);">
+            <div style="max-width: 520px; margin: 0 auto; background: #fff; border-radius: 16px; overflow: hidden; box-shadow: 0 4px 20px rgba(0,0,0,0.08);">
               <div style="background: linear-gradient(135deg, ${gradient}); padding: 32px; text-align: center;">
                 <h1 style="color: #fff; margin: 0; font-size: 24px;">${emailTitle} ${icon}</h1>
               </div>
               <div style="padding: 32px;">
-                <h2 style="color: #1e293b; font-size: 18px; margin: 0 0 16px;">${isApproved && taskUrl ? 'Your Plan is Approved' : `Order ${statusText}`}</h2>
-                <p style="color: #475569; font-size: 14px; line-height: 1.6; margin: 0 0 24px;">${bodyText}</p>
+                <h2 style="color: #1e293b; font-size: 18px; margin: 0 0 16px;">${headline}</h2>
+                <p style="color: #475569; font-size: 14px; line-height: 1.6; margin: 0 0 20px;">${bodyText}</p>
+                ${details.length ? `<div style="background: #f8fafc; border-radius: 12px; padding: 20px; margin: 0 0 24px;">
+                  ${details.map(([label, value]) => `<div style="display: flex; justify-content: space-between; gap: 16px; padding: 6px 0; font-size: 13px;"><span style="color: #94a3b8;">${label}</span><span style="color: #1e293b; font-weight: 600; text-align: right;">${escapeHtml(String(value))}</span></div>`).join('')}
+                </div>` : ''}
                 <a href="${taskUrl ? `${dashboardUrl}${taskUrl}` : `${dashboardUrl}/orders`}" style="display: inline-block; padding: 14px 32px; background: ${isApproved ? '#22c55e' : '#6366f1'}; color: #fff; text-decoration: none; border-radius: 12px; font-weight: 600; font-size: 14px;">
                   ${taskUrl ? 'Open Task & Share Content' : 'View Orders'}
                 </a>
@@ -329,7 +443,7 @@ async function triggerNotificationEmail(notifData) {
           </body>
           </html>
         `
-      });
+      }, sendOptions);
     } else if (type === NOTIFICATION_TYPES.TASK_MESSAGE) {
       // Task discussion message email
       console.log('[NOTIF EMAIL] Sending TASK_MESSAGE email:', { to: recipientEmail, title: notifData.title });
@@ -413,7 +527,7 @@ async function triggerNotificationEmail(notifData) {
     } else if (type === NOTIFICATION_TYPES.SUBSCRIPTION_EXPIRING) {
       // Subscription expiry reminder email to client
       console.log('[NOTIF EMAIL] Sending SUBSCRIPTION_EXPIRING email to client:', recipientEmail);
-      await emailService.send(emailService.buildSubscriptionReminder(recipientEmail, notifData));
+      deliveryResult = await emailService.send(emailService.buildSubscriptionReminder(recipientEmail, notifData));
     } else if (type === NOTIFICATION_TYPES.NOTICE_RESPONSE) {
       // Admin email for client response
       console.log('[NOTIF EMAIL] Sending NOTICE_RESPONSE email to admin:', recipientEmail);
@@ -587,9 +701,27 @@ async function triggerNotificationEmail(notifData) {
       });
     }
     
-    console.log('[NOTIF EMAIL] Email sent successfully to:', recipientEmail);
+    // Delivery is only reported when the provider actually accepted the send.
+    // A missing result means this template does not surface one - it is never a
+    // claim that the email was delivered.
+    if (deliveryResult && deliveryResult.success === true) {
+      console.log('[NOTIF EMAIL] Accepted by provider', {
+        type,
+        to: recipientEmail,
+        messageId: deliveryResult.messageId || null,
+      });
+    } else if (deliveryResult) {
+      console.error('[NOTIF EMAIL] NOT DELIVERED', {
+        type,
+        to: recipientEmail,
+        reason: deliveryResult.reason || deliveryResult.error || 'unknown',
+        code: deliveryResult.code || null,
+      });
+    } else {
+      console.log('[NOTIF EMAIL] Provider result not surfaced by this template', { type, to: recipientEmail });
+    }
   } catch (err) {
-    console.error('[NOTIF EMAIL] Failed to send email:', err.message);
+    console.error('[NOTIF EMAIL] Failed to send email:', { type: notifData.type, message: err.message });
   }
 }
 

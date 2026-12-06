@@ -204,6 +204,14 @@ const orderSchema = new mongoose.Schema(
       ref: 'RechargeIntent',
       default: null,
     },
+    // Set only for orders created from a Subscription bundle. It is the
+    // idempotency anchor that keeps one bundle from producing two pending
+    // orders (see the partial unique index below).
+    subscriptionId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Subscription',
+      default: null,
+    },
     transactionId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'WalletTransaction',
@@ -290,6 +298,21 @@ orderSchema.index(
     name: 'order_intent_unique',
     unique: true,
     partialFilterExpression: { intentId: { $type: 'objectId' } },
+  }
+);
+// At most one PENDING_APPROVAL order per client per subscription bundle. The
+// predicate is part of the write, so two concurrent purchases cannot both
+// create an order (and therefore cannot both deduct credits). Only documents
+// that carry a subscriptionId participate, so plan/cart orders are unaffected.
+orderSchema.index(
+  { clientId: 1, subscriptionId: 1 },
+  {
+    name: 'order_pending_subscription_unique',
+    unique: true,
+    partialFilterExpression: {
+      subscriptionId: { $type: 'objectId' },
+      orderStatus: 'PENDING_APPROVAL',
+    },
   }
 );
 

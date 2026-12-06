@@ -164,6 +164,9 @@ function expiryFixture(failLedger = false) {
     '../models/Notification': { create: async (docs, options) => {
       assert.ok(options.session); state.notifications.push(...copy(docs));
     } },
+    // subscriptionExpiryService also delivers a push for a newly committed
+    // expiry. Delivery is out of scope here; the mock keeps the module isolated.
+    './pushNotificationService': { sendToUser: async () => {} },
   };
   return { state, now, mongoose, run: () => load('src/services/subscriptionExpiryService.js', mocks).expireSubscriptions(now) };
 }
@@ -255,6 +258,9 @@ function deliveryFixture() {
         return { success: true, messageId: 'fixture-message-id' };
       },
     },
+    // reminderDeliveryService optionally pushes a newly recorded reminder.
+    // Push transport is not part of these delivery assertions.
+    './pushNotificationService': { sendToUser: async () => {} },
   };
   const reload = () => load('src/services/reminderDeliveryService.js', mocks, { Date: Clock });
   const options = {
