@@ -267,8 +267,8 @@ const PlanDetail = () => {
   const orderedMedia = firstVideoIdx > 0
     ? [mediaArray[firstVideoIdx], ...mediaArray.slice(0, firstVideoIdx), ...mediaArray.slice(firstVideoIdx + 1)]
     : mediaArray;
-  // Poster/fallback image: the existing plan image (first image media, else featureImage)
-  const posterImage = (mediaArray.find(m => m?.type === 'image' && m?.url)?.url) || plan.featureImage || null;
+  // Poster/fallback image: the existing plan image (first image/GIF media, else featureImage)
+  const posterImage = (mediaArray.find(m => (m?.type === 'image' || m?.type === 'gif') && m?.url)?.url) || plan.featureImage || null;
   const currentMedia = orderedMedia[currentMediaIdx];
   const currentVideoFailed = currentMedia?.type === 'video' && failedVideoUrl && currentMedia.url === failedVideoUrl;
   const countdown = formatCountdown(plan.countdownEndDate);

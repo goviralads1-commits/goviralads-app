@@ -290,12 +290,12 @@ const taskSchema = new mongoose.Schema(
       type: Date,
       required: false,
     },
-    // MEDIA SYSTEM: Array of media items (1-4 items, any mix of image/video)
+    // MEDIA SYSTEM: Array of media items (1-4 items, any mix of image/video/gif)
     planMedia: {
       type: [{
         type: {
           type: String,
-          enum: ['image', 'video'],
+          enum: ['image', 'video', 'gif'],
           required: true,
         },
         url: {

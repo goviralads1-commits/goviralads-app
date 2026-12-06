@@ -296,6 +296,51 @@ const PlanDetail = () => {
     }
   };
 
+  // Handle animated GIF upload (dedicated endpoint, 10MB cap)
+  const handleGifUpload = async (index, file) => {
+    if (!file) return;
+
+    // Validate file type (server re-validates MIME + GIF magic bytes)
+    if (file.type !== 'image/gif') {
+      setToast({ type: 'error', message: 'Invalid file type. Only animated GIF files are allowed.' });
+      setTimeout(() => setToast(null), 3000);
+      return;
+    }
+
+    // Validate file size (10MB — matches server limit)
+    if (file.size > 10 * 1024 * 1024) {
+      setToast({ type: 'error', message: 'GIF too large. Maximum 10MB allowed.' });
+      setTimeout(() => setToast(null), 3000);
+      return;
+    }
+
+    try {
+      const formData = new FormData();
+      formData.append('gif', file);
+
+      // timeout: 0 — GIF uploads must not be cut by the default 30s axios timeout
+      const res = await api.post('/upload/plan-gif', formData, {
+        headers: { 'Content-Type': 'multipart/form-data' },
+        timeout: 0
+      });
+
+      if (res.data.url) {
+        const API_BASE_URL = import.meta.env.VITE_API_URL || 'https://api.goviralads.com';
+        const fullGifUrl = res.data.url.startsWith('http')
+          ? res.data.url
+          : `${API_BASE_URL}${res.data.url}`;
+
+        handleMediaChange(index, 'url', fullGifUrl);
+        setToast({ type: 'success', message: 'GIF uploaded successfully' });
+        setTimeout(() => setToast(null), 3000);
+      }
+    } catch (err) {
+      console.error('GIF upload error:', err);
+      setToast({ type: 'error', message: 'GIF upload failed: ' + (err.response?.data?.error || err.message) });
+      setTimeout(() => setToast(null), 3000);
+    }
+  };
+
   // Default Commission Roles handlers (legacy - read only)
   const addCommissionRole = () => {
     setDefaultCommissionRoles(prev => [...prev, { role: '', employeeId: '', percentage: 0 }]);
@@ -531,7 +576,7 @@ const PlanDetail = () => {
               </button>
             </div>
             <p style={{ fontSize: '11px', color: '#94a3b8', margin: '-8px 0 16px 0', lineHeight: 1.5 }}>
-              {PLAN_MEDIA_HINT} • Video: H.264 MP4 • 24–30 FPS • 60–90 sec • 15–30 MB • Max 50MB. Keep an image too — it's used as the video poster/fallback.
+              {PLAN_MEDIA_HINT} • Video: H.264 MP4 • 24–30 FPS • 60–90 sec • 15–30 MB • Max 50MB. GIF: animated, max 10MB. Keep an image too — it's used as the video poster/fallback.
             </p>
             
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(200px, 1fr))', gap: '16px' }}>
@@ -572,6 +617,7 @@ const PlanDetail = () => {
                     <select value={media.type} onChange={(e) => handleMediaChange(idx, 'type', e.target.value)} style={{ width: '100%', padding: '8px', fontSize: '13px', border: '1px solid #e2e8f0', borderRadius: '6px', marginBottom: '8px' }}>
                       <option value="image">Image</option>
                       <option value="video">Video</option>
+                      <option value="gif">GIF</option>
                     </select>
                     {media.type === 'image' ? (
                       <>
@@ -599,6 +645,34 @@ const PlanDetail = () => {
                         >
                           {media.url ? '🔄 Replace' : '📤 Upload Image'}
                         </label>
+                      </>
+                    ) : media.type === 'gif' ? (
+                      <>
+                        <input 
+                          type="file" 
+                          accept="image/gif" 
+                          onChange={(e) => { handleGifUpload(idx, e.target.files[0]); e.target.value = ''; }} 
+                          style={{ display: 'none' }} 
+                          id={`gif-upload-${idx}`}
+                        />
+                        <label 
+                          htmlFor={`gif-upload-${idx}`}
+                          style={{ 
+                            display: 'block', 
+                            width: '100%', 
+                            padding: '8px', 
+                            fontSize: '13px', 
+                            border: '1px solid #e2e8f0', 
+                            borderRadius: '6px', 
+                            textAlign: 'center', 
+                            backgroundColor: '#f8fafc', 
+                            cursor: 'pointer',
+                            marginBottom: '8px'
+                          }}
+                        >
+                          {media.url ? '🔄 Replace GIF' : '🎞️ Upload GIF (animated)'}
+                        </label>
+                        <input type="text" placeholder="...or paste GIF URL" value={media.url} onChange={(e) => handleMediaChange(idx, 'url', e.target.value)} style={{ width: '100%', padding: '8px', fontSize: '13px', border: '1px solid #e2e8f0', borderRadius: '6px', boxSizing: 'border-box' }} />
                       </>
                     ) : (
                       <>

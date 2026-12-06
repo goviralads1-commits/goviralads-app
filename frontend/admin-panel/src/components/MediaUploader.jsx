@@ -6,9 +6,9 @@ import MediaFrame, { planMediaFit, PLAN_MEDIA_HINT, PLAN_MEDIA_BACKGROUND } from
  * MediaUploader Component
  * 
  * A clean media uploader with:
- * - File upload for images (mobile gallery + desktop file picker)
- * - URL input for videos
- * - Image/Video preview
+ * - File upload for images and animated GIFs (mobile gallery + desktop file picker)
+ * - URL input for videos and GIFs
+ * - Image/Video/GIF preview
  * - Validation before adding
  */
 const MediaUploader = ({ 
@@ -26,9 +26,12 @@ const MediaUploader = ({
   const inputRef = useRef(null);
   const fileInputRef = useRef(null);
   const videoInputRef = useRef(null);
+  const gifInputRef = useRef(null);
 
-  // Detect if URL is video
+  // Detect media type from a URL (animated GIFs are their own type)
   const detectMediaType = (url) => {
+    if (/\.gif(\?.*)?$/i.test(url)) return 'gif';
+
     const videoPatterns = [
       /youtube\.com\/watch/i,
       /youtu\.be\//i,
@@ -70,8 +73,8 @@ const MediaUploader = ({
     const detectedType = detectMediaType(url);
     setMediaType(detectedType);
 
-    // For images, validate and show preview
-    if (detectedType === 'image' && url.match(/^https?:\/\//)) {
+    // For images and GIFs, validate and show preview
+    if ((detectedType === 'image' || detectedType === 'gif') && url.match(/^https?:\/\//)) {
       setIsValidating(true);
       const isValid = await validateImageUrl(url);
       setIsValidating(false);
@@ -116,6 +119,14 @@ const MediaUploader = ({
     setUrlInput('');
     setPreviewUrl('');
     setMediaType('image');
+    setError('');
+  };
+
+  // Switch add-mode without carrying a half-typed URL into the new mode
+  const switchMediaType = (nextType) => {
+    setMediaType(nextType);
+    setUrlInput('');
+    setPreviewUrl('');
     setError('');
   };
 
@@ -226,6 +237,52 @@ const MediaUploader = ({
     }
   };
 
+  // Handle animated GIF file upload (dedicated endpoint, 10MB cap)
+  const handleGifFileUpload = async (file) => {
+    if (!file) return;
+
+    // Validate file type (server re-validates MIME + GIF magic bytes)
+    if (file.type !== 'image/gif') {
+      setError('Invalid file type. Only animated GIF files are allowed.');
+      return;
+    }
+
+    // Validate file size (10MB — matches server limit)
+    if (file.size > 10 * 1024 * 1024) {
+      setError('GIF too large. Maximum 10MB allowed.');
+      return;
+    }
+
+    setUploading(true);
+    setError('');
+
+    try {
+      const formData = new FormData();
+      formData.append('gif', file);
+
+      // timeout: 0 — GIF uploads must not be cut by the default 30s axios timeout
+      const res = await api.post('/upload/plan-gif', formData, {
+        headers: { 'Content-Type': 'multipart/form-data' },
+        timeout: 0
+      });
+
+      if (res.data.url) {
+        const API_BASE_URL = import.meta.env.VITE_API_URL || 'https://api.goviralads.com';
+        const fullGifUrl = res.data.url.startsWith('http')
+          ? res.data.url
+          : `${API_BASE_URL}${res.data.url}`;
+
+        onChange([...media, { type: 'gif', url: fullGifUrl }]);
+        setMediaType('gif');
+      }
+    } catch (err) {
+      console.error('GIF upload error:', err);
+      setError('GIF upload failed: ' + (err.response?.data?.error || err.message));
+    } finally {
+      setUploading(false);
+    }
+  };
+
   // Get YouTube thumbnail
   const getYouTubeThumbnail = (url) => {
     const match = url.match(/(?:youtube\.com\/watch\?v=|youtu\.be\/)([^&]+)/);
@@ -233,6 +290,15 @@ const MediaUploader = ({
       return `https://img.youtube.com/vi/${match[1]}/mqdefault.jpg`;
     }
     return null;
+  };
+
+  const modeLinkStyle = {
+    fontSize: '12px',
+    color: '#6366f1',
+    background: 'none',
+    border: 'none',
+    cursor: 'pointer',
+    textDecoration: 'underline'
   };
 
   return (
@@ -255,7 +321,7 @@ const MediaUploader = ({
             }}>
               {/* Preview — one shared 16:9 frame, identical to the client Plan List/View */}
               <MediaFrame>
-                {item.type === 'image' ? (
+                {item.type === 'image' || item.type === 'gif' ? (
                   <img 
                     src={item.url} 
                     alt="" 
@@ -310,7 +376,7 @@ const MediaUploader = ({
                   fontSize: '10px',
                   fontWeight: '700',
                   color: '#fff',
-                  backgroundColor: item.type === 'video' ? '#7c3aed' : '#3b82f6',
+                  backgroundColor: item.type === 'video' ? '#7c3aed' : item.type === 'gif' ? '#0ea5e9' : '#3b82f6',
                   borderRadius: '4px',
                   textTransform: 'uppercase'
                 }}>
@@ -383,6 +449,19 @@ const MediaUploader = ({
             style={{ display: 'none' }}
           />
 
+          {/* Hidden file input for animated GIF upload */}
+          <input
+            type="file"
+            accept="image/gif"
+            ref={gifInputRef}
+            onChange={(e) => {
+              const file = e.target.files[0];
+              if (file) handleGifFileUpload(file);
+              e.target.value = ''; // Reset input
+            }}
+            style={{ display: 'none' }}
+          />
+
           {/* Image Upload Mode */}
           {mediaType === 'image' ? (
             <>
@@ -433,10 +512,10 @@ const MediaUploader = ({
           ) : (
             /* Video URL Mode */
             <>
-              {/* Upload video file (optional Plan explainer video) */}
+              {/* Upload video file or animated GIF */}
               <button
                 type="button"
-                onClick={() => videoInputRef.current?.click()}
+                onClick={() => (mediaType === 'gif' ? gifInputRef.current?.click() : videoInputRef.current?.click())}
                 disabled={uploading}
                 style={{
                   width: '100%',
@@ -458,14 +537,20 @@ const MediaUploader = ({
                 }}
               >
                 {uploading ? (
-                  <span style={{ animation: 'pulse 1s infinite' }}>Uploading video...</span>
+                  <span style={{ animation: 'pulse 1s infinite' }}>{mediaType === 'gif' ? 'Uploading GIF...' : 'Uploading video...'}</span>
                 ) : (
                   <>
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                      <polygon points="23 7 16 12 23 17 23 7" strokeLinecap="round" strokeLinejoin="round" />
-                      <rect x="1" y="5" width="15" height="14" rx="2" strokeLinecap="round" strokeLinejoin="round" />
-                    </svg>
-                    <span>Upload Plan Video (MP4/WebM)</span>
+                    {mediaType === 'gif' ? (
+                      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                        <path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4M17 8l-5-5-5 5M12 3v12" strokeLinecap="round" strokeLinejoin="round" />
+                      </svg>
+                    ) : (
+                      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                        <polygon points="23 7 16 12 23 17 23 7" strokeLinecap="round" strokeLinejoin="round" />
+                        <rect x="1" y="5" width="15" height="14" rx="2" strokeLinecap="round" strokeLinejoin="round" />
+                      </svg>
+                    )}
+                    <span>{mediaType === 'gif' ? 'Upload Animated GIF (max 10MB)' : 'Upload Plan Video (MP4/WebM)'}</span>
                   </>
                 )}
               </button>
@@ -476,7 +561,9 @@ const MediaUploader = ({
                 textAlign: 'center',
                 lineHeight: 1.5
               }}>
-                {PLAN_MEDIA_HINT} • H.264 MP4 • 24–30 FPS • 60–90 sec • ~3–4 Mbps (15–30 MB) • Max 50MB
+                {mediaType === 'gif'
+                  ? `Animated GIF • Max 10MB • ${PLAN_MEDIA_HINT}`
+                  : `${PLAN_MEDIA_HINT} • H.264 MP4 • 24–30 FPS • 60–90 sec • ~3–4 Mbps (15–30 MB) • Max 50MB`}
               </p>
 
               <div style={{ marginBottom: '12px' }}>
@@ -486,7 +573,7 @@ const MediaUploader = ({
                   value={urlInput}
                   onChange={handleUrlChange}
                   onPaste={handlePaste}
-                  placeholder="Paste video URL here..."
+                  placeholder={mediaType === 'gif' ? 'Paste GIF URL here...' : 'Paste video URL here...'}
                   style={{
                     width: '100%',
                     padding: '12px 16px',
@@ -515,7 +602,7 @@ const MediaUploader = ({
                     <div style={{ textAlign: 'center', padding: '20px', color: '#64748b' }}>
                       <span style={{ animation: 'pulse 1s infinite' }}>Validating image...</span>
                     </div>
-                  ) : mediaType === 'image' ? (
+                  ) : mediaType === 'image' || mediaType === 'gif' ? (
                     <MediaFrame style={{ borderRadius: '8px' }}>
                       <img src={previewUrl} alt="Preview" style={planMediaFit} />
                     </MediaFrame>
@@ -580,6 +667,7 @@ const MediaUploader = ({
                   >
                     <option value="image">🖼️ Image</option>
                     <option value="video">🎬 Video</option>
+                    <option value="gif">🎞️ GIF</option>
                   </select>
                 )}
                 
@@ -602,7 +690,7 @@ const MediaUploader = ({
                     transition: 'all 0.2s'
                   }}
                 >
-                  + Add Video
+                  + Add {mediaType === 'gif' ? 'GIF' : 'Video'}
                 </button>
               </div>
 
@@ -613,48 +701,41 @@ const MediaUploader = ({
                 margin: '10px 0 0 0',
                 textAlign: 'center'
               }}>
-                {media.length}/{maxItems} items • Supports YouTube, Vimeo, MP4
+                {media.length}/{maxItems} items • {mediaType === 'gif' ? 'Animated GIF autoplays and loops in the client Plans marketplace' : 'Supports YouTube, Vimeo, MP4, animated GIF'}
               </p>
             </>
           )}
 
-          {/* Type Selector (only show when in image mode for switching to video) */}
-          {mediaType === 'image' && allowVideo && (
-            <div style={{ marginTop: '12px', textAlign: 'center' }}>
-              <button
-                type="button"
-                onClick={() => setMediaType('video')}
-                style={{
-                  fontSize: '12px',
-                  color: '#6366f1',
-                  background: 'none',
-                  border: 'none',
-                  cursor: 'pointer',
-                  textDecoration: 'underline'
-                }}
-              >
-                or add video URL instead
-              </button>
-            </div>
-          )}
-
-          {/* Type Selector (only show when in video mode for switching to image) */}
-          {mediaType === 'video' && allowVideo && (
-            <div style={{ marginTop: '12px', textAlign: 'center' }}>
-              <button
-                type="button"
-                onClick={() => setMediaType('image')}
-                style={{
-                  fontSize: '12px',
-                  color: '#6366f1',
-                  background: 'none',
-                  border: 'none',
-                  cursor: 'pointer',
-                  textDecoration: 'underline'
-                }}
-              >
-                or upload image instead
-              </button>
+          {/* Mode switcher: image upload / video URL / animated GIF */}
+          {allowVideo && (
+            <div style={{ marginTop: '12px', textAlign: 'center', display: 'flex', gap: '14px', justifyContent: 'center', flexWrap: 'wrap' }}>
+              {mediaType !== 'image' && (
+                <button
+                  type="button"
+                  onClick={() => switchMediaType('image')}
+                  style={modeLinkStyle}
+                >
+                  or upload image instead
+                </button>
+              )}
+              {mediaType !== 'video' && (
+                <button
+                  type="button"
+                  onClick={() => switchMediaType('video')}
+                  style={modeLinkStyle}
+                >
+                  or add video URL instead
+                </button>
+              )}
+              {mediaType !== 'gif' && (
+                <button
+                  type="button"
+                  onClick={() => switchMediaType('gif')}
+                  style={modeLinkStyle}
+                >
+                  or upload GIF instead
+                </button>
+              )}
             </div>
           )}
         </div>

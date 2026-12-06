@@ -245,6 +245,58 @@ app.post('/upload/plan-video', authenticateJWT, requireAdmin, (req, res, next) =
   }
 });
 
+// ============== PLAN GIF UPLOAD ENDPOINT ==============
+// Animated GIFs for the Plans gallery. Reuses the same Cloudinary image
+// infrastructure as plan images, with a dedicated 10MB cap because animated
+// GIFs are much heavier than still images. Cloudinary stores the original
+// bytes and returns a plain secure_url (no transformations), so the animation
+// is preserved. Admin-only; the MIME whitelist is enforced by multer and the
+// buffer's magic bytes are checked again, so a renamed non-GIF file cannot be
+// accepted just by declaring image/gif.
+const planGifUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024 }, // 10MB hard cap
+  fileFilter: (req, file, cb) => {
+    if (file.mimetype === 'image/gif') cb(null, true);
+    else cb(new Error('Invalid file type. Only animated GIF files are allowed.'));
+  }
+});
+
+const isGifBuffer = (buffer) => {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 6) return false;
+  const signature = buffer.subarray(0, 6).toString('latin1');
+  return signature === 'GIF87a' || signature === 'GIF89a';
+};
+
+app.post('/upload/plan-gif', authenticateJWT, requireAdmin, (req, res, next) => {
+  // Intercept multer errors per-route (size/type) so clients get a clean JSON error
+  planGifUpload.single('gif')(req, res, (err) => {
+    if (err) {
+      const message = err.code === 'LIMIT_FILE_SIZE'
+        ? 'GIF too large. Maximum 10MB allowed.'
+        : (err.message || 'GIF upload rejected');
+      return res.status(400).json({ error: message });
+    }
+    next();
+  });
+}, async (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ error: 'No file uploaded' });
+    }
+
+    if (!isGifBuffer(req.file.buffer)) {
+      return res.status(400).json({ error: 'Invalid file. The uploaded file is not a real GIF.' });
+    }
+
+    const url = await uploadBufferToCloudinary(req.file.buffer, 'goviralads/plan-gifs');
+    return res.status(200).json({ url });
+  } catch (err) {
+    console.error('[PLAN GIF UPLOAD] Error:', err.message);
+    return res.status(500).json({ error: err.message || 'Upload failed' });
+  }
+});
+
 // ============== BRAND LOGO UPLOAD ENDPOINT (Admin only) ==============
 // Powers the login-page logo setting in Admin Profile. Accepts animated GIF as
 // well as the existing static formats, so an admin can brand the login screen
