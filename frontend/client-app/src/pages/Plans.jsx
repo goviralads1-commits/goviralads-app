@@ -974,12 +974,12 @@ const Plans = () => {
                           className="plan-add-btn"
                           style={{
                             width: '100%', padding: '10px 8px', 
-                            background: 'linear-gradient(135deg, #22c55e 0%, #16a34a 100%)', 
+                            background: 'linear-gradient(135deg, #7c3aed 0%, #6d28d9 100%)', 
                             color: '#fff',
                             fontSize: '12px', fontWeight: '600', borderRadius: '10px', border: 'none',
                             cursor: 'pointer',
                             display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '4px',
-                            boxShadow: '0 4px 12px rgba(34, 197, 94, 0.3)',
+                            boxShadow: '0 4px 12px rgba(124, 58, 237, 0.3)',
                             transition: 'all 0.2s', whiteSpace: 'nowrap'
                           }}
                         >

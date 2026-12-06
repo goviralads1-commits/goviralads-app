@@ -628,13 +628,13 @@ const Header = ({ title }) => {
                 style={{
                   display: 'flex', alignItems: 'center', gap: '10px',
                   padding: '8px 12px', borderRadius: '12px',
-                  backgroundColor: showProfileMenu ? '#f0fdf4' : '#f8fafc',
+                  backgroundColor: showProfileMenu ? '#f5f3ff' : '#f8fafc',
                   border: 'none', cursor: 'pointer', transition: 'all 0.2s'
                 }}
               >
                 <div style={{
                   width: '32px', height: '32px', borderRadius: '10px',
-                  background: 'linear-gradient(135deg, #22c55e 0%, #16a34a 100%)',
+                  background: 'linear-gradient(135deg, #7c3aed 0%, #6d28d9 100%)',
                   display: 'flex', alignItems: 'center', justifyContent: 'center'
                 }}>
                   <span style={{ color: '#fff', fontSize: '13px', fontWeight: '700' }}>
@@ -863,7 +863,7 @@ const Header = ({ title }) => {
                   style={{
                     width: '24px',
                     height: '24px',
-                    color: isActive ? '#22c55e' : '#9ca3af',
+                    color: isActive ? '#7c3aed' : '#9ca3af',
                     transition: 'color 0.15s ease'
                   }}
                   fill="none"
@@ -875,7 +875,7 @@ const Header = ({ title }) => {
                 <span style={{
                   fontSize: '11px',
                   fontWeight: '600',
-                  color: isActive ? '#22c55e' : '#6b7280',
+                  color: isActive ? '#7c3aed' : '#6b7280',
                   transition: 'color 0.15s ease'
                 }}>
                   {item.label}
