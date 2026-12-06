@@ -236,6 +236,9 @@ const Wallet = () => {
   // Plan Requests queue filter: archived records are hidden from the active
   // list but stay reachable here and through notification deep links.
   const [planView, setPlanView] = useState('active'); // 'active' | 'archived'
+  // Payment-type switch inside Plan Requests: Wallet and UPI requests are shown
+  // one category at a time instead of stacking both full lists.
+  const [planCategory, setPlanCategory] = useState('wallet'); // 'wallet' | 'upi'
   const [selectedClient, setSelectedClient] = useState(null);
   const [clientWallet, setClientWallet] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -318,17 +321,21 @@ const Wallet = () => {
     if (target && deepLinkViewRef.current !== highlightedOrderId) {
       deepLinkViewRef.current = highlightedOrderId;
       const targetView = target.archivedAt ? 'archived' : 'active';
-      if (planView !== targetView) {
-        setPlanView(targetView);
-        return;
-      }
+      // A deep-linked UPI order must select the UPI category, otherwise its card
+      // would not be rendered by the Wallet/UPI switch.
+      const targetCategory = String(target.paymentMethod || '').toUpperCase() === 'UPI' ? 'upi' : 'wallet';
+      const viewChanged = planView !== targetView;
+      const categoryChanged = planCategory !== targetCategory;
+      if (viewChanged) setPlanView(targetView);
+      if (categoryChanged) setPlanCategory(targetCategory);
+      if (viewChanged || categoryChanged) return;
     }
     if (scrolledOrderRef.current === highlightedOrderId) return;
     const card = document.getElementById(`plan-order-${highlightedOrderId}`);
     if (!card) return;
     scrolledOrderRef.current = highlightedOrderId;
     card.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  }, [highlightedOrderId, loading, walletTab, planOrders, planView]);
+  }, [highlightedOrderId, loading, walletTab, planOrders, planView, planCategory]);
 
   const fetchData = async () => {
     try {
@@ -653,10 +660,11 @@ const Wallet = () => {
   const activePlanOrders = planOrders.filter(order => !order.archivedAt);
   const archivedPlanOrders = planOrders.filter(order => !!order.archivedAt);
   const visiblePlanOrders = planView === 'archived' ? archivedPlanOrders : activePlanOrders;
-  // Payment types stay in their own columns: credits/wallet on the left, UPI on
-  // the right. An order is rendered in exactly one column.
+  // Payment types stay separate: an order belongs to exactly one category, and
+  // only the selected category is rendered.
   const walletPlanOrders = visiblePlanOrders.filter(order => String(order.paymentMethod || '').toUpperCase() !== 'UPI');
   const upiPlanOrders = visiblePlanOrders.filter(order => String(order.paymentMethod || '').toUpperCase() === 'UPI');
+  const selectedPlanOrders = planCategory === 'upi' ? upiPlanOrders : walletPlanOrders;
 
   if (loading) {
     return (
@@ -1167,36 +1175,54 @@ const Wallet = () => {
             </p>
           )}
 
-          {/* Wallet and UPI orders each keep their own column, with the same
-              pending/processed grouping, so the payment types never mix. */}
-          <div style={{
-            display: 'grid',
-            gridTemplateColumns: isMobile ? '1fr' : 'minmax(0, 1fr) minmax(0, 1fr)',
-            gap: '16px',
-            alignItems: 'start',
-            marginBottom: '24px'
-          }}>
+          {/* Wallet / UPI switch — one payment category at a time, so the two
+              complete request lists are never stacked vertically. */}
+          <div style={{display: 'inline-flex', gap: '4px', padding: '4px', backgroundColor: '#f1f5f9', borderRadius: '12px', marginBottom: '16px', flexWrap: 'wrap'}}>
+            <button
+              onClick={() => setPlanCategory('wallet')}
+              aria-pressed={planCategory === 'wallet'}
+              style={{
+                padding: '8px 16px',
+                fontSize: '13px',
+                fontWeight: '600',
+                borderRadius: '9px',
+                border: 'none',
+                cursor: 'pointer',
+                backgroundColor: planCategory === 'wallet' ? '#fff' : 'transparent',
+                color: planCategory === 'wallet' ? '#3730a3' : '#64748b',
+                boxShadow: planCategory === 'wallet' ? '0 1px 3px rgba(15,23,42,0.12)' : 'none'
+              }}
+            >
+              Wallet Requests ({walletPlanOrders.length})
+            </button>
+            <button
+              onClick={() => setPlanCategory('upi')}
+              aria-pressed={planCategory === 'upi'}
+              style={{
+                padding: '8px 16px',
+                fontSize: '13px',
+                fontWeight: '600',
+                borderRadius: '9px',
+                border: 'none',
+                cursor: 'pointer',
+                backgroundColor: planCategory === 'upi' ? '#fff' : 'transparent',
+                color: planCategory === 'upi' ? '#3730a3' : '#64748b',
+                boxShadow: planCategory === 'upi' ? '0 1px 3px rgba(15,23,42,0.12)' : 'none'
+              }}
+            >
+              UPI Requests ({upiPlanOrders.length})
+            </button>
+          </div>
+
+          <div style={{marginBottom: '24px'}}>
             <PlanOrderColumn
-              title="Credits / Wallet Orders"
-              subtitle="Paid from the client's credit balance"
-              accent="#4f46e5"
-              orders={walletPlanOrders}
-              emptyLabel={planView === 'archived' ? 'No archived wallet orders' : 'No wallet orders'}
-              highlightedOrderId={highlightedOrderId}
-              canManage={canArchiveOrders}
-              canOpenOrder={canReviewOrders}
-              loadingId={loadingId}
-              archived={planView === 'archived'}
-              onOpen={(order) => navigate(`/orders?orderId=${order.id}`)}
-              onArchive={(order) => setArchiveConfirm({ order })}
-              onRestore={handleRestoreOrder}
-            />
-            <PlanOrderColumn
-              title="UPI Orders"
-              subtitle="Direct UPI payments tracked against a reference"
-              accent="#7c3aed"
-              orders={upiPlanOrders}
-              emptyLabel={planView === 'archived' ? 'No archived UPI orders' : 'No UPI orders'}
+              title={planCategory === 'upi' ? 'UPI Orders' : 'Credits / Wallet Orders'}
+              subtitle={planCategory === 'upi' ? 'Direct UPI payments tracked against a reference' : "Paid from the client's credit balance"}
+              accent={planCategory === 'upi' ? '#7c3aed' : '#4f46e5'}
+              orders={selectedPlanOrders}
+              emptyLabel={planCategory === 'upi'
+                ? (planView === 'archived' ? 'No archived UPI orders' : 'No UPI orders')
+                : (planView === 'archived' ? 'No archived wallet orders' : 'No wallet orders')}
               highlightedOrderId={highlightedOrderId}
               canManage={canArchiveOrders}
               canOpenOrder={canReviewOrders}

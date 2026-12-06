@@ -374,60 +374,14 @@ const Dashboard = () => {
 
       <div style={{ maxWidth: '960px', margin: '0 auto', padding: '0 20px 100px' }}>
         
-        {/* HERO SECTION — Compact gradient card (no oversized hero) */}
+        {/* HERO SECTION — Compact gradient card (no oversized hero). The balance
+            is summarised in the compact Credits strip after the Workflow Timeline,
+            so the hero only carries the greeting. */}
         <div style={{ background: 'linear-gradient(135deg, #1e1b4b 0%, #312e81 50%, #4338ca 100%)', borderRadius: '20px', padding: '20px', marginTop: '20px', marginBottom: '24px', position: 'relative', overflow: 'hidden', boxShadow: '0 8px 24px rgba(49,46,129,0.18)' }}>
           <div style={{ position: 'absolute', top: '-40px', right: '-40px', width: '160px', height: '160px', borderRadius: '50%', background: 'rgba(99,102,241,0.2)' }} />
           <div style={{ position: 'absolute', bottom: '-20px', left: '-20px', width: '100px', height: '100px', borderRadius: '50%', background: 'rgba(139,92,246,0.15)' }} />
           <p style={{ fontSize: '12.5px', color: 'rgba(255,255,255,0.7)', margin: '0 0 2px 0', position: 'relative', zIndex: 1 }}>Welcome back,</p>
-          <h1 style={{ fontSize: '20px', fontWeight: '800', color: '#fff', margin: '0 0 12px 0', letterSpacing: '-0.3px', position: 'relative', zIndex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{getDisplayName()} 👋</h1>
-          
-          {/* Wallet Balance Card — the ONLY place credits are displayed on the dashboard.
-              Three distinct states: loading ('…'), genuine zero (0 credits), failed request (retry). */}
-          <div style={{ background: 'rgba(255,255,255,0.08)', backdropFilter: 'blur(8px)', borderRadius: '14px', padding: '12px 14px', border: '1px solid rgba(255,255,255,0.14)', position: 'relative', zIndex: 1 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
-              <div style={{ minWidth: 0 }}>
-                <p style={{ fontSize: '10.5px', color: 'rgba(255,255,255,0.6)', margin: '0 0 2px 0', fontWeight: '600', textTransform: 'uppercase', letterSpacing: '0.5px' }}>Available Credits</p>
-                {walletError ? (
-                  <p style={{ fontSize: '13px', fontWeight: '600', color: 'rgba(255,255,255,0.85)', margin: 0 }}>Couldn't load your credits</p>
-                ) : (
-                  <p style={{ fontSize: 'clamp(22px, 5vw, 26px)', fontWeight: '800', color: '#fff', margin: 0, letterSpacing: '-0.5px', lineHeight: 1.1 }}>
-                    {walletData ? (walletData.balance ?? ((walletData.walletCredits || 0) + (walletData.subscriptionCredits || 0))).toLocaleString() : '…'} <span style={{fontSize: '13px', opacity: 0.7}}>credits</span>
-                  </p>
-                )}
-                {walletError && (
-                  <p style={{ fontSize: '11px', color: 'rgba(255,255,255,0.6)', margin: '3px 0 0 0' }}>{isAuthenticated() ? 'Check your connection and try again.' : 'Sign in to see your balance.'}</p>
-                )}
-              </div>
-              {walletError ? (
-                <button onClick={retryWallet} className="gva-hero-cta" style={{ padding: '9px 14px', background: '#fff', border: 'none', borderRadius: '10px', color: '#312e81', fontSize: '12px', fontWeight: '700', cursor: 'pointer', whiteSpace: 'nowrap', flexShrink: 0, boxShadow: '0 2px 8px rgba(15,23,42,0.16)' }}>
-                  {isAuthenticated() ? '↻ Retry' : 'Open Wallet'}
-                </button>
-              ) : (
-                <button onClick={() => navigate('/wallet')} className="gva-hero-cta" style={{ padding: '9px 14px', background: '#fff', border: '1px solid #fff', borderRadius: '10px', color: '#312e81', fontSize: '12px', fontWeight: '700', cursor: 'pointer', whiteSpace: 'nowrap', flexShrink: 0, boxShadow: '0 2px 8px rgba(15,23,42,0.16)' }}>
-                  Recharge Credits
-                </button>
-              )}
-            </div>
-            {!walletError && walletData && (walletData.subscriptionCredits > 0 || walletData.walletCredits > 0) && (
-              <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginTop: '10px', paddingTop: '9px', borderTop: '1px solid rgba(255,255,255,0.1)', flexWrap: 'wrap' }}>
-                {walletData.subscriptionCredits > 0 && (
-                  <span style={{ fontSize: '12px', color: 'rgba(255,255,255,0.75)' }}>
-                    <span style={{ color: 'rgba(255,255,255,0.5)' }}>Plan </span>
-                    <span style={{ fontWeight: '700', color: '#a5b4fc' }}>{walletData.subscriptionCredits.toLocaleString()}</span>
-                  </span>
-                )}
-                <span style={{ fontSize: '12px', color: 'rgba(255,255,255,0.75)' }}>
-                  <span style={{ color: 'rgba(255,255,255,0.5)' }}>Wallet </span>
-                  <span style={{ fontWeight: '700', color: '#86efac' }}>{(walletData.walletCredits || 0).toLocaleString()}</span>
-                </span>
-                {walletData.subscriptionExpiresAt && (
-                  <span style={{ fontSize: '11px', color: 'rgba(255,255,255,0.55)', marginLeft: 'auto' }}>
-                    Plan valid until {new Date(walletData.subscriptionExpiresAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}
-                  </span>
-                )}
-              </div>
-            )}
-          </div>
+          <h1 style={{ fontSize: '20px', fontWeight: '800', color: '#fff', margin: 0, letterSpacing: '-0.3px', position: 'relative', zIndex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{getDisplayName()} 👋</h1>
         </div>
 
         {/* OLD STATS STRIP REMOVED (presentation only): its Total/Active/Done/Pending numbers are
@@ -448,6 +402,48 @@ const Dashboard = () => {
             client's own (server uses req.user.id; no clientId from the frontend is
             ever trusted). Hidden for guests. */}
         {isAuthenticated() && <WorkflowTimeline />}
+
+        {/* COMPACT CREDITS SUMMARY — a small reference only. The full balance,
+            credit split and history stay in the Credits tab, which keeps the
+            Workflow Timeline the primary focus of the Office page. */}
+        <div style={{ marginBottom: '24px', backgroundColor: '#fff', borderRadius: '14px', border: '1px solid #e2e8f0', boxShadow: '0 1px 2px rgba(15,23,42,0.04)', padding: '10px 14px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
+            <div style={{ width: '30px', height: '30px', borderRadius: '9px', background: 'linear-gradient(135deg, #6366f1, #8b5cf6)', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+              <span style={{ fontSize: '14px' }}>💳</span>
+            </div>
+            <div style={{ minWidth: 0 }}>
+              <p style={{ fontSize: '10.5px', color: '#64748b', margin: 0, fontWeight: '600', textTransform: 'uppercase', letterSpacing: '0.4px' }}>Available Credits</p>
+              {walletError ? (
+                <p style={{ fontSize: '13px', fontWeight: '600', color: '#b91c1c', margin: 0 }}>Couldn't load your credits</p>
+              ) : (
+                <p style={{ fontSize: '18px', fontWeight: '800', color: '#0f172a', margin: 0, letterSpacing: '-0.3px', lineHeight: 1.2 }}>
+                  {walletData ? (walletData.balance ?? ((walletData.walletCredits || 0) + (walletData.subscriptionCredits || 0))).toLocaleString() : '…'} <span style={{ fontSize: '11px', fontWeight: '600', color: '#64748b' }}>credits</span>
+                </p>
+              )}
+              {!walletError && walletData && (walletData.subscriptionCredits > 0 || walletData.walletCredits > 0) && (
+                <p style={{ fontSize: '11px', color: '#64748b', margin: '1px 0 0 0' }}>
+                  {walletData.subscriptionCredits > 0 && (
+                    <>Plan <span style={{ fontWeight: '700', color: '#4f46e5' }}>{walletData.subscriptionCredits.toLocaleString()}</span>{' · '}</>
+                  )}
+                  Wallet <span style={{ fontWeight: '700', color: '#15803d' }}>{(walletData.walletCredits || 0).toLocaleString()}</span>
+                  {walletData.subscriptionExpiresAt && ` · valid until ${new Date(walletData.subscriptionExpiresAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}`}
+                </p>
+              )}
+              {walletError && (
+                <p style={{ fontSize: '11px', color: '#94a3b8', margin: '1px 0 0 0' }}>{isAuthenticated() ? 'Check your connection and try again.' : 'Sign in to see your balance.'}</p>
+              )}
+            </div>
+          </div>
+          {walletError ? (
+            <button onClick={retryWallet} style={{ padding: '7px 12px', background: '#eef2ff', border: '1px solid #e0e7ff', borderRadius: '9px', color: '#3730a3', fontSize: '11.5px', fontWeight: '700', cursor: 'pointer', whiteSpace: 'nowrap', flexShrink: 0 }}>
+              {isAuthenticated() ? '↻ Retry' : 'Open Wallet'}
+            </button>
+          ) : (
+            <button onClick={() => navigate('/wallet')} style={{ padding: '7px 12px', background: '#eef2ff', border: '1px solid #e0e7ff', borderRadius: '9px', color: '#3730a3', fontSize: '11.5px', fontWeight: '700', cursor: 'pointer', whiteSpace: 'nowrap', flexShrink: 0 }}>
+              Recharge Credits
+            </button>
+          )}
+        </div>
 
         {/* COMMISSION GENERATED — the existing Earnings strip, repositioned to its place in the
             approved sequence (after work metrics, before the banner). Same real client data from

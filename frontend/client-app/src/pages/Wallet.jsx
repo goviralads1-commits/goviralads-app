@@ -1267,7 +1267,7 @@ const Wallet = () => {
               borderRadius: '12px'
             }}
           >
-            Credit Transactions
+            Transactions
           </button>
           <button
             onClick={() => setActiveTab('recharge')}
