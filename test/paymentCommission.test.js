@@ -186,16 +186,18 @@ function buildTaskService({ assignmentsByClient = {} } = {}) {
 }
 
 // purchaseTaskFromTemplate with an in-memory wallet, so the credit pool that
-// actually pays for a plan is observable through the created task.
+// actually pays for a plan is observable through the created task. Task ids are
+// module-scoped so every purchase is unique: the ledger dedupes on
+// sourceTaskId per user, exactly like the real partial unique index.
+let TASK_PURCHASE_SEQ = 0;
 function buildTaskPurchaseHarness({ wallet, template }) {
   const createdTasks = [];
   const transactions = [];
   const walletState = { ...wallet };
-  let taskSeq = 0;
 
   const Task = {
     async create(data) {
-      const row = { _id: `task-${++taskSeq}`, ...data };
+      const row = { _id: `task-${++TASK_PURCHASE_SEQ}`, ...data };
       createdTasks.push(row);
       return row;
     },
@@ -643,7 +645,7 @@ test('wallet-credit and subscription-credit plan purchases are both created as C
     },
   ];
 
-  for (const pool of pools) {
+  for (const [idx, pool] of pools.entries()) {
     const { service: taskService, createdTasks, walletState } = buildTaskPurchaseHarness({
       wallet: pool.wallet,
       template,
@@ -656,13 +658,10 @@ test('wallet-credit and subscription-credit plan purchases are both created as C
       assert.equal(walletState[field], expected, pool.label);
     }
 
-    // Buying the plan with credits settles nothing by itself.
+    // Buying the plan with credits settles nothing by itself. Each completed
+    // plan adds two rows (80% + 20%), so only prior iterations may be present.
     assert.equal(task.commissionEarned || null, null, pool.label);
-    assert.equal(
-      harness.ledgerEntries.filter((e) => e.sourceTaskId === task._id).length,
-      0,
-      pool.label,
-    );
+    assert.equal(harness.ledgerEntries.length, idx * 2, pool.label);
 
     // Completing the purchased plan settles the SEPARATE plan commission on
     // the credits actually consumed by that plan's task.
@@ -975,7 +974,7 @@ test('re-approving the same payment never duplicates commission', async () => {
 
   assert.equal(first.distributed, true);
   assert.equal(second.distributed, false);
-  assert.deepEqual(second.entries, []);
+  assert.equal(second.entries.length, 0);
   assert.equal(harness.ledgerEntries.length, 1);
   assert.equal(harness.commissionLogs.length, 1);
 });
