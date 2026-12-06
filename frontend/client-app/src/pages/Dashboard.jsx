@@ -404,7 +404,7 @@ const Dashboard = () => {
                 </button>
               ) : (
                 <button onClick={() => navigate('/wallet')} className="gva-hero-cta" style={{ padding: '9px 14px', background: '#fff', border: '1px solid #fff', borderRadius: '10px', color: '#312e81', fontSize: '12px', fontWeight: '700', cursor: 'pointer', whiteSpace: 'nowrap', flexShrink: 0, boxShadow: '0 2px 8px rgba(15,23,42,0.16)' }}>
-                  Request Wallet Recharge
+                  Recharge Credits
                 </button>
               )}
             </div>
