@@ -30,6 +30,8 @@ const { requireClient } = require('../middleware/authorization');
 const DeviceToken = require('../models/DeviceToken');
 const Notification = require('../models/Notification');
 const CommissionLog = require('../models/CommissionLog');
+const { Employee } = require('../models/Employee');
+const { ClientEmployeeAssignment } = require('../models/ClientEmployeeAssignment');
 const pushNotificationService = require('../services/pushNotificationService');
 const EarningsLedger = require('../models/EarningsLedger');
 const EarningsConfig = require('../models/EarningsConfig');
@@ -6191,9 +6193,11 @@ router.get('/my-commissions', async (req, res) => {
       return res.status(400).json({ error: 'Invalid client selection' });
     }
 
-    // Commission users can only select clients whose tasks explicitly assign them.
-    // Both assignment forms remain supported; task ownership alone never grants
-    // access to another client's commission history.
+    // Commission users can only select clients they are actually assigned to:
+    //   * the existing task assignment forms, or
+    //   * the client-level team assignment that drives payment commission
+    //     (ClientEmployeeAssignment -> linked Employee user).
+    // Either way only their OWN commission rows are ever returned.
     const assignedTaskFilter = {
       isListedInPlans: { $ne: true },
       clientId: { $ne: null },
@@ -6206,8 +6210,18 @@ router.get('/my-commissions', async (req, res) => {
     let authorizedClients = [];
     let selectedTaskIds = null;
     if (hasClientFilter || includeClients === 'true') {
-      const authorizedClientIds = await Task.distinct('clientId', assignedTaskFilter);
-      const authorizedClientIdSet = new Set(authorizedClientIds.map((id) => id.toString()));
+      const taskClientIds = await Task.distinct('clientId', assignedTaskFilter);
+      const assignedEmployee = await Employee.findOne({ userId: clientId }).select('_id').lean();
+      const teamClientIds = assignedEmployee
+        ? await ClientEmployeeAssignment.distinct('clientId', {
+            employeeId: assignedEmployee._id,
+            status: 'ACTIVE',
+          })
+        : [];
+      const authorizedClientIds = [...new Set(
+        [...taskClientIds, ...teamClientIds].map((id) => id.toString())
+      )];
+      const authorizedClientIdSet = new Set(authorizedClientIds);
 
       if (hasClientFilter) {
         if (!authorizedClientIdSet.has(requestedClientId)) {
@@ -6232,7 +6246,14 @@ router.get('/my-commissions', async (req, res) => {
 
     // Build filter: always scoped to current user only
     const filter = { userId: clientId };
-    if (selectedTaskIds !== null) filter.taskId = { $in: selectedTaskIds };
+    if (selectedTaskIds !== null) {
+      // Task commissions for this client PLUS payment commissions linked to this
+      // client (a payment commission has no task).
+      filter.$or = [
+        { taskId: { $in: selectedTaskIds } },
+        { clientId: new mongoose.Types.ObjectId(requestedClientId) },
+      ];
+    }
     if (startDate || endDate) {
       filter.createdAt = {};
       if (startDate) filter.createdAt.$gte = new Date(startDate);
@@ -6254,8 +6275,11 @@ router.get('/my-commissions', async (req, res) => {
     const ledgerMatch = hasClientFilter
       ? {
           userId: new mongoose.Types.ObjectId(clientId),
-          sourceTaskId: { $in: selectedTaskIds },
           type: { $in: ['COMMISSION_EARNED', 'COMMISSION_REVERSED'] },
+          $or: [
+            { sourceTaskId: { $in: selectedTaskIds } },
+            { sourceClientId: new mongoose.Types.ObjectId(requestedClientId) },
+          ],
         }
       : { userId: new mongoose.Types.ObjectId(clientId) };
     const [ledgerAgg] = await EarningsLedger.aggregate([
@@ -6270,11 +6294,17 @@ router.get('/my-commissions', async (req, res) => {
       success: true,
       logs: logs.map(l => ({
         id: l._id.toString(),
-        taskId: l.taskId?.toString(),
+        taskId: l.taskId?.toString() || null,
         taskTitle: l.taskTitle,
         amount: l.amount,
         commissionType: l.commissionType,
         commissionValue: l.commissionValue,
+        // Payment commission linkage (null/empty for task commission).
+        clientId: l.clientId?.toString() || null,
+        sourcePaymentType: l.sourcePaymentType || null,
+        sourcePaymentId: l.sourcePaymentId?.toString() || null,
+        sourceLabel: l.sourceLabel || null,
+        baseAmount: l.baseAmount ?? null,
         createdAt: l.createdAt,
       })),
       overallTotal,
@@ -6327,6 +6357,10 @@ router.get('/earnings-balance', async (req, res) => {
         amount: e.amount,
         sourceTaskId: e.sourceTaskId?._id?.toString() || null,
         taskTitle: e.sourceTaskId?.title || null,
+        sourcePaymentType: e.sourcePaymentType || null,
+        sourcePaymentId: e.sourcePaymentId?.toString() || null,
+        sourceClientId: e.sourceClientId?.toString() || null,
+        sourceLabel: e.sourceLabel || null,
         note: e.note,
         createdAt: e.createdAt,
       })),

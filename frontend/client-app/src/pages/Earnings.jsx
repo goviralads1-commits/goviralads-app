@@ -52,12 +52,12 @@ const Earnings = () => {
         <div style={{ background: 'linear-gradient(135deg, #ecfdf5 0%, #f0fdf4 100%)', borderRadius: '16px', padding: '20px', border: '1px solid #bbf7d0', marginBottom: '20px' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
             <div>
-              <p style={{ fontSize: '13px', color: '#15803d', margin: '0 0 4px 0', fontWeight: '600' }}>{selectedClientId ? 'Client Task Commission' : 'Total Earned'}</p>
+              <p style={{ fontSize: '13px', color: '#15803d', margin: '0 0 4px 0', fontWeight: '600' }}>{selectedClientId ? 'Client Commission' : 'Total Earned'}</p>
               <p style={{ fontSize: '28px', fontWeight: '800', color: '#166534', margin: 0 }}>{overallTotal.toLocaleString()} credits</p>
             </div>
             <div style={{ textAlign: 'right' }}>
               <p style={{ fontSize: '24px', margin: '0 0 4px 0' }}>💰</p>
-              <p style={{ fontSize: '12px', color: '#16a34a', margin: 0, fontWeight: '600' }}>{overallTaskCount} tasks</p>
+              <p style={{ fontSize: '12px', color: '#16a34a', margin: 0, fontWeight: '600' }}>{overallTaskCount} entries</p>
             </div>
           </div>
         </div>

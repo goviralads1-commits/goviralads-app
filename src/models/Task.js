@@ -204,6 +204,22 @@ const taskSchema = new mongoose.Schema(
       default: null,
       min: 0,
     },
+    // COMMISSION SOURCE:
+    //   PLAN    -> existing plan-level commission settles on task completion
+    //              (the default for tasks that predate this field and for
+    //              admin-created tasks that consume no credits).
+    //   PAYMENT -> the money behind this task was already commissioned at the
+    //              verified payment (direct UPI plan order), so plan-level
+    //              settlement is suppressed to avoid a second commission for
+    //              the same financial payment.
+    //   CREDITS -> purchased with wallet/subscription credits. Those credits
+    //              were already commissioned when the client recharged them,
+    //              so spending them must not earn a second commission.
+    commissionSource: {
+      type: String,
+      enum: ['PLAN', 'PAYMENT', 'CREDITS'],
+      default: 'PLAN',
+    },
     // DEDUCTION MODE CONTROL
     deductionMode: {
       type: String,

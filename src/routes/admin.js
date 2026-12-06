@@ -50,7 +50,16 @@ const { orderContentFiles } = require('../utils/orderContent');
 // COMMISSION WRITER: shared transactional CommissionLog + EarningsLedger
 // creator (moved verbatim from this file into the service; also used by the
 // client-side auto-completion settlement).
-const { createCommissionWithLedger } = require('../services/commissionService');
+const { createCommissionWithLedger, isPlanCommissionEligible } = require('../services/commissionService');
+// PAYMENT COMMISSION: client-level commission on verified money received
+// (approved credits recharge / approved direct UPI plan payment). Reuses the
+// existing client assignment resolver, ledger writer and earnings display.
+const {
+  distributePaymentCommission,
+  resolveApprovedRechargeCommission,
+  resolveApprovedCreditPlanCommission,
+  resolveApprovedUpiOrderCommission,
+} = require('../services/paymentCommissionService');
 
 const router = express.Router();
 
@@ -471,6 +480,21 @@ router.post('/recharge-requests/:id/approve', async (req, res) => {
     });
     console.log('Step 5: Transaction created:', transaction._id.toString());
 
+    // --- PAYMENT COMMISSION (client-level) ---
+    // Trigger: THIS approved recharge request, i.e. the moment the bank receipt
+    // was verified. The base is the INR amount paid, never the credits granted.
+    // Non-blocking: a commission failure must never undo a verified payment,
+    // and the writer is idempotent so a retry cannot duplicate it.
+    try {
+      const commissionSource = resolveApprovedRechargeCommission(updatedRequest);
+      if (commissionSource) {
+        const result = await distributePaymentCommission({ ...commissionSource, createdByAdminId: adminId });
+        console.log('[PAYMENT-COMMISSION] Recharge:', result.reason || `${result.entries.length} entries on \u20b9${result.base}`);
+      }
+    } catch (commissionErr) {
+      console.error('[PAYMENT-COMMISSION] Recharge approval failed (non-blocking):', commissionErr.message);
+    }
+
     console.log('=== APPROVE COMPLETE ===');
 
     // --- Billing Hook - Create Invoice for Recharge ---
@@ -872,6 +896,20 @@ router.post('/subscription-requests/:id/approve', async (req, res) => {
       return res.status(500).json({ error: 'Failed to approve subscription request', details: txErr.message });
     }
     await session.endSession();
+
+    // --- PAYMENT COMMISSION (client-level) ---
+    // Trigger: THIS approved credit plan purchase, i.e. the moment the payment
+    // was verified. finalPrice is the money actually paid; totalCredits may
+    // include bonus credits and is NEVER the commission base.
+    try {
+      const commissionSource = resolveApprovedCreditPlanCommission(updatedRequest);
+      if (commissionSource) {
+        const result = await distributePaymentCommission({ ...commissionSource, createdByAdminId: adminId });
+        console.log('[PAYMENT-COMMISSION] Credit plan:', result.reason || `${result.entries.length} entries on \u20b9${result.base}`);
+      }
+    } catch (commissionErr) {
+      console.error('[PAYMENT-COMMISSION] Credit plan approval failed (non-blocking):', commissionErr.message);
+    }
 
     console.log(`[SUB_REQ] Approved: ${updatedRequest.planName}, Credits: ${transaction.credits}, Invoice: ${invoice.invoiceNumber}`);
     console.log('=== SUBSCRIPTION APPROVE COMPLETE ===');
@@ -1614,6 +1652,10 @@ router.patch('/tasks/:taskId', async (req, res) => {
     delete updates._id;
     delete updates.clientId; // Client is fixed once assigned
     delete updates.assignedBy;
+    // INTERNAL: the commission source is fixed at creation (PLAN / PAYMENT /
+    // CREDITS). A generic edit must never re-enable plan commission on a
+    // credits-funded or already-commissioned purchase.
+    delete updates.commissionSource;
     
     const task = await Task.findById(taskId).exec();
     
@@ -1773,8 +1815,11 @@ router.patch('/tasks/:taskId', async (req, res) => {
       if (task.status !== 'CANCELLED' && task.status !== 'PENDING_APPROVAL' && task.status !== 'LISTED') {
         if (currentProgress >= 100 && task.status !== 'COMPLETED') {
           task.status = 'COMPLETED';
-          // COMMISSION CALCULATION: When auto-completed via progress
-          if (task.commissionEarned === null || task.commissionEarned === undefined) {
+          // COMMISSION CALCULATION: When auto-completed via progress.
+          // Only PLAN-sourced tasks may settle plan commission: direct UPI plan
+          // tasks were commissioned at the verified payment, and credits-funded
+          // tasks were commissioned when the client recharged those credits.
+          if (isPlanCommissionEligible(task) && (task.commissionEarned === null || task.commissionEarned === undefined)) {
             const validAssignedUsers = (task.assignedUsers || []).filter(u => u.userId && u.percentage > 0);
 
             if (validAssignedUsers.length > 0) {
@@ -2388,8 +2433,11 @@ router.patch('/tasks/:taskId/status', async (req, res) => {
     const newStatus = task.status;
     const crossedCompletion = (oldProgress < 100 && newProgress >= 100) || (oldStatus !== 'COMPLETED' && newStatus === 'COMPLETED');
     
-    // COMMISSION CALCULATION: When task is completed, calculate commission
-    if (crossedCompletion && (task.commissionEarned === null || task.commissionEarned === undefined)) {
+    // COMMISSION CALCULATION: When task is completed, calculate commission.
+    // Only PLAN-sourced tasks may settle plan commission: direct UPI plan tasks
+    // were commissioned at the verified payment, and credits-funded tasks were
+    // commissioned when the client recharged those credits.
+    if (crossedCompletion && isPlanCommissionEligible(task) && (task.commissionEarned === null || task.commissionEarned === undefined)) {
       const validAssignedUsers = (task.assignedUsers || []).filter(u => u.userId && u.percentage > 0);
 
       if (validAssignedUsers.length > 0) {
@@ -4290,6 +4338,16 @@ router.post('/orders/:orderId/approve', async (req, res) => {
     if (!commissionReviewed && (!reqAssignedUsers || !Array.isArray(reqAssignedUsers) || reqAssignedUsers.length === 0)) {
       orderTeamAssignedUsers = await getClientTeamAssignedUsers(order.clientId);
     }
+
+    // COMMISSION SOURCE for every task created by this approval:
+    //   UPI                -> PAYMENT (commissioned once at the verified payment)
+    //   wallet/sub credits -> CREDITS (commissioned once at recharge; spending
+    //                         them must not pay a second commission)
+    //   zero credits spent -> PLAN (legacy behaviour, no credits were used)
+    const orderCreditsSpent = (Number(order.walletCreditsUsed) || 0) + (Number(order.subscriptionCreditsUsed) || 0);
+    const orderCommissionSource = order.paymentMethod === 'UPI'
+      ? 'PAYMENT'
+      : (orderCreditsSpent > 0 ? 'CREDITS' : 'PLAN');
     
     for (const item of order.items) {
       // Create task(s) for this item based on quantity
@@ -4310,6 +4368,7 @@ router.post('/orders/:orderId/approve', async (req, res) => {
           allowAssignedMilestoneEdit: item.planSnapshot?.allowAssignedMilestoneEdit === true,
           isPurchased: true,
           orderId: order._id,
+          commissionSource: orderCommissionSource,
           categoryId: item.categoryId,
           customInputLabel: item.planSnapshot?.customInputLabel || '',
           clientInputs: item.inputs && item.inputs[i] ? [item.inputs[i]] : [],
@@ -4366,6 +4425,22 @@ router.post('/orders/:orderId/approve', async (req, res) => {
     await order.save({ session });
     
     await session.commitTransaction();
+
+    // --- PAYMENT COMMISSION (client-level) ---
+    // Trigger: THIS approved order, and only when the client actually paid by
+    // UPI (approving a UPI order is the bank-receipt verification). Wallet and
+    // subscription-credit orders deduct already-commissioned credits, so they
+    // earn nothing here AND their tasks are marked CREDITS so plan commission
+    // cannot settle either.
+    try {
+      const commissionSource = resolveApprovedUpiOrderCommission(order);
+      if (commissionSource) {
+        const result = await distributePaymentCommission({ ...commissionSource, createdByAdminId: adminId });
+        console.log('[PAYMENT-COMMISSION] UPI order:', result.reason || `${result.entries.length} entries on \u20b9${result.base}`);
+      }
+    } catch (commissionErr) {
+      console.error('[PAYMENT-COMMISSION] UPI order approval failed (non-blocking):', commissionErr.message);
+    }
 
     // PLAN INQUIRY LINK (Step 6): if this client had a pre-sales Plan Support
     // conversation about any purchased plan, cross-reference it to the resulting
@@ -8810,11 +8885,17 @@ router.get('/commissions', async (req, res) => {
         id: l._id.toString(),
         userId: l.userId?._id?.toString() || null,
         userIdentifier: l.userId?.identifier || 'Unknown',
-        taskId: l.taskId?.toString(),
+        taskId: l.taskId?.toString() || null,
         taskTitle: l.taskTitle,
         amount: l.amount,
         commissionType: l.commissionType,
         commissionValue: l.commissionValue,
+        // Payment commission linkage (null/empty for task commission).
+        clientId: l.clientId?.toString() || null,
+        sourcePaymentType: l.sourcePaymentType || null,
+        sourcePaymentId: l.sourcePaymentId?.toString() || null,
+        sourceLabel: l.sourceLabel || null,
+        baseAmount: l.baseAmount ?? null,
         createdAt: l.createdAt,
       })),
       userSummary,
@@ -9084,6 +9165,10 @@ router.get('/earnings/ledger', async (req, res) => {
         type: e.type,
         amount: e.amount,
         sourceTaskId: e.sourceTaskId?.toString() || null,
+        sourcePaymentType: e.sourcePaymentType || null,
+        sourcePaymentId: e.sourcePaymentId?.toString() || null,
+        sourceClientId: e.sourceClientId?.toString() || null,
+        sourceLabel: e.sourceLabel || null,
         note: e.note,
         createdByAdmin: e.createdByAdminId?.identifier || null,
         createdAt: e.createdAt,

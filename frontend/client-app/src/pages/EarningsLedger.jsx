@@ -238,9 +238,13 @@ const EarningsLedger = () => {
                 {entries.map((entry) => {
                   const color = typeColors[entry.type] || { bg: '#f1f5f9', text: '#475569' };
                   const isClickable = !!entry.sourceTaskId;
-                  const displayLabel = (entry.type === 'COMMISSION_EARNED' && entry.taskTitle)
-                    ? `Commission \u2014 ${entry.taskTitle}`
-                    : (typeLabels[entry.type] || entry.type);
+                  // Payment commission carries its own source label (e.g.
+                  // "Credits Recharge Commission"); task commission keeps the
+                  // existing "Commission — <task>" wording.
+                  const displayLabel = entry.sourceLabel
+                    || ((entry.type === 'COMMISSION_EARNED' && entry.taskTitle)
+                      ? `Commission \u2014 ${entry.taskTitle}`
+                      : (typeLabels[entry.type] || entry.type));
                   return (
                     <div
                       key={entry.id}

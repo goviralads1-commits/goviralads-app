@@ -461,8 +461,8 @@ const Dashboard = () => {
             </div>
           </div>
           <div style={{ textAlign: 'right', flexShrink: 0 }}>
-            <p style={{ fontSize: '11px', color: '#16a34a', margin: '0 0 2px 0', fontWeight: '600' }}>{commissionData.overallTaskCount} tasks</p>
-            <p style={{ fontSize: '12px', color: '#15803d', margin: 0, fontWeight: '700' }}>completed</p>
+            <p style={{ fontSize: '11px', color: '#16a34a', margin: '0 0 2px 0', fontWeight: '600' }}>{commissionData.overallTaskCount} entries</p>
+            <p style={{ fontSize: '12px', color: '#15803d', margin: 0, fontWeight: '700' }}>earned</p>
           </div>
         </div>
         )}

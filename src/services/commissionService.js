@@ -24,25 +24,96 @@ const EarningsLedger = require('../models/EarningsLedger');
 // ============================================================================
 
 // Helper: Create CommissionLog + EarningsLedger entry (transactional with fallback)
-async function createCommissionWithLedger({ userId, taskId, taskTitle, amount, commissionType, commissionValue }) {
+//
+// Task commission (the existing plan workflow) passes taskId; payment commission
+// passes a payment source instead. Both write the SAME two records through this
+// ONE function, so rounding, linkage and idempotency conventions never diverge.
+// Payment rows are idempotent per recipient + payment source, enforced by a
+// pre-check AND by partial unique indexes on both models (concurrent retries).
+function buildCommissionWriteContext({
+  userId,
+  taskId,
+  taskTitle,
+  amount,
+  commissionType,
+  commissionValue,
+  clientId = null,
+  sourcePaymentType = null,
+  sourcePaymentId = null,
+  sourceLabel = '',
+  baseAmount = null,
+  note = '',
+  createdByAdminId = null,
+}) {
+  const isPayment = Boolean(sourcePaymentId);
+  const label = sourceLabel || taskTitle || '';
+
+  const logFields = {
+    userId,
+    taskId: isPayment ? null : taskId,
+    taskTitle,
+    amount,
+    commissionType,
+    commissionValue,
+  };
+  const ledgerFields = {
+    userId,
+    type: 'COMMISSION_EARNED',
+    amount,
+  };
+
+  let ledgerMatch;
+  if (isPayment) {
+    logFields.clientId = clientId || null;
+    logFields.sourcePaymentType = sourcePaymentType;
+    logFields.sourcePaymentId = sourcePaymentId;
+    logFields.sourceLabel = label;
+    logFields.baseAmount = Number.isFinite(Number(baseAmount)) ? Number(baseAmount) : null;
+
+    ledgerFields.sourcePaymentType = sourcePaymentType;
+    ledgerFields.sourcePaymentId = sourcePaymentId;
+    ledgerFields.sourceClientId = clientId || null;
+    ledgerFields.sourceLabel = label;
+    ledgerFields.note = note || label;
+    if (createdByAdminId) ledgerFields.createdByAdminId = createdByAdminId;
+
+    ledgerMatch = { userId, sourcePaymentType, sourcePaymentId, type: 'COMMISSION_EARNED' };
+  } else {
+    ledgerFields.sourceTaskId = taskId;
+    ledgerMatch = { userId, sourceTaskId: taskId, type: 'COMMISSION_EARNED' };
+  }
+
+  return { isPayment, logFields, ledgerFields, ledgerMatch };
+}
+
+// Duplicate-key detection: another writer already recorded this commission
+// (concurrent approval / retry). Treated as success, never as a new write.
+function isDuplicateKeyError(err) {
+  return Boolean(err && (err.code === 11000 || err.code === 11001));
+}
+
+async function createCommissionWithLedger(params) {
+  const { isPayment, logFields, ledgerFields, ledgerMatch } = buildCommissionWriteContext(params);
+
+  // Fast idempotency gate for payment commission. Task commission keeps its
+  // existing order of operations (its task.commissionEarned guard lives in the
+  // callers), so existing behaviour is unchanged.
+  if (isPayment) {
+    const existingPaymentEntry = await EarningsLedger.findOne(ledgerMatch);
+    if (existingPaymentEntry) return null;
+  }
+
   try {
     const session = await mongoose.startSession();
     try {
       let commissionLog;
       await session.withTransaction(async () => {
-        [commissionLog] = await CommissionLog.create([{
-          userId, taskId, taskTitle, amount, commissionType, commissionValue,
-        }], { session });
+        [commissionLog] = await CommissionLog.create([logFields], { session });
         // Idempotency check: skip if ledger entry already exists for this user+task
-        const existingLedger = await EarningsLedger.findOne({
-          userId, sourceTaskId: taskId, type: 'COMMISSION_EARNED',
-        }).session(session);
+        const existingLedger = await EarningsLedger.findOne(ledgerMatch).session(session);
         if (!existingLedger) {
           await EarningsLedger.create([{
-            userId,
-            type: 'COMMISSION_EARNED',
-            amount,
-            sourceTaskId: taskId,
+            ...ledgerFields,
             sourceCommissionLogId: commissionLog._id,
           }], { session });
         }
@@ -52,21 +123,26 @@ async function createCommissionWithLedger({ userId, taskId, taskTitle, amount, c
       session.endSession();
     }
   } catch (txErr) {
+    // A concurrent writer won the unique-index race: the commission exists once.
+    if (isDuplicateKeyError(txErr)) {
+      return null;
+    }
     // Fallback: non-transactional (environment may not support replica set)
     console.warn('[EARNINGS-LEDGER] Transaction not supported \u2014 running in fallback mode (partial-financial-risk)');
-    const commissionLog = await CommissionLog.create({
-      userId, taskId, taskTitle, amount, commissionType, commissionValue,
+    if (isPayment) {
+      const existingPaymentEntry = await EarningsLedger.findOne(ledgerMatch);
+      if (existingPaymentEntry) return null;
+    }
+    const commissionLog = await CommissionLog.create(logFields).catch((createErr) => {
+      if (isDuplicateKeyError(createErr)) return null;
+      throw createErr;
     });
+    if (!commissionLog) return null;
     // Idempotency check in fallback
-    const existingLedger = await EarningsLedger.findOne({
-      userId, sourceTaskId: taskId, type: 'COMMISSION_EARNED',
-    });
+    const existingLedger = await EarningsLedger.findOne(ledgerMatch);
     if (!existingLedger) {
       await EarningsLedger.create({
-        userId,
-        type: 'COMMISSION_EARNED',
-        amount,
-        sourceTaskId: taskId,
+        ...ledgerFields,
         sourceCommissionLogId: commissionLog._id,
       });
     }
@@ -88,7 +164,20 @@ const uidOf = (u) => (u && u._id ? u._id : u);
 // settlement writer below and the read-only display preview
 // (projectUserCommission) consume this ONE calculation, so preview and
 // settlement amounts can never drift.
+//
+// Only a PLAN-sourced task may settle plan-level commission. Historical tasks
+// carry no explicit source (or the PLAN default) and keep the existing
+// behaviour. PAYMENT tasks were commissioned at the verified payment, and
+// CREDITS tasks were commissioned when the client recharged those credits —
+// settling either again would pay twice for the same money.
+function isPlanCommissionEligible(task) {
+  if (!task) return false;
+  return !task.commissionSource || task.commissionSource === 'PLAN';
+}
+
 function computeCommissionAmounts(task) {
+  if (!isPlanCommissionEligible(task)) return null;
+
   const validAssignedUsers = (task.assignedUsers || []).filter(u => u.userId && u.percentage > 0);
 
   if (validAssignedUsers.length > 0) {
@@ -214,4 +303,5 @@ module.exports = {
   createCommissionWithLedger,
   settleTaskCommissionOnCompletion,
   projectUserCommission,
+  isPlanCommissionEligible,
 };
