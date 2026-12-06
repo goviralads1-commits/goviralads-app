@@ -255,6 +255,25 @@ const orderSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
+
+    // Archive = hide from the Plan Requests queue only. These fields never take
+    // part in payment, approval, refund or task creation, and they are written
+    // by their own endpoints so an archive can never change an order status.
+    archivedAt: {
+      type: Date,
+      default: null,
+    },
+    archivedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+    },
+    archiveReason: {
+      type: String,
+      default: '',
+      trim: true,
+      maxlength: 300,
+    },
     
     // Task linkage (populated after approval)
     taskIds: {

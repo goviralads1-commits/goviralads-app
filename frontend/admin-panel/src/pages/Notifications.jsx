@@ -71,7 +71,7 @@ const Notifications = () => {
     const entityId = notification.relatedEntity?.entityId;
     
     if (entityType === 'ORDER' && entityId) {
-      // Plan payments are reviewed in Wallet -> Plan Requests; the order id keeps
+      // Plan payments are reviewed in Credits -> Plan Requests; the order id keeps
       // the matching card highlighted (never the recharge queue).
       navigate(`/wallet?tab=planRequests&orderId=${encodeURIComponent(entityId)}`);
     } else if (entityType === 'TASK' && entityId) {
@@ -89,7 +89,7 @@ const Notifications = () => {
     } else if (notification.type?.includes('TICKET')) {
       navigate(`/tickets`);
     } else if (entityType === 'RECHARGE_REQUEST' || notification.type?.includes('RECHARGE')) {
-      // Same destination as the header bell: Wallet Management -> Recharge Requests.
+      // Same destination as the header bell: Credits Management -> Recharge Requests.
       navigate(entityId
         ? `/wallet?tab=rechargeRequests&requestId=${encodeURIComponent(entityId)}`
         : '/wallet?tab=rechargeRequests');

@@ -34,7 +34,7 @@ const PLAN_ORDER_STATUS = {
 // One plan payment request (a plan Order). Wallet and UPI orders are the same
 // record type here, so they are told apart by the method badge, never by mixing
 // in recharge or subscription records.
-const PlanOrderCard = ({ order, highlighted, onOpen }) => {
+const PlanOrderCard = ({ order, highlighted, archived, canManage, canOpenOrder, busy, onOpen, onArchive, onRestore }) => {
   const method = String(order.paymentMethod || '').toUpperCase();
   const isUpi = method === 'UPI';
   const payment = PLAN_PAYMENT_STATUS[order.paymentStatus] || {
@@ -95,6 +95,12 @@ const PlanOrderCard = ({ order, highlighted, onOpen }) => {
         <p style={{fontSize: '11px', color: '#94a3b8', margin: 0}}>
           Order {order.orderId} · {new Date(order.createdAt).toLocaleString()}
         </p>
+        {archived && (
+          <p style={{fontSize: '11px', color: '#b45309', fontWeight: '600', margin: '6px 0 0 0'}}>
+            Archived {order.archivedAt ? new Date(order.archivedAt).toLocaleString() : ''}
+            {order.archivedByName ? ` by ${order.archivedByName}` : ''}
+          </p>
+        )}
       </div>
       <div style={{display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '8px', flexShrink: 0}}>
         <span style={{
@@ -110,22 +116,108 @@ const PlanOrderCard = ({ order, highlighted, onOpen }) => {
         <span style={{fontSize: '11px', fontWeight: '600', color: '#64748b'}}>
           {PLAN_ORDER_STATUS[order.orderStatus] || order.orderStatus}
         </span>
-        <button
-          onClick={onOpen}
-          style={{
-            padding: '8px 16px',
-            background: 'linear-gradient(135deg, #6366f1 0%, #4f46e5 100%)',
-            color: '#fff',
-            fontSize: '13px',
-            fontWeight: '600',
-            borderRadius: '10px',
-            border: 'none',
-            cursor: 'pointer'
-          }}
-        >
-          {isPending ? 'Review Payment' : 'View Order'}
-        </button>
+        {canOpenOrder && (
+          <button
+            onClick={onOpen}
+            style={{
+              padding: '8px 16px',
+              background: 'linear-gradient(135deg, #6366f1 0%, #4f46e5 100%)',
+              color: '#fff',
+              fontSize: '13px',
+              fontWeight: '600',
+              borderRadius: '10px',
+              border: 'none',
+              cursor: 'pointer'
+            }}
+          >
+            {isPending ? 'Review Payment' : 'View Order'}
+          </button>
+        )}
+        {canManage && (
+          <button
+            onClick={archived ? onRestore : onArchive}
+            disabled={busy}
+            style={{
+              padding: '6px 14px',
+              backgroundColor: 'transparent',
+              color: archived ? '#047857' : '#64748b',
+              fontSize: '12px',
+              fontWeight: '600',
+              borderRadius: '8px',
+              border: `1px solid ${archived ? '#a7f3d0' : '#e2e8f0'}`,
+              cursor: busy ? 'not-allowed' : 'pointer',
+              opacity: busy ? 0.6 : 1
+            }}
+          >
+            {busy ? 'Working…' : (archived ? 'Restore' : 'Archive')}
+          </button>
+        )}
       </div>
+    </div>
+  );
+};
+
+// One payment-type column of Plan Requests. Wallet and UPI orders are split
+// into two columns so the payment types are never mixed, while both keep the
+// same pending/processed grouping and the same card component.
+const PlanOrderColumn = ({ title, subtitle, accent, orders, emptyLabel, highlightedOrderId, canManage, canOpenOrder, loadingId, archived, onOpen, onArchive, onRestore }) => {
+  const pending = orders.filter(order => order.orderStatus === 'PENDING_APPROVAL');
+  const processed = orders.filter(order => order.orderStatus !== 'PENDING_APPROVAL');
+  const renderCard = (order) => (
+    <PlanOrderCard
+      key={order.id}
+      order={order}
+      archived={archived}
+      canManage={canManage}
+      canOpenOrder={canOpenOrder}
+      busy={loadingId === order.id}
+      highlighted={highlightedOrderId === order.id}
+      onOpen={() => onOpen(order)}
+      onArchive={() => onArchive(order)}
+      onRestore={() => onRestore(order)}
+    />
+  );
+
+  return (
+    <div style={{
+      display: 'flex',
+      flexDirection: 'column',
+      gap: '12px',
+      minWidth: 0,
+      padding: '16px',
+      borderRadius: '16px',
+      backgroundColor: '#f8fafc',
+      border: '1px solid #e2e8f0',
+      borderTop: `4px solid ${accent}`
+    }}>
+      <div>
+        <h3 style={{fontSize: '15px', fontWeight: '700', color: '#0f172a', margin: '0 0 2px 0'}}>{title}</h3>
+        <p style={{fontSize: '12px', color: '#64748b', margin: 0}}>{subtitle}</p>
+      </div>
+
+      {pending.length > 0 && (
+        <>
+          <h4 style={{fontSize: '12px', fontWeight: '700', color: '#b45309', textTransform: 'uppercase', letterSpacing: '0.04em', margin: '4px 0 0 0'}}>
+            Pending Payment / Approval ({pending.length})
+          </h4>
+          {pending.map(renderCard)}
+        </>
+      )}
+
+      {processed.length > 0 && (
+        <>
+          <h4 style={{fontSize: '12px', fontWeight: '700', color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.04em', margin: '8px 0 0 0'}}>
+            Processed ({processed.length})
+          </h4>
+          {processed.map(renderCard)}
+        </>
+      )}
+
+      {orders.length === 0 && (
+        <p style={{fontSize: '13px', color: '#94a3b8', textAlign: 'center', padding: '24px 0', margin: 0}}>
+          {emptyLabel}
+        </p>
+      )}
     </div>
   );
 };
@@ -138,6 +230,12 @@ const Wallet = () => {
   const [subscriptionRequests, setSubscriptionRequests] = useState([]);
   const [planOrders, setPlanOrders] = useState([]);
   const [canReviewOrders, setCanReviewOrders] = useState(false);
+  // Archive/restore access (main admin or a custom role with canViewWallet),
+  // separate from approval rights, which stay main-admin only.
+  const [canArchiveOrders, setCanArchiveOrders] = useState(false);
+  // Plan Requests queue filter: archived records are hidden from the active
+  // list but stay reachable here and through notification deep links.
+  const [planView, setPlanView] = useState('active'); // 'active' | 'archived'
   const [selectedClient, setSelectedClient] = useState(null);
   const [clientWallet, setClientWallet] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -151,6 +249,9 @@ const Wallet = () => {
   // Plan payment notifications deep-link with &orderId=<order _id>.
   const highlightedOrderId = searchParams.get('orderId');
   const scrolledOrderRef = useRef('');
+  // Set once per deep-linked order so the Archived/Active view is chosen from
+  // the order itself without overriding a later manual filter change.
+  const deepLinkViewRef = useRef('');
   
   // Mobile responsive
   const [isMobile, setIsMobile] = useState(window.innerWidth < 768);
@@ -208,15 +309,26 @@ const Wallet = () => {
     card.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }, [highlightedRequestId, loading, walletTab, rechargeRequests]);
 
-  // Same for a plan payment deep link (Wallet -> Plan Requests).
+  // Same for a plan payment deep link (Credits -> Plan Requests). A link to an
+  // archived order still resolves: the Archived view is selected first, then
+  // the exact card is highlighted.
   useEffect(() => {
     if (!highlightedOrderId || loading || walletTab !== 'planRequests') return;
+    const target = planOrders.find(order => order.id === highlightedOrderId);
+    if (target && deepLinkViewRef.current !== highlightedOrderId) {
+      deepLinkViewRef.current = highlightedOrderId;
+      const targetView = target.archivedAt ? 'archived' : 'active';
+      if (planView !== targetView) {
+        setPlanView(targetView);
+        return;
+      }
+    }
     if (scrolledOrderRef.current === highlightedOrderId) return;
     const card = document.getElementById(`plan-order-${highlightedOrderId}`);
     if (!card) return;
     scrolledOrderRef.current = highlightedOrderId;
     card.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  }, [highlightedOrderId, loading, walletTab, planOrders]);
+  }, [highlightedOrderId, loading, walletTab, planOrders, planView]);
 
   const fetchData = async () => {
     try {
@@ -233,6 +345,7 @@ const Wallet = () => {
       setSubscriptionRequests(subRequestsRes.data.requests || []);
       setPlanOrders(planOrdersRes.data.orders || []);
       setCanReviewOrders(planOrdersRes.data.canReviewOrders === true);
+      setCanArchiveOrders(planOrdersRes.data.canArchiveOrders === true);
     } catch (err) {
       console.error('Fetch error:', err);
       setError('Failed to load data');
@@ -265,6 +378,54 @@ const Wallet = () => {
       setSubscriptionRequests(response.data.requests || []);
     } catch (err) {
       console.error('Subscription requests error:', err);
+    }
+  };
+
+  const fetchPlanOrders = async () => {
+    try {
+      const response = await api.get('/admin/plan-orders');
+      setPlanOrders(response.data.orders || []);
+      setCanReviewOrders(response.data.canReviewOrders === true);
+      setCanArchiveOrders(response.data.canArchiveOrders === true);
+    } catch (err) {
+      console.error('Plan orders error:', err);
+    }
+  };
+
+  // Archive/restore write archive metadata only: the backend keeps the payment
+  // and order status untouched and rejects anyone but the main admin.
+  const handleArchiveOrder = async (order) => {
+    if (!order) return;
+    try {
+      setLoadingId(order.id);
+      await api.post(`/admin/orders/${order.id}/archive`);
+      setArchiveConfirm(null);
+      setToast({ type: 'success', message: `Archived ${order.orderId}. Payment and order status are unchanged.` });
+      setTimeout(() => setToast(null), 4000);
+      await fetchPlanOrders();
+    } catch (err) {
+      console.error('Archive order error:', err);
+      setToast({ type: 'error', message: err.response?.data?.error || 'Failed to archive request' });
+      setTimeout(() => setToast(null), 4000);
+    } finally {
+      setLoadingId(null);
+    }
+  };
+
+  const handleRestoreOrder = async (order) => {
+    if (!order) return;
+    try {
+      setLoadingId(order.id);
+      await api.post(`/admin/orders/${order.id}/restore`);
+      setToast({ type: 'success', message: `Restored ${order.orderId} to the active list.` });
+      setTimeout(() => setToast(null), 4000);
+      await fetchPlanOrders();
+    } catch (err) {
+      console.error('Restore order error:', err);
+      setToast({ type: 'error', message: err.response?.data?.error || 'Failed to restore request' });
+      setTimeout(() => setToast(null), 4000);
+    } finally {
+      setLoadingId(null);
     }
   };
 
@@ -355,6 +516,8 @@ const Wallet = () => {
 
   // Delete confirmation state
   const [deleteConfirm, setDeleteConfirm] = useState(null); // { id, type: 'recharge'|'subscription' }
+  // Archive confirmation state: { order } while the archive modal is open.
+  const [archiveConfirm, setArchiveConfirm] = useState(null);
 
   const handleDeleteRecharge = async (requestId) => {
     try {
@@ -482,9 +645,18 @@ const Wallet = () => {
   };
 
   // Badge: pending plan payments (UPI awaiting verification or wallet orders
-  // awaiting approval) plus pending subscription requests.
-  const pendingPlanOrderCount = planOrders.filter(order => order.orderStatus === 'PENDING_APPROVAL').length;
+  // awaiting approval) plus pending subscription requests. Archived requests
+  // are hidden from the queue, so they never contribute to the badge.
+  const pendingPlanOrderCount = planOrders.filter(order => !order.archivedAt && order.orderStatus === 'PENDING_APPROVAL').length;
   const pendingPlanRequestCount = pendingPlanOrderCount + subscriptionRequests.filter(r => r.status === 'PENDING').length;
+
+  const activePlanOrders = planOrders.filter(order => !order.archivedAt);
+  const archivedPlanOrders = planOrders.filter(order => !!order.archivedAt);
+  const visiblePlanOrders = planView === 'archived' ? archivedPlanOrders : activePlanOrders;
+  // Payment types stay in their own columns: credits/wallet on the left, UPI on
+  // the right. An order is rendered in exactly one column.
+  const walletPlanOrders = visiblePlanOrders.filter(order => String(order.paymentMethod || '').toUpperCase() !== 'UPI');
+  const upiPlanOrders = visiblePlanOrders.filter(order => String(order.paymentMethod || '').toUpperCase() === 'UPI');
 
   if (loading) {
     return (
@@ -536,7 +708,7 @@ const Wallet = () => {
       )())}
 
       <div style={{maxWidth: '1400px', margin: '0 auto', padding: '24px 20px'}}>
-        <h1 style={{fontSize: '28px', fontWeight: '700', color: '#0f172a', marginBottom: '24px'}}>Wallet Management</h1>
+        <h1 style={{fontSize: '28px', fontWeight: '700', color: '#0f172a', marginBottom: '24px'}}>Credits Management</h1>
         
         {/* Tab Switcher */}
         <div style={{display: 'flex', gap: '8px', marginBottom: '20px', flexWrap: 'wrap'}}>
@@ -554,7 +726,7 @@ const Wallet = () => {
               transition: 'all 0.2s'
             }}
           >
-            Client Wallets
+            Client Credits
           </button>
           <button
             onClick={() => selectTab('rechargeRequests')}
@@ -934,49 +1106,107 @@ const Wallet = () => {
         ) : (
         /* Plan Requests Tab */
         <div style={{backgroundColor: '#fff', borderRadius: '20px', padding: '24px', boxShadow: '0 1px 3px rgba(0,0,0,0.06)'}}>
-          <h2 style={{fontSize: '18px', fontWeight: '700', color: '#334155', marginBottom: '4px'}}>Plan Requests</h2>
-          <p style={{fontSize: '13px', color: '#64748b', margin: '0 0 20px 0'}}>
-            Plan payments only — wallet recharges stay in the Recharge Requests tab.
-          </p>
-
-          {planOrders.length > 0 && (
-            <div style={{marginBottom: '24px'}}>
-              <h3 style={{fontSize: '14px', fontWeight: '600', color: '#6366f1', textTransform: 'uppercase', letterSpacing: '0.05em', margin: '8px 0'}}>Plan Payments</h3>
-              <div style={{display: 'flex', flexDirection: 'column', gap: '12px'}}>
-                {planOrders.filter(order => order.orderStatus === 'PENDING_APPROVAL').length > 0 && (
-                  <>
-                    <h4 style={{fontSize: '13px', fontWeight: '600', color: '#f59e0b', margin: '8px 0 0 0'}}>Pending Payment / Approval</h4>
-                    {planOrders.filter(order => order.orderStatus === 'PENDING_APPROVAL').map(order => (
-                      <PlanOrderCard
-                        key={order.id}
-                        order={order}
-                        highlighted={highlightedOrderId === order.id}
-                        onOpen={() => navigate(`/orders?orderId=${order.id}`)}
-                      />
-                    ))}
-                  </>
-                )}
-                {planOrders.filter(order => order.orderStatus !== 'PENDING_APPROVAL').length > 0 && (
-                  <>
-                    <h4 style={{fontSize: '13px', fontWeight: '600', color: '#64748b', margin: '12px 0 0 0'}}>Processed Plan Payments</h4>
-                    {planOrders.filter(order => order.orderStatus !== 'PENDING_APPROVAL').map(order => (
-                      <PlanOrderCard
-                        key={order.id}
-                        order={order}
-                        highlighted={highlightedOrderId === order.id}
-                        onOpen={() => navigate(`/orders?orderId=${order.id}`)}
-                      />
-                    ))}
-                  </>
-                )}
-              </div>
-              {!canReviewOrders && (
-                <p style={{fontSize: '12px', color: '#94a3b8', margin: '8px 0 0 0'}}>
-                  Only the main admin can review plan payments.
-                </p>
-              )}
+          <div style={{display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'flex-start', gap: '12px', marginBottom: '16px'}}>
+            <div>
+              <h2 style={{fontSize: '18px', fontWeight: '700', color: '#334155', margin: '0 0 4px 0'}}>Plan Requests</h2>
+              <p style={{fontSize: '13px', color: '#64748b', margin: 0}}>
+                Plan payments only — wallet recharges stay in the Recharge Requests tab.
+              </p>
             </div>
+            <div style={{display: 'inline-flex', gap: '4px', padding: '4px', backgroundColor: '#f1f5f9', borderRadius: '12px'}}>
+              <button
+                onClick={() => setPlanView('active')}
+                style={{
+                  padding: '8px 16px',
+                  fontSize: '13px',
+                  fontWeight: '600',
+                  borderRadius: '9px',
+                  border: 'none',
+                  cursor: 'pointer',
+                  backgroundColor: planView === 'active' ? '#fff' : 'transparent',
+                  color: planView === 'active' ? '#3730a3' : '#64748b',
+                  boxShadow: planView === 'active' ? '0 1px 3px rgba(15,23,42,0.12)' : 'none'
+                }}
+              >
+                Active ({activePlanOrders.length})
+              </button>
+              <button
+                onClick={() => setPlanView('archived')}
+                style={{
+                  padding: '8px 16px',
+                  fontSize: '13px',
+                  fontWeight: '600',
+                  borderRadius: '9px',
+                  border: 'none',
+                  cursor: 'pointer',
+                  backgroundColor: planView === 'archived' ? '#fff' : 'transparent',
+                  color: planView === 'archived' ? '#3730a3' : '#64748b',
+                  boxShadow: planView === 'archived' ? '0 1px 3px rgba(15,23,42,0.12)' : 'none'
+                }}
+              >
+                Archived ({archivedPlanOrders.length})
+              </button>
+            </div>
+          </div>
+
+          {planView === 'archived' && (
+            <p style={{fontSize: '12px', color: '#92400e', backgroundColor: '#fffbeb', border: '1px solid #fde68a', borderRadius: '10px', padding: '10px 14px', margin: '0 0 16px 0'}}>
+              Archived requests are hidden from the active queue. Their order records, payment references and statuses are unchanged.
+            </p>
           )}
+
+          {!canArchiveOrders && (
+            <p style={{fontSize: '12px', color: '#94a3b8', margin: '0 0 16px 0'}}>
+              Your role does not include wallet access, so plan requests are hidden.
+            </p>
+          )}
+
+          {!canReviewOrders && canArchiveOrders && (
+            <p style={{fontSize: '12px', color: '#94a3b8', margin: '0 0 16px 0'}}>
+              Only the main admin can approve or reject plan payments. You can archive and restore requests.
+            </p>
+          )}
+
+          {/* Wallet and UPI orders each keep their own column, with the same
+              pending/processed grouping, so the payment types never mix. */}
+          <div style={{
+            display: 'grid',
+            gridTemplateColumns: isMobile ? '1fr' : 'minmax(0, 1fr) minmax(0, 1fr)',
+            gap: '16px',
+            alignItems: 'start',
+            marginBottom: '24px'
+          }}>
+            <PlanOrderColumn
+              title="Credits / Wallet Orders"
+              subtitle="Paid from the client's credit balance"
+              accent="#4f46e5"
+              orders={walletPlanOrders}
+              emptyLabel={planView === 'archived' ? 'No archived wallet orders' : 'No wallet orders'}
+              highlightedOrderId={highlightedOrderId}
+              canManage={canArchiveOrders}
+              canOpenOrder={canReviewOrders}
+              loadingId={loadingId}
+              archived={planView === 'archived'}
+              onOpen={(order) => navigate(`/orders?orderId=${order.id}`)}
+              onArchive={(order) => setArchiveConfirm({ order })}
+              onRestore={handleRestoreOrder}
+            />
+            <PlanOrderColumn
+              title="UPI Orders"
+              subtitle="Direct UPI payments tracked against a reference"
+              accent="#7c3aed"
+              orders={upiPlanOrders}
+              emptyLabel={planView === 'archived' ? 'No archived UPI orders' : 'No UPI orders'}
+              highlightedOrderId={highlightedOrderId}
+              canManage={canArchiveOrders}
+              canOpenOrder={canReviewOrders}
+              loadingId={loadingId}
+              archived={planView === 'archived'}
+              onOpen={(order) => navigate(`/orders?orderId=${order.id}`)}
+              onArchive={(order) => setArchiveConfirm({ order })}
+              onRestore={handleRestoreOrder}
+            />
+          </div>
 
           {subscriptionRequests.length > 0 && (
             <h3 style={{fontSize: '14px', fontWeight: '600', color: '#6366f1', textTransform: 'uppercase', letterSpacing: '0.05em', margin: '8px 0'}}>Subscription Requests</h3>
@@ -1375,6 +1605,90 @@ const Wallet = () => {
           </div>
         </>
       )}
+
+      {/* Archive Confirmation Modal */}
+      {archiveConfirm && (() => {
+        const order = archiveConfirm.order;
+        const isPending = order.orderStatus === 'PENDING_APPROVAL';
+        return (
+          <>
+            <div
+              onClick={() => setArchiveConfirm(null)}
+              style={{
+                position: 'fixed', inset: 0,
+                backgroundColor: 'rgba(15,23,42,0.6)',
+                backdropFilter: 'blur(8px)',
+                zIndex: 95
+              }}
+            />
+            <div style={{
+              position: 'fixed',
+              top: '50%', left: '50%',
+              transform: 'translate(-50%, -50%)',
+              backgroundColor: '#fff',
+              borderRadius: '24px',
+              padding: '32px',
+              width: '90%',
+              maxWidth: '440px',
+              zIndex: 100,
+              boxShadow: '0 25px 50px -12px rgba(0,0,0,0.25)'
+            }}>
+              <h3 style={{fontSize: '18px', fontWeight: '700', color: '#0f172a', margin: '0 0 12px 0'}}>Archive this request?</h3>
+              <p style={{fontSize: '13px', color: '#475569', margin: '0 0 14px 0', lineHeight: '1.6'}}>
+                <strong>{order.orderId}</strong> will be hidden from the active Plan Requests list. Its order record,
+                payment reference, transaction history and task history are kept, and it can be restored at any time.
+              </p>
+              {isPending && (
+                <div style={{padding: '14px 16px', marginBottom: '16px', backgroundColor: '#fffbeb', border: '1px solid #fcd34d', borderRadius: '12px'}}>
+                  <p style={{fontSize: '13px', fontWeight: '700', color: '#b45309', margin: '0 0 6px 0'}}>This request is still pending</p>
+                  <p style={{fontSize: '13px', color: '#92400e', margin: 0, lineHeight: '1.6'}}>
+                    Archiving only hides it from this list. The payment/order remains pending, nothing is approved or
+                    rejected, and no refund is issued.
+                  </p>
+                </div>
+              )}
+              <div style={{display: 'flex', gap: '12px'}}>
+                <button
+                  type="button"
+                  onClick={() => setArchiveConfirm(null)}
+                  style={{
+                    flex: 1,
+                    padding: '14px',
+                    backgroundColor: 'transparent',
+                    color: '#64748b',
+                    fontSize: '14px',
+                    fontWeight: '600',
+                    borderRadius: '12px',
+                    border: '2px solid #e2e8f0',
+                    cursor: 'pointer'
+                  }}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={loadingId === order.id}
+                  onClick={() => handleArchiveOrder(order)}
+                  style={{
+                    flex: 1,
+                    padding: '14px',
+                    background: 'linear-gradient(135deg, #6366f1 0%, #4f46e5 100%)',
+                    color: '#fff',
+                    fontSize: '14px',
+                    fontWeight: '600',
+                    borderRadius: '12px',
+                    border: 'none',
+                    cursor: loadingId === order.id ? 'not-allowed' : 'pointer',
+                    opacity: loadingId === order.id ? 0.6 : 1
+                  }}
+                >
+                  {loadingId === order.id ? 'Archiving...' : 'Archive Request'}
+                </button>
+              </div>
+            </div>
+          </>
+        );
+      })()}
 
       {/* Delete Confirmation Modal */}
       {deleteConfirm && (

@@ -36,7 +36,7 @@ const pdfService = require('../services/pdfService');
 const { ProgressIconLibrary } = require('../models/ProgressIconLibrary');
 const { authenticateJWT } = require('../middleware/auth');
 const { requireAdmin } = require('../middleware/authorization');
-const { requirePermission, ALL_PERMISSIONS } = require('../middleware/permissions');
+const { requirePermission, checkPermission, ALL_PERMISSIONS } = require('../middleware/permissions');
 const { stripHtmlTags } = require('../utils/validators');
 const DeviceToken = require('../models/DeviceToken');
 const pushNotificationService = require('../services/pushNotificationService');
@@ -4062,22 +4062,30 @@ router.get('/orders', async (req, res) => {
 // on the existing order endpoints, so the order workflow is not duplicated.
 router.get('/plan-orders', async (req, res) => {
   try {
-    // Order approval is main-admin only, so managers receive an empty list.
+    // Archive/restore is available to every admin with wallet access; approving
+    // and rejecting plan payments remain main-admin only. A custom role without
+    // canViewWallet therefore cannot see the queue it would archive.
     const _caller = await User.findById(req.user.id).populate('customRole');
-    if (!_caller || _caller.customRole) {
-      return res.status(200).json({ orders: [], canReviewOrders: false });
+    const isMainAdmin = !!_caller && !_caller.customRole;
+    const canArchiveOrders = isMainAdmin || (!!_caller && checkPermission(_caller, 'canViewWallet'));
+    if (!canArchiveOrders) {
+      return res.status(200).json({ orders: [], canReviewOrders: false, canArchiveOrders: false });
     }
 
     // Only the columns this list renders: snapshots, milestones and attachment
-    // metadata never leave the database for a queue view.
+    // metadata never leave the database for a queue view. archivedAt is
+    // returned rather than filtered so a notification deep link to an archived
+    // order still resolves; the admin UI decides which queue to show.
     const orders = await Order.find({})
-      .select('orderId clientId items.planTitle items.quantity totalAmount paymentMethod paymentStatus paymentReference orderStatus subscriptionCreditsUsed walletCreditsUsed taskIds createdAt approvedAt rejectedAt')
+      .select('orderId clientId items.planTitle items.quantity totalAmount paymentMethod paymentStatus paymentReference orderStatus subscriptionCreditsUsed walletCreditsUsed taskIds createdAt approvedAt rejectedAt archivedAt archivedBy archiveReason')
       .populate('clientId', 'identifier profile.name')
+      .populate('archivedBy', 'identifier profile.name')
       .sort({ createdAt: -1 })
       .lean();
 
     return res.status(200).json({
-      canReviewOrders: true,
+      canReviewOrders: isMainAdmin,
+      canArchiveOrders,
       orders: orders.map(order => ({
         id: order._id.toString(),
         orderId: order.orderId,
@@ -4098,6 +4106,11 @@ router.get('/plan-orders', async (req, res) => {
         createdAt: order.createdAt,
         approvedAt: order.approvedAt || null,
         rejectedAt: order.rejectedAt || null,
+        // Archive is presentation-only metadata: no payment or order status
+        // field is derived from it.
+        archivedAt: order.archivedAt || null,
+        archivedByName: order.archivedBy?.profile?.name || order.archivedBy?.identifier || null,
+        archiveReason: order.archiveReason || '',
       })),
     });
   } catch (err) {
@@ -4128,6 +4141,103 @@ router.get('/orders/:orderId', async (req, res) => {
   } catch (err) {
     console.error('[ADMIN/ORDERS] Fetch single error:', err);
     return res.status(500).json({ error: 'Failed to fetch order' });
+  }
+});
+
+// POST /admin/orders/:orderId/archive - Hide a plan request from the active
+// Plan Requests queue. Available to any admin with wallet access; the update
+// writes archive metadata and nothing else, so orderStatus, paymentStatus,
+// taskIds, refunds and credit movements are untouched and the order stays
+// visible in Orders.
+router.post('/orders/:orderId/archive', async (req, res) => {
+  try {
+    // SECURITY: same wallet permission that grants the Plan Requests queue.
+    const _caller = await User.findById(req.user.id).populate('customRole');
+    if (!_caller || !checkPermission(_caller, 'canViewWallet')) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
+
+    const { orderId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(orderId)) {
+      return res.status(400).json({ error: 'Invalid order id' });
+    }
+    const reason = String(req.body?.reason || '').trim().slice(0, 300);
+
+    const archived = await Order.findByIdAndUpdate(
+      orderId,
+      { $set: { archivedAt: new Date(), archivedBy: req.user.id, archiveReason: reason } },
+      {
+        new: true,
+        projection: 'orderId orderStatus paymentStatus archivedAt archiveReason',
+      }
+    ).lean();
+
+    if (!archived) {
+      return res.status(404).json({ error: 'Order not found' });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: 'Plan request archived. Payment and order status are unchanged.',
+      order: {
+        id: archived._id.toString(),
+        orderId: archived.orderId,
+        orderStatus: archived.orderStatus,
+        paymentStatus: archived.paymentStatus,
+        archivedAt: archived.archivedAt,
+        archivedByName: _caller.profile?.name || _caller.identifier || null,
+        archiveReason: archived.archiveReason || '',
+      },
+    });
+  } catch (err) {
+    console.error('[ADMIN/ORDERS] Archive error:', err);
+    return res.status(500).json({ error: 'Failed to archive order' });
+  }
+});
+
+// POST /admin/orders/:orderId/restore - Return an archived plan request to the
+// active queue. Available to any admin with wallet access; also writes archive
+// metadata only.
+router.post('/orders/:orderId/restore', async (req, res) => {
+  try {
+    // SECURITY: same wallet permission that grants the Plan Requests queue.
+    const _caller = await User.findById(req.user.id).populate('customRole');
+    if (!_caller || !checkPermission(_caller, 'canViewWallet')) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
+
+    const { orderId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(orderId)) {
+      return res.status(400).json({ error: 'Invalid order id' });
+    }
+
+    const restored = await Order.findByIdAndUpdate(
+      orderId,
+      { $set: { archivedAt: null, archivedBy: null, archiveReason: '' } },
+      {
+        new: true,
+        projection: 'orderId orderStatus paymentStatus archivedAt archiveReason',
+      }
+    ).lean();
+
+    if (!restored) {
+      return res.status(404).json({ error: 'Order not found' });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: 'Plan request restored to the active queue.',
+      order: {
+        id: restored._id.toString(),
+        orderId: restored.orderId,
+        orderStatus: restored.orderStatus,
+        paymentStatus: restored.paymentStatus,
+        archivedAt: restored.archivedAt,
+      },
+    });
+  } catch (err) {
+    console.error('[ADMIN/ORDERS] Restore error:', err);
+    return res.status(500).json({ error: 'Failed to restore order' });
   }
 });
 

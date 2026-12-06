@@ -1112,7 +1112,7 @@ const Profile = () => {
                       <span style={{ fontSize: '18px' }}>💰</span>
                     </div>
                     <div>
-                      <p style={{ fontWeight: '600', color: '#0f172a', fontSize: '15px', margin: '0 0 2px' }}>Wallet Management</p>
+                      <p style={{ fontWeight: '600', color: '#0f172a', fontSize: '15px', margin: '0 0 2px' }}>Credits Management</p>
                       <p style={{ fontSize: '12px', color: '#64748b', margin: 0 }}>Credits, transactions</p>
                     </div>
                   </div>
@@ -1636,7 +1636,7 @@ const Profile = () => {
                     >
                       <div style={{ width: '40px', height: '40px', borderRadius: '10px', backgroundColor: '#fef3c7', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '18px' }}>💰</div>
                       <div>
-                        <div style={{ fontSize: '14px', fontWeight: '600', color: '#0f172a', marginBottom: '2px' }}>Wallet</div>
+                        <div style={{ fontSize: '14px', fontWeight: '600', color: '#0f172a', marginBottom: '2px' }}>Credits</div>
                         <div style={{ fontSize: '12px', color: '#64748b' }}>Add/deduct credits</div>
                       </div>
                     </button>

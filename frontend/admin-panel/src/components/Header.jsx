@@ -181,7 +181,7 @@ const Header = ({ title }) => {
     
     // Navigate based on entity type
     if (entityType === 'ORDER') {
-      // Plan payments are reviewed in Wallet -> Plan Requests, a record type of
+      // Plan payments are reviewed in Credits -> Plan Requests, a record type of
       // its own. Keep the order id so the matching plan payment card is
       // highlighted once the list loads.
       navigate(entityId
@@ -199,7 +199,7 @@ const Header = ({ title }) => {
       // Plan Support Chat: open the Plan Support tab on the exact conversation.
       navigate(entityId ? `/support?tab=plan&inquiryId=${encodeURIComponent(entityId)}` : '/support?tab=plan');
     } else if (entityType === 'RECHARGE_REQUEST' || notif.type?.includes('RECHARGE')) {
-      // Recharge notifications belong to Wallet Management -> Recharge Requests,
+      // Recharge notifications belong to Credits Management -> Recharge Requests,
       // not the legacy standalone page. Keep the request id so the card can be
       // located after the list loads.
       navigate(entityId
@@ -582,7 +582,7 @@ const Header = ({ title }) => {
         }}>
           {[
             { path: '/dashboard', label: 'Office', icon: 'M3 9l9-7 9 7v11a2 2 0 01-2 2H5a2 2 0 01-2-2z' },
-            { path: '/wallet', label: 'Wallet', icon: 'M21 12V7H5a2 2 0 010-4h14v4M3 5v14a2 2 0 002 2h16v-5M18 12a2 2 0 000 4h4v-4h-4z' },
+            { path: '/wallet', label: 'Credits', icon: 'M21 12V7H5a2 2 0 010-4h14v4M3 5v14a2 2 0 002 2h16v-5M18 12a2 2 0 000 4h4v-4h-4z' },
             { path: '/tasks', label: 'Tasks', icon: 'M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4', isHero: true },
             { path: '/plans', label: 'Plans', icon: 'M16 11V7a4 4 0 00-8 0v4M5 9h14l1 12H4L5 9z' },
             { path: '/support', label: 'Support', icon: 'M21 11.5a8.38 8.38 0 01-.9 3.8 8.5 8.5 0 01-7.6 4.7 8.38 8.38 0 01-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 01-.9-3.8 8.5 8.5 0 014.7-7.6 8.38 8.38 0 013.8-.9h.5a8.48 8.48 0 018 8v.5z' }
