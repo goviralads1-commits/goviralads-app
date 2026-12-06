@@ -641,6 +641,7 @@ const Plans = () => {
               return (
                 <div
                   key={plan.id}
+                  className={viewMode === 'list' ? 'plan-card plan-card-list' : 'plan-card'}
                   onClick={() => {
                     // Save current position before navigating to detail
                     sessionStorage.setItem('plans_category', selectedCategory);
@@ -654,7 +655,8 @@ const Plans = () => {
                     boxShadow: '0 2px 16px rgba(0,0,0,0.08)',
                     cursor: 'pointer',
                     transition: 'all 0.3s cubic-bezier(0.4, 0, 0.2, 1)',
-                    display: viewMode === 'list' ? 'flex' : 'block',
+                    display: 'flex',
+                    flexDirection: viewMode === 'list' ? 'row' : 'column',
                     border: '1px solid rgba(0,0,0,0.06)'
                   }}
                   onMouseEnter={(e) => { 
@@ -670,11 +672,13 @@ const Plans = () => {
                 >  
                   {/* Media — every plan image/video thumbnail/GIF uses the same 16:9
                       frame in grid and list mode, so card heights stay consistent. */}
-                  <MediaFrame style={{
-                    width: viewMode === 'list' ? '160px' : '100%',
-                    background: displayUrl ? PLAN_MEDIA_BACKGROUND : fallbackGradient,
-                    flexShrink: 0
-                  }}>
+                  <MediaFrame
+                    className={viewMode === 'list' ? 'plan-media-list' : undefined}
+                    style={{
+                      width: viewMode === 'list' ? '160px' : '100%',
+                      background: displayUrl ? PLAN_MEDIA_BACKGROUND : fallbackGradient,
+                      flexShrink: 0
+                    }}>
                     {displayUrl ? (
                       <>
                         <img 
@@ -772,61 +776,64 @@ const Plans = () => {
                   </MediaFrame>
 
                   {/* Content Section - Compact Typography */}
-                  <div style={{ padding: viewMode === 'list' ? '16px' : '14px', flex: 1 }}>
-                    {/* Category, discount and countdown live beside the title,
-                        so the 16:9 thumbnail stays completely free of badges. */}
+                  <div style={{ padding: viewMode === 'list' ? '14px 16px' : '12px 14px 14px', flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' }}>
+                    {/* Row 1 — category on the left, countdown and offer badge on the right. */}
                     {(plan.categoryName || hasDiscount || countdown) && (
                       <div style={{
-                        display: 'flex', alignItems: 'center', flexWrap: 'wrap',
-                        gap: '6px', marginBottom: '8px'
-                      }}>
-                        {plan.categoryName && (
-                          <span style={{
-                            display: 'inline-flex', alignItems: 'center', gap: '4px',
-                            padding: '3px 9px', borderRadius: '999px',
-                            backgroundColor: '#f1f5f9', border: '1px solid #e2e8f0',
-                            color: categoryColor, fontSize: '10px', fontWeight: '700',
-                            letterSpacing: '0.02em', lineHeight: 1.5, maxWidth: '100%'
-                          }}>
-                            {plan.categoryIcon && <span style={{ fontSize: '11px' }}>{plan.categoryIcon}</span>}
-                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                              {plan.categoryName}
+                        display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+                        gap: '8px', marginBottom: '6px'
+                      }} className="plan-meta">
+                        <div style={{ display: 'flex', alignItems: 'center', minWidth: 0 }}>
+                          {plan.categoryName && (
+                            <span className="plan-cat" style={{
+                              display: 'inline-flex', alignItems: 'center', gap: '4px',
+                              padding: '2px 8px', borderRadius: '999px',
+                              backgroundColor: '#f1f5f9', border: '1px solid #e2e8f0',
+                              color: categoryColor, fontSize: '10px', fontWeight: '700',
+                              letterSpacing: '0.02em', lineHeight: 1.6, maxWidth: '100%', minWidth: 0
+                            }}>
+                              {plan.categoryIcon && <span style={{ fontSize: '11px', flexShrink: 0 }}>{plan.categoryIcon}</span>}
+                              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                {plan.categoryName}
+                              </span>
                             </span>
-                          </span>
-                        )}
-                        {hasDiscount && (
-                          <span style={{
-                            display: 'inline-flex', alignItems: 'center',
-                            padding: '3px 9px', borderRadius: '999px',
-                            background: 'linear-gradient(135deg, #ef4444 0%, #dc2626 100%)',
-                            color: '#fff', fontSize: '10px', fontWeight: '700',
-                            letterSpacing: '0.02em', lineHeight: 1.5
-                          }}>
-                            {discountPercent}% OFF
-                          </span>
-                        )}
-                        {countdown && (
-                          <span style={{
-                            display: 'inline-flex', alignItems: 'center', gap: '4px',
-                            padding: '3px 9px', borderRadius: '999px',
-                            backgroundColor: '#fff7ed', border: '1px solid #fed7aa',
-                            color: '#c2410c', fontSize: '10px', fontWeight: '700',
-                            letterSpacing: '0.02em', lineHeight: 1.5
-                          }}>
-                            <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                              <path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10 10-4.5 10-10S17.5 2 12 2zm0 18c-4.4 0-8-3.6-8-8s3.6-8 8-8 8 3.6 8 8-3.6 8-8 8zm.5-13H11v6l5.2 3.2.8-1.3-4.5-2.7V7z"/>
-                            </svg>
-                            {countdown}
-                          </span>
-                        )}
+                          )}
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
+                          {countdown && (
+                            <span className="plan-countdown" style={{
+                              display: 'inline-flex', alignItems: 'center', gap: '4px',
+                              padding: '2px 8px', borderRadius: '999px',
+                              backgroundColor: '#fff7ed', border: '1px solid #fed7aa',
+                              color: '#c2410c', fontSize: '10px', fontWeight: '700',
+                              letterSpacing: '0.02em', lineHeight: 1.6
+                            }}>
+                              <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                                <path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10 10-4.5 10-10S17.5 2 12 2zm0 18c-4.4 0-8-3.6-8-8s3.6-8 8-8 8 3.6 8 8-3.6 8-8 8zm.5-13H11v6l5.2 3.2.8-1.3-4.5-2.7V7z"/>
+                              </svg>
+                              {countdown}
+                            </span>
+                          )}
+                          {hasDiscount && (
+                            <span className="plan-offer" style={{
+                              display: 'inline-flex', alignItems: 'center',
+                              padding: '2px 8px', borderRadius: '999px',
+                              background: 'linear-gradient(135deg, #ef4444 0%, #dc2626 100%)',
+                              color: '#fff', fontSize: '10px', fontWeight: '700',
+                              letterSpacing: '0.02em', lineHeight: 1.6
+                            }}>
+                              {discountPercent}% OFF
+                            </span>
+                          )}
+                        </div>
                       </div>
                     )}
                     <h3 style={{ 
                       fontSize: viewMode === 'list' ? '16px' : '15px', 
                       fontWeight: '600', 
                       color: '#0f172a', 
-                      margin: '0 0 8px',
-                      lineHeight: 1.35,
+                      margin: '0 0 7px',
+                      lineHeight: 1.3,
                       display: '-webkit-box',
                       WebkitLineClamp: 2,
                       WebkitBoxOrient: 'vertical',
@@ -838,54 +845,55 @@ const Plans = () => {
 
                     {plan.description && viewMode === 'list' && (
                       <div 
+                        className="plan-desc"
                         style={{ 
-                          fontSize: '13px', color: '#64748b', margin: '0 0 12px',
+                          fontSize: '13px', color: '#64748b', margin: '0 0 10px',
                           lineHeight: 1.55,
-                          display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden'
+                          maxHeight: '3.2em', overflow: 'hidden'
                         }}
                         dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(plan.description) }}
                       />
                     )}
 
-                    {/* Pricing - Premium Style */}
-                    <div style={{ marginBottom: '14px' }}>
-                      {plan.offerPrice ? (
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-                            <span style={{ fontSize: '20px', fontWeight: '700', color: '#0f172a', letterSpacing: '-0.02em' }}>
-                              {plan.offerPrice} credits
-                            </span>
-                            {plan.creditCost && plan.offerPrice < plan.creditCost && (
-                              <span style={{ fontSize: '14px', color: '#94a3b8', textDecoration: 'line-through', fontWeight: '500' }}>
-                                {plan.creditCost} credits
-                              </span>
-                            )}
-                          </div>
-                          {saveAmount > 0 && (
-                            <span style={{ fontSize: '12px', color: '#16a34a', fontWeight: '600' }}>
-                              Save {saveAmount} credits
-                            </span>
-                          )}
-                        </div>
-                      ) : plan.showCreditsToClient !== false ? (
-                        <span style={{ fontSize: '20px', fontWeight: '700', color: '#0f172a', letterSpacing: '-0.02em' }}>
-                          {plan.creditCost || 0} credits
+                    {/* Row 3 — original price struck through, final price beside it. */}
+                    {(plan.offerPrice || plan.showCreditsToClient !== false) && (
+                      <div className="plan-prices" style={{ display: 'flex', alignItems: 'baseline', flexWrap: 'wrap', gap: '8px', marginBottom: '8px' }}>
+                        {hasDiscount && (
+                          <span className="plan-price-old" style={{ fontSize: '12.5px', color: '#94a3b8', textDecoration: 'line-through', fontWeight: '500' }}>
+                            {plan.creditCost} credits
+                          </span>
+                        )}
+                        <span className="plan-price-final" style={{ fontSize: '18px', fontWeight: '800', color: '#0f172a', letterSpacing: '-0.02em', lineHeight: 1.2 }}>
+                          {(plan.offerPrice || plan.creditCost) || 0} credits
                         </span>
-                      ) : null}
-                    </div>
+                      </div>
+                    )}
 
-                    {/* Action Buttons - Quantity Controls */}
-                    <div style={{ display: 'flex', gap: '8px', flexDirection: 'column' }}>
+                    {/* Row 4 — savings on the left, Details on the right. */}
+                    <div className="plan-save-row" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', marginBottom: '10px' }}>
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        {saveAmount > 0 && (
+                          <span className="plan-save" style={{ fontSize: '11.5px', color: '#16a34a', fontWeight: '700' }}>
+                            Save {saveAmount} credits
+                          </span>
+                        )}
+                      </div>
                       <button
+                        className="plan-details-btn"
                         onClick={(e) => { e.stopPropagation(); sessionStorage.setItem('plans_category', selectedCategory); sessionStorage.setItem('plans_scrollY', String(window.scrollY)); navigate(`/plans/${plan.id}`, { state: { category: selectedCategory, scrollY: window.scrollY } }); }}
                         style={{
-                          width: '100%', padding: '10px 8px', backgroundColor: '#f1f5f9', color: '#475569',
-                          fontSize: '12px', fontWeight: '600', borderRadius: '10px', border: '1px solid #e2e8f0',
+                          flexShrink: 0, padding: '5px 14px', backgroundColor: '#f1f5f9', color: '#475569',
+                          fontSize: '11.5px', fontWeight: '600', borderRadius: '10px', border: '1px solid #e2e8f0',
                           cursor: 'pointer', transition: 'all 0.2s', whiteSpace: 'nowrap'
                         }}
                       >
                         Details
                       </button>
+                    </div>
+
+                    {/* Row 5 — Chat and Add share one row (the quantity stepper
+                        replaces Add once the plan is in the cart). */}
+                    <div className="plan-actions">
                       
                       {/* Plan Support Chat — primary inquiry channel (authenticated clients) */}
                       <button
@@ -931,7 +939,7 @@ const Plans = () => {
 
                       {/* Quantity Control or Add Button */}
                       {isInCart(plan.id || plan._id) && getCartItemQuantity(plan.id || plan._id) > 0 ? (
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', justifyContent: 'center' }}>
+                        <div className="plan-qty">
                           <button
                             onClick={(e) => { e.stopPropagation(); handleQuantityChange(plan.id || plan._id, getCartItemQuantity(plan.id || plan._id) - 1); }}
                             style={{
@@ -963,6 +971,7 @@ const Plans = () => {
                       ) : (
                         <button
                           onClick={(e) => handleAddToCart(plan, e)}
+                          className="plan-add-btn"
                           style={{
                             width: '100%', padding: '10px 8px', 
                             background: 'linear-gradient(135deg, #22c55e 0%, #16a34a 100%)', 
@@ -985,6 +994,7 @@ const Plans = () => {
                       {cartCount > 0 && (
                         <button
                           onClick={(e) => { e.stopPropagation(); navigate('/cart'); }}
+                          className="plan-viewcart"
                           style={{
                             width: '100%', padding: '10px 8px', 
                             background: 'linear-gradient(135deg, #6366f1 0%, #4f46e5 100%)', 
@@ -1022,6 +1032,33 @@ const Plans = () => {
         .search-reveal { animation: searchReveal 0.18s ease-out; }
         .wa-inquiry-btn:hover { background-color: #f0fdf4 !important; border-color: #25d366 !important; }
         .wa-inquiry-btn:active { transform: scale(0.98); }
+
+        /* Plan card action row — Chat and Add share one line, extras stack below */
+        .plan-actions {
+          display: grid;
+          grid-template-columns: 1fr 1fr;
+          gap: 8px;
+          align-items: stretch;
+          margin-top: auto;
+        }
+        .plan-actions > .plan-chat-btn { grid-column: 1; grid-row: 1; }
+        .plan-actions > .plan-add-btn { grid-column: 2; grid-row: 1; }
+        .plan-actions > .wa-inquiry-btn,
+        .plan-actions > .plan-viewcart { grid-column: 1 / -1; }
+        .plan-actions > button { height: 36px; }
+        .plan-actions > .plan-qty {
+          grid-column: 2;
+          grid-row: 1;
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 4px;
+          height: 36px;
+          padding: 0 6px;
+          background-color: #f1f5f9;
+          border: 1px solid #e2e8f0;
+          border-radius: 10px;
+        }
         
         /* Hide scrollbar on sidebar - Premium feel */
         .category-rail::-webkit-scrollbar {
@@ -1029,24 +1066,31 @@ const Plans = () => {
         }
         
         /* Rich text description styling in list cards */
-        .plans-grid div[dangerouslysetinnerhtml] h4,
-        .plans-grid div[dangerouslysetinnerhtml] h5 {
+        .plans-grid .plan-desc p {
+          margin: 0 !important;
+          display: block;
+        }
+        .plans-grid .plan-desc p > br {
+          display: none;
+        }
+        .plans-grid .plan-desc h1,
+        .plans-grid .plan-desc h2,
+        .plans-grid .plan-desc h3,
+        .plans-grid .plan-desc h4,
+        .plans-grid .plan-desc h5,
+        .plans-grid .plan-desc h6 {
           font-size: 13px !important;
           margin: 0 !important;
           font-weight: 500 !important;
           display: inline;
         }
-        .plans-grid div[dangerouslysetinnerhtml] ul,
-        .plans-grid div[dangerouslysetinnerhtml] ol {
+        .plans-grid .plan-desc ul,
+        .plans-grid .plan-desc ol {
           margin: 0 !important;
           padding-left: 16px !important;
         }
-        .plans-grid div[dangerouslysetinnerhtml] li {
+        .plans-grid .plan-desc li {
           margin: 0 !important;
-        }
-        .plans-grid div[dangerouslysetinnerhtml] p {
-          margin: 0 !important;
-          display: inline;
         }
         
         /* MOBILE RESPONSIVE - Swiggy Marketplace Pattern */
@@ -1094,49 +1138,129 @@ const Plans = () => {
             margin-bottom: 6px !important;
           }
           
-          /* Content area mobile spacing — tighter top, bottom-nav clearance kept */
+          /* Content area mobile spacing — slimmer sides so two cards fit per row */
           .plans-content {
-            padding: 16px 16px 140px !important;
+            padding: 12px 10px 140px !important;
           }
           
-          /* Grid 2 columns - clean responsive */
+          /* Exactly two cards per row on mobile */
           .plans-grid {
             grid-template-columns: repeat(2, 1fr) !important;
-            gap: 14px !important;
-          }
-          
-          /* Mobile Card Adjustments - Proportional & Premium */
-          .plans-grid > div {
-            border-radius: 16px !important;
-          }
-          
-          /* Mobile Card Content Padding */
-          .plans-grid > div > div:last-child {
-            padding: 16px !important;
-          }
-          
-          /* Mobile Title Size */
-          .plans-grid h3 {
-            font-size: 14px !important;
-            line-height: 1.3 !important;
-            margin: 0 0 6px !important;
-          }
-          
-          /* Mobile Price Size */
-          .plans-grid h3 + div span[style*="fontSize: '20px'"] {
-            font-size: 18px !important;
-          }
-          
-          /* Mobile Button Container */
-          .plans-grid > div > div:last-child > div:last-child {
             gap: 8px !important;
           }
           
-          /* Mobile Buttons */
-          .plans-grid button {
-            padding: 10px 8px !important;
-            font-size: 12px !important;
-            border-radius: 10px !important;
+          /* Mobile Card Adjustments */
+          .plans-grid > div {
+            border-radius: 14px !important;
+          }
+          
+          /* List mode on mobile keeps its roomy stacked presentation */
+          .plans-grid .plan-card-list {
+            flex-direction: column !important;
+          }
+          
+          .plans-grid .plan-media-list {
+            width: 100% !important;
+          }
+          
+          .plans-grid .plan-card-list > div:last-child {
+            padding: 12px 14px 14px !important;
+          }
+          
+          /* Compact metrics for the two-column grid cards only */
+          .plans-grid .plan-card:not(.plan-card-list) > div:last-child {
+            padding: 9px 9px 10px !important;
+          }
+          
+          .plans-grid .plan-card:not(.plan-card-list) .plan-meta {
+            gap: 4px !important;
+            margin-bottom: 4px !important;
+          }
+          
+          .plans-grid .plan-card:not(.plan-card-list) .plan-meta .plan-cat,
+          .plans-grid .plan-card:not(.plan-card-list) .plan-meta .plan-countdown,
+          .plans-grid .plan-card:not(.plan-card-list) .plan-meta .plan-offer {
+            font-size: clamp(9px, 2.4vw, 10px) !important;
+            padding: 1px 6px !important;
+            line-height: 1.6 !important;
+            gap: 3px !important;
+          }
+          
+          .plans-grid .plan-card:not(.plan-card-list) .plan-meta .plan-cat > span:first-child {
+            font-size: 10px !important;
+          }
+          
+          .plans-grid .plan-card:not(.plan-card-list) h3 {
+            font-size: clamp(12px, 3.4vw, 14px) !important;
+            line-height: 1.25 !important;
+            margin: 0 0 5px !important;
+          }
+          
+          /* Price row stays on one line — 5-digit credit values included */
+          .plans-grid .plan-card:not(.plan-card-list) .plan-prices {
+            gap: 4px !important;
+            margin-bottom: 6px !important;
+            flex-wrap: nowrap !important;
+          }
+          
+          .plans-grid .plan-card:not(.plan-card-list) .plan-price-old {
+            font-size: clamp(9px, 2.4vw, 10px) !important;
+          }
+          
+          .plans-grid .plan-card:not(.plan-card-list) .plan-price-final {
+            font-size: clamp(11.5px, 3.1vw, 13px) !important;
+            letter-spacing: -0.01em !important;
+          }
+          
+          .plans-grid .plan-card:not(.plan-card-list) .plan-save-row {
+            gap: 4px !important;
+            margin-bottom: 7px !important;
+          }
+          
+          .plans-grid .plan-card:not(.plan-card-list) .plan-save {
+            font-size: clamp(9.5px, 2.5vw, 10.5px) !important;
+          }
+          
+          .plans-grid .plan-card:not(.plan-card-list) .plan-details-btn {
+            padding: 3px 7px !important;
+            font-size: clamp(9px, 2.4vw, 10px) !important;
+            border-radius: 8px !important;
+          }
+          
+          .plans-grid .plan-card:not(.plan-card-list) .plan-actions {
+            gap: 6px !important;
+          }
+          
+          .plans-grid .plan-card:not(.plan-card-list) .plan-actions > button {
+            height: 30px !important;
+            padding: 0 4px !important;
+            font-size: clamp(10px, 2.6vw, 11px) !important;
+            border-radius: 8px !important;
+            gap: 4px !important;
+          }
+          
+          .plans-grid .plan-card:not(.plan-card-list) .plan-actions svg {
+            width: 12px !important;
+            height: 12px !important;
+          }
+          
+          .plans-grid .plan-card:not(.plan-card-list) .plan-actions > .plan-qty {
+            height: 30px !important;
+            padding: 0 4px !important;
+            border-radius: 8px !important;
+          }
+          
+          .plans-grid .plan-card:not(.plan-card-list) .plan-qty button {
+            width: 22px !important;
+            height: 22px !important;
+            padding: 0 !important;
+            font-size: 13px !important;
+            border-radius: 6px !important;
+          }
+          
+          .plans-grid .plan-card:not(.plan-card-list) .plan-qty span {
+            font-size: 11px !important;
+            min-width: 14px !important;
           }
         }
         
@@ -1151,6 +1275,19 @@ const Plans = () => {
           .plans-grid {
             grid-template-columns: repeat(2, 1fr) !important;
             gap: 20px !important;
+          }
+        }
+
+        /* Wide list cards - keep the offer badge beside the category, not at the far edge */
+        @media (min-width: 769px) {
+          .plans-grid .plan-card-list .plan-meta {
+            justify-content: flex-start !important;
+            gap: 10px !important;
+          }
+          
+          /* Two-line title slot keeps price/action rows aligned across grid columns */
+          .plans-grid .plan-card:not(.plan-card-list) h3 {
+            min-height: 2.6em;
           }
         }
       `}</style>
