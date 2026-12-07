@@ -1310,6 +1310,12 @@ router.get('/tasks', async (req, res) => {
         description: t.description,
         creditCost: t.creditCost,
         creditsUsed: t.creditsUsed || 0,
+        // Source snapshot + refund marker: the admin UI uses these to show a
+        // truthful refund promise (and to explain a manual adjustment).
+        subscriptionCreditsUsed: t.subscriptionCreditsUsed || 0,
+        walletCreditsUsed: t.walletCreditsUsed || 0,
+        creditsRefunded: t.creditsRefunded || 0,
+        creditsRefundedAt: t.creditsRefundedAt || null,
         priority: t.priority,
         startDate: t.startDate,
         endDate: t.endDate,
@@ -1330,6 +1336,9 @@ router.get('/tasks', async (req, res) => {
         showQuantityToClient: t.showQuantityToClient,
         showCreditsToClient: t.showCreditsToClient,
         isListedInPlans: t.isListedInPlans,
+        // Persisted link to the order that created this task. The admin UI and
+        // the task refund guards rely on it, so it must be in the list payload.
+        orderId: t.orderId ? t.orderId.toString() : null,
         targetClients: t.targetClients,
         featureImage: t.featureImage,
         offerPrice: t.offerPrice,
@@ -1656,6 +1665,26 @@ router.patch('/tasks/:taskId', async (req, res) => {
     // CREDITS). A generic edit must never re-enable plan commission on a
     // credits-funded or already-commissioned purchase.
     delete updates.commissionSource;
+
+    // FINANCIAL GUARD: the per-pool deduction snapshot and the refund marker
+    // are written only by the purchase, assignment and refund flows. A generic
+    // edit must never change them, otherwise a task could later be trashed or
+    // rejected for credits that were never deducted. Reject the request instead
+    // of silently dropping the fields so the attempt is visible. This runs on
+    // the route itself, so it applies to every caller, including sub-admins.
+    const financialFields = [
+      'creditsUsed',
+      'subscriptionCreditsUsed',
+      'walletCreditsUsed',
+      'creditsRefunded',
+      'creditsRefundedAt',
+    ];
+    const attemptedFinancialFields = financialFields.filter(field => updates[field] !== undefined);
+    if (attemptedFinancialFields.length > 0) {
+      return res.status(400).json({
+        error: `Cannot modify ${attemptedFinancialFields.join(', ')} through task editing. These fields are written only by the purchase and refund flows.`,
+      });
+    }
     
     const task = await Task.findById(taskId).exec();
     
@@ -2921,49 +2950,107 @@ router.post('/tasks/assign', async (req, res) => {
 
 // TRASH SYSTEM: Move task to trash (soft delete)
 router.patch('/tasks/:taskId/trash', async (req, res) => {
+  const session = await mongoose.startSession();
+  session.startTransaction();
+  let committed = false;
   try {
     const { taskId } = req.params;
-    const task = await Task.findById(taskId).exec();
-    if (!task) return res.status(404).json({ error: 'Task not found' });
+    const task = await Task.findById(taskId).session(session);
+    if (!task) {
+      await session.abortTransaction();
+      return res.status(404).json({ error: 'Task not found' });
+    }
 
-    // Safety: block order-linked and plan tasks
-    if (task.isPurchased === true) {
-      return res.status(400).json({ error: 'Cannot trash order-linked tasks' });
+    // Safety: an order-linked task is refunded only by the order rejection
+    // flow, which knows the exact source-wise amount deducted at checkout.
+    // isPurchased is not a Task schema path, so it can never be the guard.
+    if (task.orderId) {
+      await session.abortTransaction();
+      return res.status(400).json({ error: 'This task belongs to an order. Reject the order instead of trashing the task.' });
     }
     if (task.isListedInPlans === true) {
+      await session.abortTransaction();
       return res.status(400).json({ error: 'Cannot trash plan templates. Use plan delete instead.' });
     }
-
-    // B5: Refund credits on trash
-    const refundAmount = task.creditsUsed || task.creditCost || 0;
-    if (refundAmount > 0 && task.clientId) {
-      const wallet = await Wallet.findOne({ clientId: task.clientId }).exec();
-      if (wallet) {
-        await Wallet.findByIdAndUpdate(wallet._id, { $inc: { walletCredits: refundAmount } });
-        await WalletTransaction.create({
-          walletId: wallet._id,
-          type: TRANSACTION_TYPES.REFUND,
-          amount: refundAmount,
-          credits: refundAmount,
-          description: `Refund for trashed task: ${task.title}`,
-          referenceId: task._id,
-        });
-      }
+    if (task.isDeleted === true) {
+      await session.abortTransaction();
+      return res.status(400).json({ error: 'This task is already in the trash.' });
     }
 
-    // Reverse commission if earned
-    if (task.commissionEarned && task.commissionEarned > 0) {
-      await reverseCommissionForTask(task._id, 'Task trashed');
+    // B5: Refund only what was actually charged. creditCost is a price label,
+    // never a deduction, so it must not be used as a refund fallback.
+    const refundAmount = Number(task.creditsUsed) || 0;
+    const subscriptionRefund = Number(task.subscriptionCreditsUsed) || 0;
+    const walletRefund = Number(task.walletCreditsUsed) || 0;
+    const hasSourceSplit = (subscriptionRefund + walletRefund) === refundAmount;
+    // The refund marker survives restore, so a restored task can be trashed
+    // again but never refunds the same deduction twice.
+    const alreadyRefunded = Boolean(task.creditsRefundedAt) || (Number(task.creditsRefunded) || 0) > 0;
+    // A legacy task has a positive charge but no recorded pool split. Never
+    // guess a source: trash it and let an admin adjust the correct pool.
+    const requiresManualAdjustment = refundAmount > 0 && !hasSourceSplit && !alreadyRefunded;
+    const refundNow = refundAmount > 0 && hasSourceSplit && !alreadyRefunded;
+
+    if (refundNow) {
+      const wallet = await Wallet.findOne({ clientId: task.clientId }).session(session);
+      if (!wallet) {
+        await session.abortTransaction();
+        return res.status(404).json({ error: 'Client wallet not found' });
+      }
+
+      // Restore each source exactly as it was deducted - never move one credit
+      // type into another.
+      await Wallet.findByIdAndUpdate(wallet._id, {
+        $inc: { subscriptionCredits: subscriptionRefund, walletCredits: walletRefund },
+      }, { session });
+
+      await WalletTransaction.create([{
+        walletId: wallet._id,
+        type: TRANSACTION_TYPES.REFUND,
+        amount: refundAmount,
+        credits: refundAmount,
+        description: `Refund for trashed task: ${task.title} (${subscriptionRefund} subscription + ${walletRefund} wallet)`,
+        referenceId: task._id,
+      }], { session });
+
+      task.creditsRefunded = refundAmount;
+      task.creditsRefundedAt = new Date();
     }
 
     task.isDeleted = true;
     task.deletedAt = new Date();
-    await task.save();
+    await task.save({ session });
+    await session.commitTransaction();
+    committed = true;
 
-    res.json({ success: true, message: 'Task moved to trash', refundAmount });
+    // Reverse commission if earned. This touches other collections and stays
+    // outside the wallet commit, exactly as before.
+    if (task.commissionEarned && task.commissionEarned > 0) {
+      await reverseCommissionForTask(task._id, 'Task trashed');
+    }
+
+    const message = refundNow
+      ? `Task moved to trash and ${refundAmount} credits refunded (${subscriptionRefund} subscription + ${walletRefund} wallet)`
+      : requiresManualAdjustment
+        ? 'Task moved to trash. No automatic refund was issued because this task has no recorded credit-source split. Adjust the client wallet manually with the correct pool (Subscription or Wallet).'
+        : alreadyRefunded
+          ? 'Task moved to trash. Credits for this task were already refunded, so no further refund was issued.'
+          : 'Task moved to trash';
+
+    res.json({
+      success: true,
+      message,
+      refundAmount: refundNow ? refundAmount : 0,
+      subscriptionRefund: refundNow ? subscriptionRefund : 0,
+      walletRefund: refundNow ? walletRefund : 0,
+      requiresManualAdjustment,
+    });
   } catch (err) {
+    if (!committed) await session.abortTransaction();
     console.error('Trash task error:', err);
     res.status(500).json({ error: 'Failed to trash task' });
+  } finally {
+    session.endSession();
   }
 });
 
@@ -3225,56 +3312,97 @@ router.patch('/tasks/:taskId/approve', async (req, res) => {
 
 // POST /admin/tasks/:taskId/reject - Reject a booked task and refund wallet
 router.post('/tasks/:taskId/reject', async (req, res) => {
+  const session = await mongoose.startSession();
+  session.startTransaction();
+  let committed = false;
   try {
     const { taskId } = req.params;
     const { reason } = req.body || {};
 
-    const task = await Task.findById(taskId).exec();
+    const task = await Task.findById(taskId).session(session);
 
     if (!task) {
+      await session.abortTransaction();
       return res.status(404).json({ error: 'Task not found' });
     }
 
+    // An order-linked task is refunded only by the order rejection flow. Check
+    // this before the status guard so the admin gets the actionable error.
+    if (task.orderId) {
+      await session.abortTransaction();
+      return res.status(400).json({ error: 'This task belongs to an order. Reject the order instead of the task.' });
+    }
+
     if (task.status !== TASK_STATUS.PENDING_APPROVAL) {
+      await session.abortTransaction();
       return res.status(400).json({ error: 'Only tasks pending approval can be rejected' });
     }
 
-    // Calculate refund amount (what client paid)
-    const refundAmount = task.creditsUsed || task.creditCost || 0;
+    // Refund only what was actually charged. creditCost is a price label,
+    // never a deduction, so it must not be used as a refund fallback.
+    const refundAmount = Number(task.creditsUsed) || 0;
+    const subscriptionRefund = Number(task.subscriptionCreditsUsed) || 0;
+    const walletRefund = Number(task.walletCreditsUsed) || 0;
+    const hasSourceSplit = (subscriptionRefund + walletRefund) === refundAmount;
+    const alreadyRefunded = Boolean(task.creditsRefundedAt) || (Number(task.creditsRefunded) || 0) > 0;
+    // A legacy task has a positive charge but no recorded pool split. Never
+    // guess a source: reject it and let an admin adjust the correct pool.
+    const requiresManualAdjustment = refundAmount > 0 && !hasSourceSplit && !alreadyRefunded;
+    const refundNow = refundAmount > 0 && hasSourceSplit && !alreadyRefunded;
 
-    // Refund wallet if any amount was charged
-    if (refundAmount > 0 && task.clientId) {
-      const Wallet = require('../models/Wallet');
-      const WalletTransaction = require('../models/WalletTransaction');
-      
-      const wallet = await Wallet.findOne({ clientId: task.clientId }).exec();
-      if (wallet) {
-        // Credit refund — use walletCredits (new system), never legacy balance
-        await Wallet.findByIdAndUpdate(wallet._id, { $inc: { walletCredits: refundAmount } });
+    // Idempotency guard independent of the status guard: a task can never be
+    // refunded a second time, even if its status is later reset.
+    if (alreadyRefunded) {
+      await session.abortTransaction();
+      return res.status(400).json({ error: 'This task was already refunded and cannot be refunded again.' });
+    }
 
-        // Log transaction (using only valid schema fields)
-        await WalletTransaction.create({
-          walletId: wallet._id,
-          type: 'REFUND',
-          amount: refundAmount,
-          description: `Refund for rejected task: ${task.title}`,
-          referenceId: task._id,
-        });
+    if (refundNow) {
+      const wallet = await Wallet.findOne({ clientId: task.clientId }).session(session);
+      if (!wallet) {
+        await session.abortTransaction();
+        return res.status(404).json({ error: 'Client wallet not found' });
       }
+
+      // Restore each source exactly as it was deducted - never move one credit
+      // type into another.
+      await Wallet.findByIdAndUpdate(wallet._id, {
+        $inc: { subscriptionCredits: subscriptionRefund, walletCredits: walletRefund },
+      }, { session });
+
+      await WalletTransaction.create([{
+        walletId: wallet._id,
+        type: TRANSACTION_TYPES.REFUND,
+        amount: refundAmount,
+        credits: refundAmount,
+        description: `Refund for rejected task: ${task.title} (${subscriptionRefund} subscription + ${walletRefund} wallet)`,
+        referenceId: task._id,
+      }], { session });
+
+      task.creditsRefunded = refundAmount;
+      task.creditsRefundedAt = new Date();
     }
 
     // Update task status
     task.status = TASK_STATUS.CANCELLED;
     task.rejectionReason = reason || 'Task rejected by admin';
-    await task.save();
+    await task.save({ session });
+    await session.commitTransaction();
+    committed = true;
 
     // Notify Client
     try {
+      const refundSentence = subscriptionRefund > 0 && walletRefund > 0
+        ? `${subscriptionRefund} subscription credits and ${walletRefund} wallet credits have been returned to their original sources.`
+        : `${refundAmount} credits have been refunded${subscriptionRefund > 0 ? ' to your subscription credits' : ' to your wallet'}.`;
+      const noRefundSentence = requiresManualAdjustment
+        ? 'No credits were automatically refunded for this task.'
+        : 'No credits were charged for this task, so no refund was issued.';
       await createNotification({
         recipientId: task.clientId,
         type: NOTIFICATION_TYPES.TASK_STATUS_CHANGED,
         title: 'Task Rejected',
-        message: `Your task "${task.title}" has been rejected. ${refundAmount > 0 ? `${refundAmount} credits have been refunded to your wallet.` : ''} ${reason ? `Reason: ${reason}` : ''}`,
+        message: `Your task "${task.title}" has been rejected. ${refundNow ? refundSentence : noRefundSentence}${reason ? ` Reason: ${reason}` : ''}`,
         relatedEntity: {
           entityType: ENTITY_TYPES.TASK,
           entityId: task._id,
@@ -3288,8 +3416,15 @@ router.post('/tasks/:taskId/reject', async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      message: 'Task rejected and wallet refunded',
-      refundAmount,
+      message: refundNow
+        ? `Task rejected and ${refundAmount} credits refunded (${subscriptionRefund} subscription + ${walletRefund} wallet)`
+        : requiresManualAdjustment
+          ? 'Task rejected. No automatic refund was issued because this task has no recorded credit-source split. Adjust the client wallet manually with the correct pool (Subscription or Wallet).'
+          : 'Task rejected with no refund',
+      refundAmount: refundNow ? refundAmount : 0,
+      subscriptionRefund: refundNow ? subscriptionRefund : 0,
+      walletRefund: refundNow ? walletRefund : 0,
+      requiresManualAdjustment,
       task: {
         id: task._id.toString(),
         title: task.title,
@@ -3297,8 +3432,11 @@ router.post('/tasks/:taskId/reject', async (req, res) => {
       },
     });
   } catch (err) {
+    if (!committed) await session.abortTransaction();
     console.error('Failed to reject task:', err.message);
     return res.status(500).json({ error: 'Failed to reject task' });
+  } finally {
+    session.endSession();
   }
 });
 
@@ -4368,7 +4506,9 @@ router.post('/orders/:orderId/approve', async (req, res) => {
           // Snapshot value from checkout: changing the Plan later never
           // overwrites this Task's independent admin override.
           allowAssignedMilestoneEdit: item.planSnapshot?.allowAssignedMilestoneEdit === true,
-          isPurchased: true,
+          // task.orderId is the persisted, schema-backed link. There is no
+          // isPurchased flag: Mongoose silently dropped it, so guards that read
+          // it never ran.
           orderId: order._id,
           commissionSource: orderCommissionSource,
           categoryId: item.categoryId,
@@ -4564,13 +4704,15 @@ router.post('/orders/:orderId/reject', async (req, res) => {
     }
     
     // Find client's wallet and refund. A UPI order never deducted credits, so
-    // there is nothing to refund and the wallet must never be credited here.
+    // there is nothing to refund and the wallet must never be credited here -
+    // not even when the client has recorded a payment claim.
     const isUpiOrder = order.paymentMethod === 'UPI';
     let refundTx = null;
     // Source-wise refund amounts, kept outside the block so the rejection
     // message and email can state exactly where the credits were returned.
     let subscriptionRefund = 0;
     let walletRefund = 0;
+    let refundTotal = 0;
 
     if (!isUpiOrder) {
       const wallet = await Wallet.findOne({ clientId: order.clientId }).session(session);
@@ -4579,43 +4721,54 @@ router.post('/orders/:orderId/reject', async (req, res) => {
         return res.status(404).json({ error: 'Client wallet not found' });
       }
 
-      // Refund each credit source exactly as it was deducted. Orders created
-      // before the split snapshot carry no values, so their full amount is
-      // returned to wallet credits - the behaviour that existed before.
-      const hasSplit = (Number(order.subscriptionCreditsUsed) || 0) > 0
-        || (Number(order.walletCreditsUsed) || 0) > 0;
-      const subscriptionRefundUsed = hasSplit ? (Number(order.subscriptionCreditsUsed) || 0) : 0;
-      const walletRefundUsed = hasSplit ? (Number(order.walletCreditsUsed) || 0) : order.totalAmount;
-      subscriptionRefund = subscriptionRefundUsed;
-      walletRefund = walletRefundUsed;
+      // Restore each source exactly as it was deducted; never the order price.
+      subscriptionRefund = Number(order.subscriptionCreditsUsed) || 0;
+      walletRefund = Number(order.walletCreditsUsed) || 0;
+      refundTotal = subscriptionRefund + walletRefund;
 
-      // Create refund transaction
-      refundTx = await WalletTransaction.create([{
-        walletId: wallet._id,
-        type: TRANSACTION_TYPES.ORDER_REFUND || 'ORDER_REFUND',
-        amount: order.totalAmount,
-        credits: order.totalAmount,
-        description: `Refund for rejected order ${order.orderId} (${subscriptionRefund} subscription + ${walletRefund} wallet)${reason ? ': ' + reason : ''}`,
-        referenceId: order._id,
-        referenceModel: 'Order',
-      }], { session });
+      // Orders created before the split snapshot carry no source values. The
+      // ledger is then the only proof of what was actually charged, so restore
+      // the recorded ORDER_PAYMENT amount instead of assuming the order total.
+      if (refundTotal === 0 && order.transactionId) {
+        const paymentTx = await WalletTransaction.findById(order.transactionId).session(session);
+        if (paymentTx && paymentTx.type === 'ORDER_PAYMENT') {
+          walletRefund = Math.min(
+            Math.abs(Number(paymentTx.amount) || 0),
+            Number(order.totalAmount) || 0
+          );
+          refundTotal = walletRefund;
+        }
+      }
 
-      // Update wallet balance by source — never move one credit type into another.
-      await Wallet.findByIdAndUpdate(wallet._id, {
-        $inc: { subscriptionCredits: subscriptionRefund, walletCredits: walletRefund },
-      }, { session });
+      // No deduction means no refund: never mint credits on rejection.
+      if (refundTotal > 0) {
+        refundTx = await WalletTransaction.create([{
+          walletId: wallet._id,
+          type: TRANSACTION_TYPES.ORDER_REFUND || 'ORDER_REFUND',
+          amount: refundTotal,
+          credits: refundTotal,
+          description: `Refund for rejected order ${order.orderId} (${subscriptionRefund} subscription + ${walletRefund} wallet)${reason ? ': ' + reason : ''}`,
+          referenceId: order._id,
+        }], { session });
+
+        // Update wallet balance by source — never move one credit type into another.
+        await Wallet.findByIdAndUpdate(wallet._id, {
+          $inc: { subscriptionCredits: subscriptionRefund, walletCredits: walletRefund },
+        }, { session });
+      }
     }
 
-    // Update order status
+    // Update order status. Payment status is only marked refunded when a refund
+    // transaction was actually written.
     order.orderStatus = ORDER_STATUS.REJECTED;
-    order.paymentStatus = isUpiOrder ? order.paymentStatus : PAYMENT_STATUS.REFUNDED;
-    order.rejectedBy = adminId;
-    order.rejectedAt = new Date();
-    order.rejectionReason = reason || 'Order rejected by admin';
-    if (!isUpiOrder) {
+    if (refundTx) {
+      order.paymentStatus = PAYMENT_STATUS.REFUNDED;
       order.refundedAt = new Date();
       order.refundTransactionId = refundTx[0]._id;
     }
+    order.rejectedBy = adminId;
+    order.rejectedAt = new Date();
+    order.rejectionReason = reason || 'Order rejected by admin';
     await order.save({ session });
     
     await session.commitTransaction();
@@ -4624,7 +4777,9 @@ router.post('/orders/:orderId/reject', async (req, res) => {
     try {
       const rejectionMessage = isUpiOrder
         ? `Your order ${order.orderId} was rejected. No credits were deducted for this UPI payment.${reason ? ' Reason: ' + reason : ''}`
-        : `Your order ${order.orderId} was rejected. ${subscriptionRefund} subscription credits and ${walletRefund} wallet credits have been returned to their original sources.${reason ? ' Reason: ' + reason : ''}`;
+        : refundTx
+          ? `Your order ${order.orderId} was rejected. ${subscriptionRefund} subscription credits and ${walletRefund} wallet credits have been returned to their original sources.${reason ? ' Reason: ' + reason : ''}`
+          : `Your order ${order.orderId} was rejected. No credits were deducted for this order, so no refund was issued.${reason ? ' Reason: ' + reason : ''}`;
       await createNotification({
         recipientId: order.clientId,
         type: NOTIFICATION_TYPES.ORDER_REJECTED || 'ORDER_REJECTED',
@@ -4655,7 +4810,9 @@ router.post('/orders/:orderId/reject', async (req, res) => {
         title: 'Order Rejected',
         body: isUpiOrder
           ? `Your order ${order.orderId} was rejected.${reason ? ' Reason: ' + reason : ''}`
-          : `Your order ${order.orderId} was rejected. ${order.totalAmount} credits refunded.${reason ? ' Reason: ' + reason : ''}`
+          : refundTx
+            ? `Your order ${order.orderId} was rejected. ${refundTotal} credits refunded.${reason ? ' Reason: ' + reason : ''}`
+            : `Your order ${order.orderId} was rejected. No credits were deducted, so no refund was issued.${reason ? ' Reason: ' + reason : ''}`
       }, {
         type: 'order_event',
         orderId: String(order._id),
@@ -4670,12 +4827,14 @@ router.post('/orders/:orderId/reject', async (req, res) => {
       success: true,
       message: isUpiOrder
         ? 'Order rejected. No wallet refund was required for this UPI payment.'
-        : `Order rejected and ${order.totalAmount} credits refunded.`,
+        : refundTotal > 0
+          ? `Order rejected and ${refundTotal} credits refunded.`
+          : 'Order rejected. No credits were deducted, so no refund was issued.',
       order: {
         orderId: order.orderId,
         orderStatus: order.orderStatus,
         paymentStatus: order.paymentStatus,
-        refundAmount: isUpiOrder ? 0 : order.totalAmount,
+        refundAmount: isUpiOrder ? 0 : refundTotal,
       },
     });
   } catch (err) {

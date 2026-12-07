@@ -6,6 +6,21 @@ import IconPicker from '../components/IconPicker';
 import ProgressWithFlag from '../components/ProgressWithFlag';
 import MilestoneQuickPanel from '../components/MilestoneQuickPanel';
 
+// Refund truth for a task: the server restores only the recorded per-pool
+// deduction, so the UI must never promise more than that.
+const getTaskRefundInfo = (task) => {
+  const charged = Number(task?.creditsUsed) || 0;
+  const subscription = Number(task?.subscriptionCreditsUsed) || 0;
+  const wallet = Number(task?.walletCreditsUsed) || 0;
+  return {
+    charged,
+    subscription,
+    wallet,
+    hasSourceSplit: (subscription + wallet) === charged,
+    alreadyRefunded: Boolean(task?.creditsRefundedAt),
+  };
+};
+
 const Tasks = () => {
   const navigate = useNavigate();
   const [tasks, setTasks] = useState([]);
@@ -207,12 +222,27 @@ const Tasks = () => {
 
   // Trash system handlers
   const handleTrashTask = async (taskId) => {
-    if (!window.confirm('Move this task to trash? You can restore it later.')) return;
+    const task = tasks.find(t => (t.id || t._id) === taskId);
+    if (task?.orderId) {
+      setToast('This task belongs to an order. Reject the order instead.');
+      setTimeout(() => setToast(null), 4000);
+      return;
+    }
+    const refundInfo = getTaskRefundInfo(task);
+    const confirmation = refundInfo.alreadyRefunded
+      ? 'Move this task to trash? Credits for this task were already refunded, so no further refund will be issued. You can restore the task later.'
+      : refundInfo.charged > 0 && !refundInfo.hasSourceSplit
+        ? 'Move this task to trash? This task has no recorded credit-source split, so no automatic refund will be issued. Adjust the client wallet manually afterwards. You can restore the task later.'
+        : refundInfo.charged > 0
+          ? `Move this task to trash? ${refundInfo.charged} credits will be refunded (${refundInfo.subscription} subscription + ${refundInfo.wallet} wallet). You can restore the task later.`
+          : 'Move this task to trash? No credits were charged, so no refund will be issued. You can restore it later.';
+    if (!window.confirm(confirmation)) return;
     setTrashLoading(taskId);
     try {
-      await api.patch(`/admin/tasks/${taskId}/trash`);
-      setToast('Task moved to trash');
-      setTimeout(() => setToast(null), 3000);
+      const trashResponse = await api.patch(`/admin/tasks/${taskId}/trash`);
+      const data = trashResponse.data || {};
+      setToast(data.message || 'Task moved to trash');
+      setTimeout(() => setToast(null), data.requiresManualAdjustment ? 7000 : 3000);
       // Re-fetch
       const params = {};
       if (filters.fromDate) params.fromDate = filters.fromDate;
@@ -485,9 +515,9 @@ const Tasks = () => {
     try {
       const taskId = approvalModal.task.id || approvalModal.task._id;
       
-      await api.post(`/admin/tasks/${taskId}/reject`, { reason: rejectReason });
+      const res = await api.post(`/admin/tasks/${taskId}/reject`, { reason: rejectReason });
       
-      setToast('Task rejected and wallet refunded');
+      setToast(res.data?.message || 'Task rejected with no refund');
       setApprovalModal({ open: false, task: null });
       setShowRejectConfirm(false);
       setRejectReason('');
@@ -530,11 +560,24 @@ const Tasks = () => {
 
   // PHASE 7: Quick Reject (no modal)
   const handleQuickReject = async (task) => {
-    if (!window.confirm('Reject this task and refund credits?')) return;
+    if (task.orderId) {
+      setToast('This task belongs to an order. Reject the order instead.');
+      setTimeout(() => setToast(null), 4000);
+      return;
+    }
+    const refundInfo = getTaskRefundInfo(task);
+    const confirmation = refundInfo.alreadyRefunded
+      ? 'Reject this task? Credits were already refunded, so no further refund will be issued.'
+      : refundInfo.charged > 0 && !refundInfo.hasSourceSplit
+        ? 'Reject this task? It has no recorded credit-source split, so no automatic refund will be issued. Adjust the client wallet manually afterwards.'
+        : refundInfo.charged > 0
+          ? `Reject this task and refund ${refundInfo.charged} credits (${refundInfo.subscription} subscription + ${refundInfo.wallet} wallet)?`
+          : 'Reject this task? No credits were charged, so no refund will be issued.';
+    if (!window.confirm(confirmation)) return;
     try {
       const taskId = task.id || task._id;
-      await api.post(`/admin/tasks/${taskId}/reject`, { reason: 'Rejected by admin' });
-      setToast('Task rejected, credits refunded');
+      const res = await api.post(`/admin/tasks/${taskId}/reject`, { reason: 'Rejected by admin' });
+      setToast(res.data?.message || 'Task rejected with no refund');
       const tasksResponse = await api.get('/admin/tasks');
       setTasks(tasksResponse.data.tasks || []);
       setTimeout(() => setToast(null), 2000);
@@ -543,6 +586,9 @@ const Tasks = () => {
       setTimeout(() => setToast(null), 3000);
     }
   };
+
+  // Refund truth for the task currently open in the approval modal.
+  const approvalRefundInfo = getTaskRefundInfo(approvalModal.task);
 
   // PHASE 7: Bulk Select Toggle
   const toggleTaskSelection = (taskId) => {
@@ -1426,7 +1472,7 @@ const Tasks = () => {
                       {trashLoading === (task.id || task._id) ? '...' : '↩️ Restore'}
                     </button>
                   ) : (
-                    !task.isPurchased && !task.isListedInPlans && (
+                    !task.orderId && !task.isListedInPlans && (
                       <button
                         onClick={() => handleTrashTask(task.id || task._id)}
                         disabled={trashLoading === (task.id || task._id)}
@@ -2684,7 +2730,7 @@ const Tasks = () => {
 
                   <div>
                     <label style={{ fontSize: '11px', fontWeight: '600', color: '#64748b', textTransform: 'uppercase' }}>Credits Charged</label>
-                    <p style={{ fontSize: '20px', fontWeight: '800', color: '#10b981', marginTop: '4px' }}>{approvalModal.task.creditsUsed || approvalModal.task.creditCost} credits</p>
+                    <p style={{ fontSize: '20px', fontWeight: '800', color: '#10b981', marginTop: '4px' }}>{Number(approvalModal.task.creditsUsed) || 0} credits</p>
                   </div>
 
                   {approvalModal.task.featureImage && (
@@ -2798,7 +2844,13 @@ const Tasks = () => {
               {showRejectConfirm ? (
                 <div>
                   <p style={{ fontSize: '14px', fontWeight: '600', color: '#dc2626', marginBottom: '12px' }}>
-                    Are you sure you want to reject this task? The client will be refunded {approvalModal.task?.creditsUsed || approvalModal.task?.creditCost || 0} credits.
+                    {approvalRefundInfo.alreadyRefunded
+                      ? 'Are you sure you want to reject this task? Its credits were already refunded, so no further refund will be issued.'
+                      : approvalRefundInfo.charged > 0 && !approvalRefundInfo.hasSourceSplit
+                        ? 'Are you sure you want to reject this task? It has no recorded credit-source split, so no automatic refund will be issued. Adjust the client wallet manually afterwards.'
+                        : approvalRefundInfo.charged > 0
+                          ? `Are you sure you want to reject this task? The client will be refunded ${approvalRefundInfo.charged} credits (${approvalRefundInfo.subscription} subscription + ${approvalRefundInfo.wallet} wallet).`
+                          : 'Are you sure you want to reject this task? No credits were charged, so no refund will be issued.'}
                   </p>
                   <textarea
                     value={rejectReason}
@@ -2818,7 +2870,7 @@ const Tasks = () => {
                       disabled={rejecting}
                       style={{ padding: '10px 20px', backgroundColor: '#dc2626', color: '#fff', borderRadius: '10px', border: 'none', fontWeight: '600', cursor: rejecting ? 'not-allowed' : 'pointer' }}
                     >
-                      {rejecting ? 'Rejecting...' : 'Confirm Reject & Refund'}
+                      {rejecting ? 'Rejecting...' : (approvalRefundInfo.charged > 0 && approvalRefundInfo.hasSourceSplit && !approvalRefundInfo.alreadyRefunded ? 'Confirm Reject & Refund' : 'Confirm Reject')}
                     </button>
                   </div>
                 </div>
@@ -2837,12 +2889,15 @@ const Tasks = () => {
                   </button>
                   <button 
                     onClick={() => setShowRejectConfirm(true)}
-                    disabled={approving || rejecting}
+                    disabled={approving || rejecting || Boolean(approvalModal.task?.orderId)}
+                    title={approvalModal.task?.orderId ? 'This task belongs to an order. Reject the order instead.' : undefined}
                     style={{ 
                       padding: '12px 24px', backgroundColor: '#fef2f2', color: '#dc2626', borderRadius: '12px', 
-                      border: '1px solid #fecaca', fontWeight: '600', cursor: 'pointer'
+                      border: '1px solid #fecaca', fontWeight: '600',
+                      cursor: approvalModal.task?.orderId ? 'not-allowed' : 'pointer',
+                      opacity: approvalModal.task?.orderId ? 0.6 : 1
                     }}
-                  >Reject</button>
+                  >{approvalModal.task?.orderId ? 'Reject via Order' : 'Reject'}</button>
                 </div>
               )}
             </div>

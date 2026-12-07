@@ -14,6 +14,65 @@ export const loadAdminJourneyInputs = async (task, signal) => {
   return response.data[task.orderOnly ? 'order' : 'task'];
 };
 
+// Refund truth for a task, mirrored from Tasks.jsx: the server restores only
+// the recorded per-pool deduction, so the confirmation must never promise more
+// than the server can issue.
+const getTaskRefundInfo = (task) => {
+  const charged = Number(task?.creditsUsed) || 0;
+  const subscription = Number(task?.subscriptionCreditsUsed) || 0;
+  const wallet = Number(task?.walletCreditsUsed) || 0;
+  return {
+    charged,
+    subscription,
+    wallet,
+    hasSourceSplit: (subscription + wallet) === charged,
+    alreadyRefunded: Boolean(task?.creditsRefundedAt) || (Number(task?.creditsRefunded) || 0) > 0,
+  };
+};
+
+const isRefundableTask = (task) => {
+  const info = getTaskRefundInfo(task);
+  return info.charged > 0 && info.hasSourceSplit && !info.alreadyRefunded;
+};
+
+const describeTaskRejectRefund = (order, isOrderLinked, linkedOrder = null) => {
+  const question = 'Are you sure you want to reject this order?';
+  if (isOrderLinked) {
+    // Task credits do not describe the linked order's payment. Use the order
+    // detail response and leave ledger-only eligibility to the existing server flow.
+    if (!linkedOrder) {
+      return `${question} Refund eligibility must be verified from the linked order. No refund is guaranteed.`;
+    }
+    if (linkedOrder.orderStatus !== 'PENDING_APPROVAL') {
+      return `${question} This order is not pending approval and cannot be rejected. No refund will be issued by this action.`;
+    }
+    if (linkedOrder.paymentMethod === 'UPI') {
+      return `${question} No credits were deducted for this UPI order, so no credit refund will be issued.`;
+    }
+    const subscription = Number(linkedOrder.subscriptionCreditsUsed) || 0;
+    const wallet = Number(linkedOrder.walletCreditsUsed) || 0;
+    const charged = subscription + wallet;
+    if (charged > 0) {
+      return `${question} If rejection succeeds, ${charged} credits will be returned to their original sources: ${subscription} Subscription Credits + ${wallet} Wallet Credits.`;
+    }
+    if (linkedOrder.transactionId && (Number(linkedOrder.totalAmount) || 0) > 0) {
+      return `${question} This order has no recorded credit-source split. A refund is available only if the server verifies a qualifying recorded order payment; any eligible amount will be returned as Wallet Credits, capped at the order total. Without a qualifying deduction, no refund will be issued.`;
+    }
+    return `${question} No refundable credit deduction is recorded for this order, so no refund will be issued.`;
+  }
+  const info = getTaskRefundInfo(order);
+  if (info.alreadyRefunded) {
+    return `${question} Credits for this task were already refunded, so no further refund will be issued.`;
+  }
+  if (info.charged > 0 && !info.hasSourceSplit) {
+    return `${question} This task has no recorded credit-source split, so an automatic refund is unavailable. Reject it, then adjust the client's Subscription or Wallet credits manually.`;
+  }
+  if (info.charged > 0) {
+    return `${question} ${info.charged} credits will be returned to their original sources: ${info.subscription} Subscription Credits + ${info.wallet} Wallet Credits.`;
+  }
+  return `${question} No credits were charged for this task, so no refund will be issued.`;
+};
+
 const Dashboard = () => {
   const navigate = useNavigate();
   const [dashboardData, setDashboardData] = useState(null);
@@ -102,13 +161,26 @@ const Dashboard = () => {
   const [pendingClients, setPendingClients] = useState([]);
   const [pendingLoading, setPendingLoading] = useState(false);
 
-  const handleRejectOrder = async (orderId) => {
-    if (!confirm('Are you sure you want to reject this order? The client will be refunded.')) return;
-    
+  const handleRejectOrder = async (order) => {
+    // Order-linked tasks are refunded only by the order rejection flow, which
+    // restores the exact source-wise amount that was deducted.
+    const isOrderLinked = Boolean(order.orderId);
     setRejectLoading(true);
     try {
-      await api.post(`/admin/tasks/${orderId}/reject`, { reason: 'Rejected by admin from dashboard' });
-      showToast('success', 'Order rejected and wallet refunded');
+      const linkedOrder = isOrderLinked
+        ? (await api.get(`/admin/orders/${order.orderId}`)).data?.order
+        : null;
+      if (isOrderLinked && !linkedOrder) {
+        showToast('error', 'Could not verify order refund eligibility. No rejection was sent.');
+        return;
+      }
+      if (!confirm(describeTaskRejectRefund(order, isOrderLinked, linkedOrder))) return;
+      const reason = 'Rejected by admin from dashboard';
+      const res = isOrderLinked
+        ? await api.post(`/admin/orders/${order.orderId}/reject`, { reason })
+        : await api.post(`/admin/tasks/${order.id || order._id}/reject`, { reason });
+      const refunded = Number(isOrderLinked ? res.data?.order?.refundAmount : res.data?.refundAmount) || 0;
+      showToast('success', refunded > 0 ? `Order rejected and ${refunded} credits refunded` : 'Order rejected with no refund');
       fetchData();
     } catch (err) {
       showToast('error', err.response?.data?.error || 'Failed to reject order');
@@ -1372,10 +1444,10 @@ const Dashboard = () => {
                         Approve
                       </button>
                       <button
-                        onClick={() => handleRejectOrder(order.id)}
+                        onClick={() => handleRejectOrder(order)}
                         disabled={rejectLoading}
                         style={{ padding: '7px 12px', backgroundColor: rejectLoading ? '#94a3b8' : '#ef4444', color: '#fff', border: 'none', borderRadius: '8px', fontSize: '12px', fontWeight: '600', cursor: rejectLoading ? 'not-allowed' : 'pointer', display: 'flex', alignItems: 'center', gap: '4px' }}
-                        title="Reject & Refund"
+                        title={order.orderId ? 'Reject order (refund eligibility checked on confirmation)' : isRefundableTask(order) ? 'Reject & Refund' : 'Reject (no automatic refund)'}
                       >
                         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
                         Reject
@@ -1385,7 +1457,7 @@ const Dashboard = () => {
                 ))}
               </div>
               <p style={{ fontSize: '12px', color: '#94a3b8', marginTop: '10px', textAlign: 'center' }}>
-                Approve to review task details • Reject will refund wallet
+                Approve to review task details • Reject refunds only the credits actually charged
               </p>
             </div>
           );

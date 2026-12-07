@@ -112,6 +112,10 @@ async function purchaseTaskFromTemplate(clientId, templateId, taskOptions = {}) 
       description: template.description,
       creditCost: template.creditCost,
       creditsUsed: template.creditCost,
+      // SOURCE SNAPSHOT: what each pool actually paid, so a later refund can
+      // restore the original source instead of guessing.
+      subscriptionCreditsUsed: subDeduct,
+      walletCreditsUsed: walletDeduct,
       // AUDIT METADATA: records that the purchase consumed credits. It never
       // suppresses plan commission — payment commission (on the recharge) and
       // plan commission (on the credits consumed here) are independent.
@@ -226,6 +230,10 @@ async function assignTaskToClient(adminId, clientId, taskDetails) {
       description: taskDetails.description,
       creditCost: taskDetails.creditCost,
       creditsUsed: finalChargeAmount,
+      // SOURCE SNAPSHOT: what each pool actually paid, so a later refund can
+      // restore the original source instead of guessing.
+      subscriptionCreditsUsed: subDeduct,
+      walletCreditsUsed: walletDeduct,
       // AUDIT METADATA: records that the assignment consumed credits. It never
       // suppresses plan commission — payment commission and plan commission are
       // independent sources.

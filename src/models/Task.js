@@ -44,6 +44,20 @@ const taskSchema = new mongoose.Schema(
       default: 0,
       min: 0,
     },
+    // SOURCE-WISE DEDUCTION SNAPSHOT: the exact amount each credit pool paid
+    // for this task when it was purchased/assigned. A task created before this
+    // field existed keeps 0/0, which never equals a positive creditsUsed - that
+    // mismatch is how the refund guards detect an unrecoverable legacy split.
+    subscriptionCreditsUsed: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    walletCreditsUsed: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
     deadline: {
       type: Date,
       default: null,
@@ -539,6 +553,17 @@ const taskSchema = new mongoose.Schema(
       default: false,
     },
     deletedAt: {
+      type: Date,
+      default: null,
+    },
+    // REFUND IDEMPOTENCY: how much was actually returned and when. The marker
+    // survives restore, so Trash -> Restore -> Trash can never refund twice.
+    creditsRefunded: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    creditsRefundedAt: {
       type: Date,
       default: null,
     },
