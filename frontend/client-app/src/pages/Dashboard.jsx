@@ -3,6 +3,7 @@ import { useNavigate, useLocation } from 'react-router-dom';
 import api from '../services/api';
 import Header from '../components/Header';
 import WorkflowTimeline from '../components/WorkflowTimeline';
+import PendingPaymentReminder from '../components/PendingPaymentReminder';
 import { getCurrentUser, isAuthenticated } from '../services/authService';
 import { readCache, cachedFetch } from '../services/smartCache';
 
@@ -215,6 +216,19 @@ const Dashboard = () => {
     if (dashRes.ok) { setDashStats(dashRes.data || null); setDashStatsError(false); }
     else { setDashStats(null); setDashStatsError(true); }
   };
+
+  // Refresh ONLY the order list. The Pending Payment reminder uses it to drop a
+  // row as soon as Admin verifies or rejects it — no other endpoint is re-hit.
+  const refreshOrders = useCallback(async () => {
+    if (!isAuthenticated()) return;
+    try {
+      const res = await api.get('/client/orders');
+      setOrders(res.data?.orders || []);
+      setOrdersError(false);
+    } catch {
+      // Keep the last known list: a failed refresh must never look like "no orders".
+    }
+  }, []);
 
   const handleViewNotice = useCallback(async (notice) => {
     const request = ++noticeRequest.current;
@@ -444,6 +458,13 @@ const Dashboard = () => {
             </button>
           )}
         </div>
+
+        {/* PENDING PAYMENT — compact, non-blocking reminder for unpaid UPI plan
+            orders. Derived from the same /client/orders payload above; it never
+            opens a popup and never creates an order or payment request. */}
+        {isAuthenticated() && (
+          <PendingPaymentReminder orders={orders} onOrdersChanged={refreshOrders} />
+        )}
 
         {/* COMMISSION GENERATED — the existing Earnings strip, repositioned to its place in the
             approved sequence (after work metrics, before the banner). Same real client data from

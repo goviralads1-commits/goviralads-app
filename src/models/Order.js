@@ -204,6 +204,13 @@ const orderSchema = new mongoose.Schema(
       ref: 'RechargeIntent',
       default: null,
     },
+    // The client's own statement that they completed the UPI transfer. This is
+    // an unverified CLAIM only: it never changes paymentStatus/orderStatus and
+    // Admin bank-receipt verification stays mandatory. Null until claimed.
+    clientPaymentClaimedAt: {
+      type: Date,
+      default: null,
+    },
     // Set only for orders created from a Subscription bundle. It is the
     // idempotency anchor that keeps one bundle from producing two pending
     // orders (see the partial unique index below).

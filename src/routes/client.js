@@ -211,6 +211,9 @@ function serializePlanPurchaseOrder(order) {
     reference: order.paymentReference || null,
     paymentMethod: order.paymentMethod,
     paymentStatus: order.paymentStatus,
+    // True only when the client told us they paid. It is never a verification:
+    // Admin bank-receipt approval still decides the final payment status.
+    paymentClaimed: Boolean(order.clientPaymentClaimedAt),
     status: order.orderStatus,
     createdAt: order.createdAt,
   };
@@ -5279,6 +5282,7 @@ router.get('/orders', async (req, res) => {
         totalAmount: order.totalAmount,
         paymentMethod: order.paymentMethod,
         paymentStatus: order.paymentStatus,
+        paymentClaimed: Boolean(order.clientPaymentClaimedAt),
         paymentReference: order.paymentReference || null,
         orderStatus: order.orderStatus,
         rejectionReason: order.rejectionReason,
@@ -5319,6 +5323,7 @@ router.get('/orders/:orderId', async (req, res) => {
         totalAmount: order.totalAmount,
         paymentMethod: order.paymentMethod,
         paymentStatus: order.paymentStatus,
+        paymentClaimed: Boolean(order.clientPaymentClaimedAt),
         paymentReference: order.paymentReference || null,
         orderStatus: order.orderStatus,
         rejectionReason: order.rejectionReason,
@@ -5337,6 +5342,123 @@ router.get('/orders/:orderId', async (req, res) => {
   } catch (err) {
     console.error('[CLIENT/ORDERS] Fetch single error:', err);
     return res.status(500).json({ error: 'Failed to fetch order' });
+  }
+});
+
+// GET /client/orders/:orderId/payment-window
+// Read-only resume support for the Pending Payment reminder. It returns the
+// stored UPI window that produced this exact order so the client reopens the
+// same payment (same reference, same UPI URI). It NEVER creates an order, a
+// request, an intent or a reference, and it never treats the window as paid.
+router.get('/orders/:orderId/payment-window', async (req, res) => {
+  try {
+    const clientId = req.user.id;
+    const { orderId } = req.params;
+
+    if (!mongoose.Types.ObjectId.isValid(orderId)) {
+      return res.status(404).json({ error: 'Order not found' });
+    }
+
+    const order = await Order.findOne({ _id: orderId, clientId }).lean().exec();
+    if (!order) {
+      return res.status(404).json({ error: 'Order not found' });
+    }
+
+    if (order.paymentMethod !== 'UPI') {
+      return res.status(409).json({ error: 'This order is not an online payment.' });
+    }
+
+    if (order.orderStatus === ORDER_STATUS.REJECTED) {
+      return res.status(409).json({ error: 'This order was not approved. Open the order to see the reason.' });
+    }
+
+    if (order.paymentStatus !== PAYMENT_STATUS.PENDING || order.orderStatus !== ORDER_STATUS.PENDING_APPROVAL) {
+      return res.status(409).json({ error: 'This order is no longer awaiting payment.' });
+    }
+
+    if (!order.intentId) {
+      return res.status(409).json({ error: 'The payment window for this order is no longer available.' });
+    }
+
+    const intent = await RechargeIntent.findOne({
+      _id: order.intentId,
+      clientId,
+      purpose: PAYMENT_INTENT_PURPOSE.PLAN_PURCHASE,
+    }).lean().exec();
+
+    if (!intent) {
+      return res.status(409).json({ error: 'The payment window for this order is no longer available.' });
+    }
+
+    // The stored window must describe exactly this order, otherwise the client
+    // would be shown an amount or reference that does not belong to it.
+    if (
+      Number(intent.amount) !== Number(order.totalAmount)
+      || intent.reference !== order.paymentReference
+    ) {
+      console.error('[CLIENT/ORDER PAYMENT WINDOW] Mismatch for order', order._id.toString());
+      return res.status(409).json({ error: 'The payment window for this order is no longer available.' });
+    }
+
+    return res.status(200).json({
+      intent: serializeRechargeIntent(intent),
+      order: serializePlanPurchaseOrder(order),
+    });
+  } catch (err) {
+    console.error('[CLIENT/ORDER PAYMENT WINDOW] Fetch error:', err);
+    return res.status(500).json({ error: 'Failed to load the payment window' });
+  }
+});
+
+// POST /client/orders/:orderId/payment-claim
+// Records the client's OWN statement that they completed the transfer. This is
+// a CLAIM, not a verification: paymentStatus/orderStatus are never changed here
+// and Admin bank-receipt approval remains mandatory. It never creates an order,
+// request, intent or reference, so the same-order resume path stays duplicate-free.
+router.post('/orders/:orderId/payment-claim', async (req, res) => {
+  try {
+    const clientId = req.user.id;
+    const { orderId } = req.params;
+
+    if (!mongoose.Types.ObjectId.isValid(orderId)) {
+      return res.status(404).json({ error: 'Order not found' });
+    }
+
+    const order = await Order.findOne({ _id: orderId, clientId }).exec();
+    if (!order) {
+      return res.status(404).json({ error: 'Order not found' });
+    }
+
+    if (order.paymentMethod !== 'UPI') {
+      return res.status(409).json({ error: 'This order is not an online payment.' });
+    }
+
+    if (order.paymentStatus !== PAYMENT_STATUS.PENDING || order.orderStatus !== ORDER_STATUS.PENDING_APPROVAL) {
+      return res.status(409).json({ error: 'This order is no longer awaiting payment.' });
+    }
+
+    // First claim wins; repeated taps are a no-op. The conditional filter also
+    // guarantees this write can never touch paymentStatus or orderStatus.
+    await Order.updateOne(
+      {
+        _id: order._id,
+        clientId,
+        paymentStatus: PAYMENT_STATUS.PENDING,
+        orderStatus: ORDER_STATUS.PENDING_APPROVAL,
+        clientPaymentClaimedAt: null,
+      },
+      { $set: { clientPaymentClaimedAt: new Date() } }
+    ).exec();
+
+    const claimedOrder = await Order.findOne({ _id: order._id, clientId }).lean().exec();
+    if (!claimedOrder) {
+      return res.status(404).json({ error: 'Order not found' });
+    }
+
+    return res.status(200).json({ order: serializePlanPurchaseOrder(claimedOrder) });
+  } catch (err) {
+    console.error('[CLIENT/ORDER PAYMENT CLAIM] Failed:', err);
+    return res.status(500).json({ error: 'Failed to save your payment confirmation' });
   }
 });
 

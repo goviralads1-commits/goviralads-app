@@ -63,10 +63,14 @@ const SummaryRow = ({ label, children }) => (
   </div>
 );
 
-const UpiRechargePanel = ({ intent, paidRequest, submitting, error, onPay, onBack, onDone, purpose = 'WALLET_RECHARGE', initialMethod = null }) => {
+const UpiRechargePanel = ({ intent, paidRequest, submitting, error, onPay, onBack, onDone, purpose = 'WALLET_RECHARGE', initialMethod = null, onPaymentClaimed = null, paymentClaimed = false }) => {
   const isSubscription = purpose === 'SUBSCRIPTION';
   // A service-plan order (Plans tab / Cart) pays for plans, not credits.
   const isPlanPurchase = purpose === 'PLAN_PURCHASE';
+  // "I've paid" is an UNVERIFIED client claim. It only changes the copy on this
+  // screen: the order stays PENDING until Admin verifies the bank receipt.
+  const claimed = isPlanPurchase && Boolean(paymentClaimed || paidRequest?.paymentClaimed);
+  const canAskClaim = isPlanPurchase && !claimed && typeof onPaymentClaimed === 'function';
   // Credits come from the server snapshot, so the number shown here is exactly
   // what admin approval grants (it already includes bonus-coupon credits).
   const snapshotCredits = Number(intent.totalCredits);
@@ -80,6 +84,11 @@ const UpiRechargePanel = ({ intent, paidRequest, submitting, error, onPay, onBac
   const [qrFailed, setQrFailed] = useState(false);
   const [copied, setCopied] = useState(false);
   const [payError, setPayError] = useState('');
+  // Plan purchases only: one-time acknowledgement that the client paid, and
+  // the local toggle that reveals the same payment window after "Not yet".
+  const [claimBusy, setClaimBusy] = useState(false);
+  const [claimError, setClaimError] = useState('');
+  const [payDetailsOpen, setPayDetailsOpen] = useState(false);
   // Returning from the UPI app only proves the browser regained focus — it is
   // never treated as payment confirmation.
   const [returnedFromApp, setReturnedFromApp] = useState(false);
@@ -171,6 +180,22 @@ const UpiRechargePanel = ({ intent, paidRequest, submitting, error, onPay, onBac
     copyTimerRef.current = setTimeout(() => setCopied(false), 2000);
   };
 
+  // Stores the client's own claim. The server saves only a timestamp — this can
+  // never mark the order paid, so Admin verification remains mandatory.
+  const handleClaimPaid = async () => {
+    if (claimBusy || typeof onPaymentClaimed !== 'function') return;
+    setClaimError('');
+    setClaimBusy(true);
+    try {
+      const saved = await onPaymentClaimed();
+      if (saved === false) setClaimError('Could not save your confirmation. Please try again.');
+    } catch (err) {
+      setClaimError(err?.message || 'Could not save your confirmation. Please try again.');
+    } finally {
+      setClaimBusy(false);
+    }
+  };
+
   // Records the attempt on the server BEFORE opening the UPI app. If recording
   // fails the app is never opened, so the client cannot pay against an
   // untracked order. Mobile browsers can refuse a `upi://` handoff that happens
@@ -201,14 +226,16 @@ const UpiRechargePanel = ({ intent, paidRequest, submitting, error, onPay, onBac
             ⏳
           </div>
           <h3 style={{ fontSize: '18px', fontWeight: '800', color: '#0f172a', margin: '0 0 6px 0' }}>
-            Payment In Progress
+            {claimed ? 'Payment Received' : 'Payment In Progress'}
           </h3>
           <p style={{ fontSize: '13px', color: '#64748b', margin: 0, lineHeight: 1.5 }}>
-            {isSubscription
-              ? 'Your payment request has been sent for verification. Your subscription will be activated after Admin approval.'
-              : isPlanPurchase
-                ? 'Your payment request has been sent for verification. Your order will be approved and your tasks created only after Admin approval.'
-                : 'Your payment request has been sent for verification. Your credits will be added after Admin approval.'}
+            {claimed
+              ? 'Your payment confirmation was received. Admin verification is still pending — no further payment is needed.'
+              : isSubscription
+                ? 'Your payment request has been sent for verification. Your subscription will be activated after Admin approval.'
+                : isPlanPurchase
+                  ? 'Your payment request has been sent for verification. Your order will be approved and your tasks created only after Admin approval.'
+                  : 'Your payment request has been sent for verification. Your credits will be added after Admin approval.'}
           </p>
         </div>
 
@@ -223,9 +250,54 @@ const UpiRechargePanel = ({ intent, paidRequest, submitting, error, onPay, onBac
           <SummaryRow label="Order Reference">{paidRequest.reference || intent.reference}</SummaryRow>
           <SummaryRow label="Payment Method">UPI</SummaryRow>
           <SummaryRow label="Status">
-            <span style={{ color: '#4338ca' }}>Payment In Progress</span>
+            <span style={{ color: '#4338ca' }}>
+              {claimed ? 'Payment Received – Awaiting Verification' : 'Payment In Progress'}
+            </span>
           </SummaryRow>
         </div>
+
+        {canAskClaim && !payDetailsOpen && (
+          <div style={{
+            backgroundColor: '#eef2ff', border: '1px solid #c7d2fe', borderRadius: '12px',
+            padding: '12px 14px', marginBottom: '16px'
+          }}>
+            <p style={{ fontSize: '13px', fontWeight: '700', color: '#312e81', margin: '0 0 4px 0' }}>
+              Have you completed this payment?
+            </p>
+            <p style={{ fontSize: '12px', color: '#475569', margin: '0 0 10px 0', lineHeight: 1.5 }}>
+              This only tells Admin to check your payment. It never marks the order paid.
+            </p>
+            <div style={{ display: 'flex', gap: '10px' }}>
+              <button
+                type="button"
+                onClick={handleClaimPaid}
+                disabled={claimBusy}
+                style={{
+                  flex: 1, padding: '10px', borderRadius: '10px', border: 'none',
+                  background: 'linear-gradient(135deg, #6366f1 0%, #4f46e5 100%)', color: '#fff',
+                  fontSize: '13px', fontWeight: '700', cursor: claimBusy ? 'not-allowed' : 'pointer'
+                }}
+              >
+                {claimBusy ? 'Saving…' : "I've paid"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setPayDetailsOpen(true)}
+                disabled={claimBusy}
+                style={{
+                  flex: 1, padding: '10px', borderRadius: '10px', border: '1px solid #c7d2fe',
+                  background: '#fff', color: '#4338ca', fontSize: '13px', fontWeight: '700',
+                  cursor: claimBusy ? 'not-allowed' : 'pointer'
+                }}
+              >
+                Not yet
+              </button>
+            </div>
+            {claimError && (
+              <p style={{ fontSize: '12px', color: '#dc2626', margin: '8px 0 0 0' }}>{claimError}</p>
+            )}
+          </div>
+        )}
 
         {returnedFromApp && (
           <p style={{ fontSize: '12px', color: '#64748b', margin: '0 0 14px 0', textAlign: 'center' }}>
@@ -233,7 +305,7 @@ const UpiRechargePanel = ({ intent, paidRequest, submitting, error, onPay, onBac
           </p>
         )}
 
-        {isMobile && (
+        {!claimed && (!canAskClaim || payDetailsOpen) && isMobile && (
           <div style={{ textAlign: 'center', margin: '0 0 14px 0' }}>
             <p style={{ fontSize: '12px', color: '#64748b', margin: '0 0 8px 0' }}>
               UPI app did not open?
@@ -254,7 +326,7 @@ const UpiRechargePanel = ({ intent, paidRequest, submitting, error, onPay, onBac
 
         {/* Desktop cannot open a UPI app, so the QR the client was shown stays
             available until they finish paying. */}
-        {!isMobile && (
+        {!claimed && (!canAskClaim || payDetailsOpen) && !isMobile && (
           <div style={{ textAlign: 'center', marginBottom: '16px' }}>
             <p style={{ fontSize: '12px', color: '#64748b', margin: '0 0 8px 0' }}>
               Still need to pay? Scan this QR with your phone.
@@ -278,7 +350,9 @@ const UpiRechargePanel = ({ intent, paidRequest, submitting, error, onPay, onBac
           {isSubscription
             ? 'You can close this screen. This plan stays marked as Payment In Progress until Admin approval.'
             : isPlanPurchase
-              ? 'You can close this screen. This order stays marked as Payment In Progress until Admin verification.'
+              ? (claimed
+                ? 'You can close this screen. This order stays marked as Payment Received until Admin verification.'
+                : 'You can close this screen. This order stays marked as Payment In Progress until Admin verification.')
               : 'You can close this screen and check this same request in Recharge History at any time.'}
         </p>
 
