@@ -303,7 +303,7 @@ const Plans = () => {
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '16px' }}>
             {[1, 2, 3, 4, 5, 6].map(i => (
               <div key={i} style={{ backgroundColor: '#fff', borderRadius: '20px', overflow: 'hidden', boxShadow: '0 2px 12px rgba(0,0,0,0.06)' }}>
-                <div style={{ width: '100%', aspectRatio: '16/9', backgroundColor: '#e9ecef', animation: 'shimmer 1.5s infinite' }} />
+                <div style={{ width: '100%', aspectRatio: '1 / 1', borderRadius: 'inherit', backgroundColor: '#e9ecef', animation: 'shimmer 1.5s infinite' }} />
                 <div style={{ padding: '16px' }}>
                   <div style={{ width: '80%', height: '16px', backgroundColor: '#e9ecef', borderRadius: '8px', marginBottom: '10px', animation: 'shimmer 1.5s infinite' }} />
                   <div style={{ width: '50%', height: '20px', backgroundColor: '#e9ecef', borderRadius: '8px', marginBottom: '12px', animation: 'shimmer 1.5s infinite' }} />
@@ -656,7 +656,7 @@ const Plans = () => {
                     cursor: 'pointer',
                     transition: 'all 0.3s cubic-bezier(0.4, 0, 0.2, 1)',
                     display: 'flex',
-                    flexDirection: viewMode === 'list' ? 'row' : 'column',
+                    flexDirection: 'column',
                     border: '1px solid rgba(0,0,0,0.06)'
                   }}
                   onMouseEnter={(e) => { 
@@ -670,12 +670,14 @@ const Plans = () => {
                   }}
                   onPointerDown={() => prefetchPlan(plan.id || plan._id)}
                 >  
-                  {/* Media — every plan image/video thumbnail/GIF uses the same 16:9
+                  {/* Media — every plan image/video thumbnail/GIF uses the same square
                       frame in grid and list mode, so card heights stay consistent. */}
                   <MediaFrame
+                    ratio="1 / 1"
                     className={viewMode === 'list' ? 'plan-media-list' : undefined}
                     style={{
-                      width: viewMode === 'list' ? '160px' : '100%',
+                      width: '100%',
+                      borderRadius: 'inherit',
                       background: displayUrl ? PLAN_MEDIA_BACKGROUND : fallbackGradient,
                       flexShrink: 0
                     }}>
@@ -684,7 +686,7 @@ const Plans = () => {
                         <img 
                           src={displayUrl} 
                           alt={plan.title} 
-                          style={planMediaFit}
+                          style={{ ...planMediaFit, objectFit: 'cover' }}
                           loading="lazy"
                           onError={(e) => { e.target.style.display = 'none'; e.target.nextSibling && (e.target.nextSibling.style.display = 'flex'); }}
                         />
