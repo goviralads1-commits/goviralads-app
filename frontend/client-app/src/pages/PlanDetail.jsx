@@ -231,7 +231,7 @@ const PlanDetail = () => {
       <div style={{ minHeight: '100vh', backgroundColor: '#f8f9fa' }}>
         <Header />
         <div style={{ maxWidth: '680px', margin: '0 auto', padding: '20px 16px', paddingBottom: 'calc(240px + env(safe-area-inset-bottom))' }}>
-          <div style={{ width: '100%', aspectRatio: '16/9', backgroundColor: '#e9ecef', borderRadius: '24px', animation: 'shimmer 1.5s infinite', marginBottom: '20px' }} />
+          <div style={{ width: '100%', aspectRatio: '1 / 1', backgroundColor: '#e9ecef', borderRadius: '24px', animation: 'shimmer 1.5s infinite', marginBottom: '20px' }} />
           <div style={{ backgroundColor: '#fff', borderRadius: '24px', padding: '24px' }}>
             <div style={{ width: '40%', height: '28px', backgroundColor: '#e9ecef', borderRadius: '8px', animation: 'shimmer 1.5s infinite', marginBottom: '16px' }} />
             <div style={{ width: '80%', height: '32px', backgroundColor: '#e9ecef', borderRadius: '8px', animation: 'shimmer 1.5s infinite', marginBottom: '16px' }} />
@@ -336,8 +336,8 @@ const PlanDetail = () => {
           backgroundColor: '#fff', borderRadius: '24px', overflow: 'hidden', 
           boxShadow: '0 4px 20px rgba(0,0,0,0.08)', marginBottom: '20px' 
         }}>
-          {/* Same 16:9 frame as the Plan List and the admin preview */}
-          <MediaFrame>
+          {/* Square thumbnail frame matching the Plan List */}
+          <MediaFrame ratio="1 / 1" style={{ borderRadius: 'inherit' }}>
             {orderedMedia.length > 0 ? (
               <>
                 {currentMedia?.type === 'video' && !currentVideoFailed ? (
@@ -361,20 +361,20 @@ const PlanDetail = () => {
                         controls
                         preload="metadata"
                         onError={() => setFailedVideoUrl(currentMedia.url)}
-                        style={planMediaFit}
+                        style={{ ...planMediaFit, objectFit: 'cover' }}
                       />
                     );
                   })()
                 ) : currentVideoFailed && posterImage && posterImage !== currentMedia?.url ? (
                   // Video failed to load/play — graceful fallback to the existing image
-                  <img src={posterImage} alt={plan.title} style={planMediaFit} />
+                  <img src={posterImage} alt={plan.title} style={{ ...planMediaFit, objectFit: 'cover' }} />
                 ) : currentVideoFailed ? (
                   // Video failed and no separate image exists — keep the placeholder, never a broken box
                   <div style={{ width: '100%', height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', backgroundColor: '#e9ecef' }}>
                     <span style={{ fontSize: '80px', opacity: 0.4 }}>📦</span>
                   </div>
                 ) : (
-                  <img src={orderedMedia[currentMediaIdx]?.url} alt={plan.title} style={planMediaFit} loading="lazy" />
+                  <img src={orderedMedia[currentMediaIdx]?.url} alt={plan.title} style={{ ...planMediaFit, objectFit: 'cover' }} loading="lazy" />
                 )}
                 
                 {/* Navigation Arrows */}
@@ -439,7 +439,7 @@ const PlanDetail = () => {
                 )}
               </>
             ) : plan.featureImage ? (
-              <img src={plan.featureImage} alt={plan.title} style={planMediaFit} loading="lazy" />
+              <img src={plan.featureImage} alt={plan.title} style={{ ...planMediaFit, objectFit: 'cover' }} loading="lazy" />
             ) : (
               <div style={{ width: '100%', height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', backgroundColor: '#e9ecef' }}>
                 <span style={{ fontSize: '80px', opacity: 0.4 }}>📦</span>
