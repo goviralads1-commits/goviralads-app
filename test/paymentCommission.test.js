@@ -1088,6 +1088,22 @@ test('the Users-section assignment is the only recipient mechanism exposed to ad
   assert.ok(profile.includes('/commission-recipients'));
   // Designation / Commission Role is no longer part of commission assignment.
   assert.ok(!profile.includes('Designation (Commission Role)'));
+  // The legacy Client Settings card and the Employee assignment UI must not be
+  // rendered on this screen any more.
+  assert.ok(!profile.includes('>Account Settings<'));
+  assert.ok(!profile.includes('/admin/employees'));
+  assert.ok(!profile.includes('designation-options'));
+  // Plan-level commission stays in Plan settings, never in User Edit.
+  assert.ok(!profile.includes('Plan Commission Recipients'));
+  // Upload-folder functionality is still required by the client app, so it is
+  // kept (as its own slim section) and still saved on the same endpoint.
+  assert.ok(profile.includes('Default Upload Folder'));
+  assert.ok(profile.includes('handleSaveClientSettings'));
+  assert.ok(profile.includes('defaultUploadFolder: clientSettings.defaultUploadFolder.trim()'));
+
+  const planDetail = read('frontend/admin-panel/src/pages/PlanDetail.jsx');
+  assert.ok(planDetail.includes('api.patch(`/admin/tasks/${planId}`'));
+  assert.ok(planDetail.includes('Plan Commission Recipients'));
 });
 
 test('client earnings endpoints expose the payment source label', () => {

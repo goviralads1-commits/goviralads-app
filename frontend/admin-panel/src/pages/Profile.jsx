@@ -78,8 +78,7 @@ const Profile = () => {
 
   const [showCreateUserModal, setShowCreateUserModal] = useState(false);
   const [createUserData, setCreateUserData] = useState({ identifier: '', password: '', confirmPassword: '', role: 'CLIENT', status: 'ACTIVE', name: '', phone: '', company: '' });
-  const [clientSettings, setClientSettings] = useState({ defaultUploadFolder: '', designation: '' });
-  const [designationOptions, setDesignationOptions] = useState([]);
+  const [clientSettings, setClientSettings] = useState({ defaultUploadFolder: '' });
   // USER-LEVEL PAYMENT COMMISSION (Admin → Users). Recipients are existing
   // CLIENT users; the Employee/Designation mechanisms are not used here.
   const [commissionRecipients, setCommissionRecipients] = useState([]);
@@ -88,16 +87,6 @@ const Profile = () => {
   const [savingCommissionRecipients, setSavingCommissionRecipients] = useState(false);
   const [savingClientSettings, setSavingClientSettings] = useState(false);
   const [toast, setToast] = useState({ show: false, message: '', type: 'success' });
-
-  // Employee Management State
-  const [employeeAssignments, setEmployeeAssignments] = useState([]);
-  const [employeeAssignmentsLoading, setEmployeeAssignmentsLoading] = useState(false);
-  const [availableEmployees, setAvailableEmployees] = useState([]);
-  const [availableRoles, setAvailableRoles] = useState([]);
-  const [roleAssignments, setRoleAssignments] = useState({}); // { roleKey: [{ employeeId, assignmentId, employee }] }
-  const [roleSaving, setRoleSaving] = useState({}); // { roleKey: true/false }
-  const [addingEmployeeForRole, setAddingEmployeeForRole] = useState(null); // roleKey being added
-  const [newEmployeeSelection, setNewEmployeeSelection] = useState({}); // { roleKey: employeeId }
 
   // Push notification state
   const [pushEnabled, setPushEnabled] = useState(false);
@@ -296,18 +285,16 @@ const Profile = () => {
   const fetchUserDetail = async (userId) => {
     try {
       setDetailLoading(true);
-      const [detailRes, tasksRes, walletRes, purchasesRes, responsesRes, designRes, assignableRes] = await Promise.all([
+      const [detailRes, tasksRes, walletRes, purchasesRes, responsesRes, assignableRes] = await Promise.all([
         api.get(`/admin/users/${userId}`),
         api.get(`/admin/users/${userId}/tasks`),
         api.get(`/admin/users/${userId}/wallet`),
         api.get(`/admin/users/${userId}/purchases`),
         api.get(`/admin/users/${userId}/responses`),
-        api.get('/admin/designation-options').catch(() => ({ data: { designations: [] } })),
         api.get('/admin/assignable-clients').catch(() => ({ data: { users: [] } })),
       ]);
       setUserDetail(detailRes.data.user);
-      setClientSettings({ defaultUploadFolder: detailRes.data.user.defaultUploadFolder || '', designation: detailRes.data.user.profile?.designation || '' });
-      setDesignationOptions(designRes.data.designations || []);
+      setClientSettings({ defaultUploadFolder: detailRes.data.user.defaultUploadFolder || '' });
       const savedRecipients = detailRes.data.commissionRecipients || [];
       setCommissionRecipients(savedRecipients);
       setCommissionDraft(savedRecipients.map(r => ({ userId: r.userId, percentage: r.percentage })));
@@ -324,137 +311,16 @@ const Profile = () => {
     }
   };
 
-  const fetchEmployeeAssignments = async (clientId) => {
-    try {
-      setEmployeeAssignmentsLoading(true);
-      const res = await api.get(`/admin/employees/clients/${clientId}/assignments`);
-      const assignments = res.data.assignments || [];
-      setEmployeeAssignments(assignments);
-      // Build roleAssignments map: { roleKey: [{ employeeId, assignmentId, employee }] }
-      const roleMap = {};
-      assignments.forEach(a => {
-        if (a.role && a.status === 'ACTIVE') {
-          if (!roleMap[a.role]) {
-            roleMap[a.role] = [];
-          }
-          roleMap[a.role].push({
-            employeeId: a.employee?.id || '',
-            assignmentId: a.id,
-            employee: a.employee,
-          });
-        }
-      });
-      setRoleAssignments(roleMap);
-    } catch (err) {
-      setEmployeeAssignments([]);
-      setRoleAssignments({});
-    } finally {
-      setEmployeeAssignmentsLoading(false);
-    }
-  };
-
-  const fetchAvailableEmployees = async () => {
-    try {
-      const res = await api.get('/admin/employees?status=ACTIVE');
-      setAvailableEmployees(res.data.employees || []);
-    } catch (err) {
-      setAvailableEmployees([]);
-    }
-  };
-
-  const fetchAvailableRoles = async () => {
-    try {
-      const res = await api.get('/admin/employees/roles');
-      setAvailableRoles(res.data.roles || []);
-    } catch (err) {
-      setAvailableRoles([]);
-    }
-  };
-
-  const handleRoleAssignment = async (roleKey, employeeId) => {
-    if (!selectedUser) return;
-    const currentAssignments = roleAssignments[roleKey] || [];
-    
-    // If no employee selected, do nothing (use remove function instead)
-    if (!employeeId) {
-      return;
-    }
-    
-    // Check if this employee is already assigned to this role
-    if (currentAssignments.some(a => a.employeeId === employeeId)) {
-      showToast('Employee already assigned to this role', 'error');
-      return;
-    }
-    
-    // Assign new employee to role
-    try {
-      setRoleSaving(prev => ({ ...prev, [roleKey]: true }));
-      // Create new assignment - commission comes from Employee model
-      const res = await api.post(`/admin/employees/clients/${selectedUser.id}/assignments`, {
-        employeeId,
-      });
-      // Update local state
-      const newAssignment = res.data.assignment;
-      setRoleAssignments(prev => ({
-        ...prev,
-        [roleKey]: [
-          ...(prev[roleKey] || []),
-          {
-            employeeId,
-            assignmentId: newAssignment?.id || '',
-            employee: newAssignment?.employee,
-          }
-        ]
-      }));
-      showToast('Employee assigned');
-      setAddingEmployeeForRole(null);
-      setNewEmployeeSelection(prev => ({ ...prev, [roleKey]: '' }));
-      fetchEmployeeAssignments(selectedUser.id);
-    } catch (err) {
-      showToast(err.response?.data?.error || 'Failed to assign employee', 'error');
-    } finally {
-      setRoleSaving(prev => ({ ...prev, [roleKey]: false }));
-    }
-  };
-
-  const handleRemoveEmployeeFromRole = async (roleKey, assignmentId) => {
-    if (!selectedUser) return;
-    
-    try {
-      setRoleSaving(prev => ({ ...prev, [roleKey]: true }));
-      await api.delete(`/admin/employees/clients/${selectedUser.id}/assignments/${assignmentId}`);
-      setRoleAssignments(prev => ({
-        ...prev,
-        [roleKey]: (prev[roleKey] || []).filter(a => a.assignmentId !== assignmentId)
-      }));
-      showToast('Employee unassigned');
-      fetchEmployeeAssignments(selectedUser.id);
-    } catch (err) {
-      showToast(err.response?.data?.error || 'Failed to unassign employee', 'error');
-    } finally {
-      setRoleSaving(prev => ({ ...prev, [roleKey]: false }));
-    }
-  };
-
-
-
   const handleSelectUser = (user) => {
     setSelectedUser(user);
     setActiveUserTab('overview');
     fetchUserDetail(user.id);
-    fetchEmployeeAssignments(user.id);
-    fetchAvailableEmployees();
-    fetchAvailableRoles();
   };
 
   const handleBackToList = () => {
     setSelectedUser(null);
     setUserDetail(null);
     setActiveUserTab('overview');
-    setEmployeeAssignments([]);
-    setRoleAssignments({});
-    setAddingEmployeeForRole(null);
-    setNewEmployeeSelection({});
   };
 
   const showToast = (message, type = 'success') => {
@@ -621,10 +487,9 @@ const Profile = () => {
     try {
       setSavingClientSettings(true);
       await api.patch(`/admin/users/${selectedUser.id}`, {
-        defaultUploadFolder: clientSettings.defaultUploadFolder.trim(),
-        designation: clientSettings.designation.trim()
+        defaultUploadFolder: clientSettings.defaultUploadFolder.trim()
       });
-      showToast('Client settings saved');
+      showToast('Default upload folder saved');
       fetchUserDetail(selectedUser.id);
     } catch (err) {
       showToast(err.response?.data?.error || 'Failed to save settings', 'error');
@@ -1618,10 +1483,6 @@ const Profile = () => {
                         <div style={{ fontSize: '14px', fontWeight: '500', color: '#1e293b', wordBreak: 'break-word' }}>{userDetail?.profile?.phone || 'Not set'}</div>
                       </div>
                       <div>
-                        <div style={{ fontSize: '11px', fontWeight: '600', color: '#94a3b8', marginBottom: '6px', textTransform: 'uppercase', letterSpacing: '0.5px' }}>Designation</div>
-                        <div style={{ fontSize: '14px', fontWeight: '500', color: '#1e293b', wordBreak: 'break-word' }}>{userDetail?.profile?.designation || 'Not set'}</div>
-                      </div>
-                      <div>
                         <div style={{ fontSize: '11px', fontWeight: '600', color: '#94a3b8', marginBottom: '6px', textTransform: 'uppercase', letterSpacing: '0.5px' }}>Joined</div>
                         <div style={{ fontSize: '14px', fontWeight: '500', color: '#1e293b' }}>
                           {userDetail?.createdAt ? new Date(userDetail.createdAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : 'N/A'}
@@ -1635,29 +1496,6 @@ const Profile = () => {
                       </div>
                     </div>
                   </div>
-                </div>
-
-                {/* Client Settings */}
-                <div style={{ backgroundColor: '#ffffff', borderRadius: '16px', padding: '20px', marginBottom: '20px', boxShadow: '0 1px 3px rgba(0,0,0,0.06)' }}>
-                  <h3 style={{ fontSize: '15px', fontWeight: '700', color: '#0f172a', margin: '0 0 16px 0' }}>Account Settings</h3>
-                  <div style={{ marginBottom: '16px' }}>
-                    <label style={{ display: 'block', fontSize: '13px', fontWeight: '600', color: '#475569', marginBottom: '8px' }}>Default Upload Folder (Google Drive Link)</label>
-                    <input
-                      type="text"
-                      value={clientSettings.defaultUploadFolder}
-                      onChange={(e) => setClientSettings({ ...clientSettings, defaultUploadFolder: e.target.value })}
-                      placeholder="https://drive.google.com/drive/folders/..."
-                      style={{ width: '100%', padding: '12px 14px', fontSize: '14px', border: '1px solid #e2e8f0', borderRadius: '10px', outline: 'none', boxSizing: 'border-box' }}
-                    />
-                    <p style={{ fontSize: '12px', color: '#94a3b8', margin: '8px 0 0' }}>Used as fallback when task has no upload folder set</p>
-                  </div>
-                  <button
-                    onClick={handleSaveClientSettings}
-                    disabled={savingClientSettings}
-                    style={{ padding: '10px 20px', backgroundColor: '#6366f1', color: '#fff', fontSize: '13px', fontWeight: '600', borderRadius: '10px', border: 'none', cursor: savingClientSettings ? 'not-allowed' : 'pointer', opacity: savingClientSettings ? 0.6 : 1 }}
-                  >
-                    {savingClientSettings ? 'Saving...' : 'Save Settings'}
-                  </button>
                 </div>
 
                 {/* USER-LEVEL PAYMENT COMMISSION — Admin → Users only */}
@@ -1732,6 +1570,32 @@ const Profile = () => {
                     <span style={{ fontSize: '12px', color: '#64748b' }}>
                       Total: {commissionDraft.reduce((sum, r) => sum + (Number(r.percentage) || 0), 0)}% (max 100%)
                     </span>
+                  </div>
+                </div>
+
+                {/* DEFAULT UPLOAD FOLDER — client-app fallback folder. Kept as its own
+                    slim section: the legacy Client Settings card (Designation /
+                    Commission Role) was removed and must not come back. */}
+                <div style={{ backgroundColor: '#ffffff', borderRadius: '16px', padding: '20px', marginBottom: '20px', boxShadow: '0 1px 3px rgba(0,0,0,0.06)' }}>
+                  <h3 style={{ fontSize: '15px', fontWeight: '700', color: '#0f172a', margin: '0 0 6px 0' }}>Default Upload Folder</h3>
+                  <p style={{ fontSize: '12px', color: '#64748b', margin: '0 0 12px' }}>
+                    Fallback folder used by the client app when a task has no upload folder set.
+                  </p>
+                  <div style={{ display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' }}>
+                    <input
+                      type="text"
+                      value={clientSettings.defaultUploadFolder}
+                      onChange={(e) => setClientSettings({ ...clientSettings, defaultUploadFolder: e.target.value })}
+                      placeholder="https://drive.google.com/drive/folders/..."
+                      style={{ flex: '1 1 260px', minWidth: '0', padding: '11px 14px', fontSize: '13px', border: '1px solid #e2e8f0', borderRadius: '10px', outline: 'none', boxSizing: 'border-box' }}
+                    />
+                    <button
+                      onClick={handleSaveClientSettings}
+                      disabled={savingClientSettings}
+                      style={{ padding: '10px 20px', backgroundColor: '#6366f1', color: '#fff', fontSize: '13px', fontWeight: '600', borderRadius: '10px', border: 'none', cursor: savingClientSettings ? 'not-allowed' : 'pointer', opacity: savingClientSettings ? 0.6 : 1 }}
+                    >
+                      {savingClientSettings ? 'Saving...' : 'Save'}
+                    </button>
                   </div>
                 </div>
 
@@ -1816,7 +1680,7 @@ const Profile = () => {
 
                 {/* Tabs Navigation */}
                 <div className="premium-tab-bar" data-theme="indigo" style={{ display: 'flex', gap: '6px', marginBottom: '20px', overflowX: 'auto', paddingBottom: '4px' }}>
-                  {['overview', 'tasks', 'wallet', 'purchases', 'responses', 'employees'].map(tab => (
+                  {['overview', 'tasks', 'wallet', 'purchases', 'responses'].map(tab => (
                     <button
                       key={tab}
                       onClick={() => setActiveUserTab(tab)}
@@ -2012,210 +1876,8 @@ const Profile = () => {
                   </div>
                 )}
 
-                {/* Employees Tab - Multi-Employee Role-Based Assignment */}
-                {activeUserTab === 'employees' && (
-                  <div>
-                    <h3 style={{ fontSize: '18px', fontWeight: '700', color: '#0f172a', margin: '0 0 16px' }}>Assigned Team</h3>
-                    <p style={{ fontSize: '13px', color: '#64748b', margin: '0 0 20px' }}>Assign multiple employees to each role. Commission is inherited from each employee's default settings.</p>
+                {/* Employees tab removed — canonical assignment UI is Client Detail → Team */}
 
-                    {employeeAssignmentsLoading ? (
-                      <div style={{ backgroundColor: '#ffffff', borderRadius: '16px', padding: '48px', textAlign: 'center', boxShadow: '0 1px 3px rgba(0,0,0,0.06)' }}>
-                        <div style={{ width: '40px', height: '40px', border: '4px solid #e2e8f0', borderTop: '4px solid #6366f1', borderRadius: '50%', animation: 'spin 1s linear infinite', margin: '0 auto 16px' }} />
-                        <p style={{ color: '#64748b', fontSize: '14px', margin: 0 }}>Loading team...</p>
-                      </div>
-                    ) : (
-                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(340px, 1fr))', gap: '16px' }}>
-                        {availableRoles.map(role => {
-                          const roleKey = role.key;
-                          const roleName = role.value.replace(/_/g, ' ');
-                          const assignments = roleAssignments[roleKey] || [];
-                          const isSaving = roleSaving[roleKey] || false;
-                          const isAdding = addingEmployeeForRole === roleKey;
-                          
-                          // Get employees with this role who are not already assigned
-                          const employeesForRole = availableEmployees.filter(emp => emp.defaultRole === roleKey);
-                          const assignedEmployeeIds = assignments.map(a => a.employeeId);
-                          const availableForAssignment = employeesForRole.filter(emp => !assignedEmployeeIds.includes(emp.id));
-                          
-                          return (
-                            <div key={roleKey} style={{
-                              backgroundColor: '#ffffff',
-                              borderRadius: '16px',
-                              padding: '20px',
-                              boxShadow: '0 1px 3px rgba(0,0,0,0.06)',
-                              border: assignments.length > 0 ? '2px solid #6366f1' : '1px solid #e2e8f0',
-                              transition: 'all 0.2s'
-                            }}>
-                              {/* Role Header */}
-                              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '14px' }}>
-                                <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                                  <div style={{
-                                    width: '36px',
-                                    height: '36px',
-                                    borderRadius: '10px',
-                                    background: assignments.length > 0 ? 'linear-gradient(135deg, #6366f1 0%, #8b5cf6 100%)' : '#f1f5f9',
-                                    display: 'flex',
-                                    alignItems: 'center',
-                                    justifyContent: 'center',
-                                    flexShrink: 0
-                                  }}>
-                                    <span style={{ fontSize: '16px' }}>{assignments.length > 0 ? '✓' : '👤'}</span>
-                                  </div>
-                                  <div>
-                                    <div style={{ fontSize: '14px', fontWeight: '700', color: '#0f172a' }}>{roleName}</div>
-                                    <div style={{ fontSize: '11px', color: '#94a3b8' }}>
-                                      {assignments.length} {assignments.length === 1 ? 'assigned' : 'assigned'} • {employeesForRole.length} available
-                                    </div>
-                                  </div>
-                                </div>
-                                {assignments.length > 0 && (
-                                  <button
-                                    onClick={() => setAddingEmployeeForRole(isAdding ? null : roleKey)}
-                                    disabled={isSaving || availableForAssignment.length === 0}
-                                    style={{
-                                      padding: '6px 12px',
-                                      borderRadius: '8px',
-                                      border: '1px solid #e2e8f0',
-                                      backgroundColor: isAdding ? '#f1f5f9' : '#fff',
-                                      fontSize: '12px',
-                                      fontWeight: '600',
-                                      color: '#6366f1',
-                                      cursor: isSaving || availableForAssignment.length === 0 ? 'not-allowed' : 'pointer',
-                                      opacity: isSaving || availableForAssignment.length === 0 ? 0.5 : 1,
-                                    }}
-                                  >
-                                    {isAdding ? 'Cancel' : '+ Add'}
-                                  </button>
-                                )}
-                              </div>
-
-                              {/* Assigned Employees List */}
-                              {assignments.length > 0 && (
-                                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginBottom: isAdding ? '12px' : '0' }}>
-                                  {assignments.map((assignment) => {
-                                    const emp = assignment.employee || availableEmployees.find(e => e.id === assignment.employeeId);
-                                    if (!emp) return null;
-                                    const commission = emp.commissionSettings?.enabled ? `${emp.commissionSettings.percentage}%` : 'No commission';
-                                    return (
-                                      <div key={assignment.assignmentId} style={{
-                                        display: 'flex',
-                                        alignItems: 'center',
-                                        justifyContent: 'space-between',
-                                        padding: '10px 12px',
-                                        backgroundColor: '#f8fafc',
-                                        borderRadius: '10px',
-                                        border: '1px solid #e2e8f0'
-                                      }}>
-                                        <div style={{ flex: 1 }}>
-                                          <div style={{ fontSize: '13px', fontWeight: '600', color: '#0f172a' }}>{emp.name}</div>
-                                          <div style={{ fontSize: '11px', color: '#64748b', marginTop: '2px' }}>
-                                            {roleName} • {commission}
-                                          </div>
-                                        </div>
-                                        <button
-                                          onClick={() => handleRemoveEmployeeFromRole(roleKey, assignment.assignmentId)}
-                                          disabled={isSaving}
-                                          style={{
-                                            padding: '4px 8px',
-                                            borderRadius: '6px',
-                                            border: '1px solid #fecaca',
-                                            backgroundColor: '#fff',
-                                            fontSize: '11px',
-                                            fontWeight: '500',
-                                            color: '#dc2626',
-                                            cursor: isSaving ? 'not-allowed' : 'pointer',
-                                            opacity: isSaving ? 0.5 : 1,
-                                          }}
-                                        >
-                                          Remove
-                                        </button>
-                                      </div>
-                                    );
-                                  })}
-                                </div>
-                              )}
-
-                              {/* Add Employee Selector */}
-                              {(isAdding || assignments.length === 0) && (
-                                <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-                                  <select
-                                    value={newEmployeeSelection[roleKey] || ''}
-                                    onChange={e => setNewEmployeeSelection(prev => ({ ...prev, [roleKey]: e.target.value }))}
-                                    disabled={isSaving}
-                                    style={{
-                                      flex: 1,
-                                      padding: '10px 12px',
-                                      borderRadius: '10px',
-                                      border: '2px solid #e2e8f0',
-                                      fontSize: '13px',
-                                      outline: 'none',
-                                      backgroundColor: isSaving ? '#f8fafc' : '#ffffff',
-                                      cursor: isSaving ? 'not-allowed' : 'pointer',
-                                    }}
-                                    onFocus={(e) => e.target.style.borderColor = '#6366f1'}
-                                    onBlur={(e) => e.target.style.borderColor = '#e2e8f0'}
-                                  >
-                                    <option value="">Select employee...</option>
-                                    {availableForAssignment.map(emp => {
-                                      const commission = emp.commissionSettings?.enabled ? `${emp.commissionSettings.percentage}%` : 'No commission';
-                                      return (
-                                        <option key={emp.id} value={emp.id}>
-                                          {emp.name} • {commission}
-                                        </option>
-                                      );
-                                    })}
-                                  </select>
-                                  <button
-                                    onClick={() => {
-                                      const selectedId = newEmployeeSelection[roleKey];
-                                      if (selectedId) {
-                                        handleRoleAssignment(roleKey, selectedId);
-                                      }
-                                    }}
-                                    disabled={isSaving || !newEmployeeSelection[roleKey]}
-                                    style={{
-                                      padding: '10px 16px',
-                                      borderRadius: '10px',
-                                      border: 'none',
-                                      backgroundColor: '#6366f1',
-                                      color: '#fff',
-                                      fontSize: '13px',
-                                      fontWeight: '600',
-                                      cursor: isSaving || !newEmployeeSelection[roleKey] ? 'not-allowed' : 'pointer',
-                                      opacity: isSaving || !newEmployeeSelection[roleKey] ? 0.5 : 1,
-                                    }}
-                                  >
-                                    {isSaving ? '...' : 'Assign'}
-                                  </button>
-                                </div>
-                              )}
-
-                              {/* Empty state */}
-                              {assignments.length === 0 && !isAdding && (
-                                <button
-                                  onClick={() => setAddingEmployeeForRole(roleKey)}
-                                  style={{
-                                    width: '100%',
-                                    padding: '12px',
-                                    borderRadius: '10px',
-                                    border: '2px dashed #e2e8f0',
-                                    backgroundColor: 'transparent',
-                                    fontSize: '13px',
-                                    fontWeight: '500',
-                                    color: '#94a3b8',
-                                    cursor: 'pointer',
-                                  }}
-                                >
-                                  + Assign {roleName.toLowerCase()}
-                                </button>
-                              )}
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-                )}
               </>
             )}
           </div>
