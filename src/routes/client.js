@@ -5286,6 +5286,15 @@ router.get('/orders', async (req, res) => {
         paymentReference: order.paymentReference || null,
         orderStatus: order.orderStatus,
         rejectionReason: order.rejectionReason,
+        // Manual-adjustment tracking for a rejected order that was not refunded
+        // automatically. Stored source values are exposed without recalculation.
+        manualAdjustmentPending: Boolean(order.manualAdjustmentRequiredAt) && !order.manualAdjustmentResolvedAt,
+        manualAdjustmentResolved: Boolean(order.manualAdjustmentRequiredAt) && Boolean(order.manualAdjustmentResolvedAt),
+        manualAdjustmentReason: order.manualAdjustmentReason || null,
+        subscriptionCreditsUsed: order.subscriptionCreditsUsed ?? null,
+        walletCreditsUsed: order.walletCreditsUsed ?? null,
+        splitRecorded: order.subscriptionCreditsUsed !== undefined && order.subscriptionCreditsUsed !== null
+          && order.walletCreditsUsed !== undefined && order.walletCreditsUsed !== null,
         taskIds: order.taskIds,
         createdAt: order.createdAt,
         approvedAt: order.approvedAt,
@@ -5327,6 +5336,13 @@ router.get('/orders/:orderId', async (req, res) => {
         paymentReference: order.paymentReference || null,
         orderStatus: order.orderStatus,
         rejectionReason: order.rejectionReason,
+        manualAdjustmentPending: Boolean(order.manualAdjustmentRequiredAt) && !order.manualAdjustmentResolvedAt,
+        manualAdjustmentResolved: Boolean(order.manualAdjustmentRequiredAt) && Boolean(order.manualAdjustmentResolvedAt),
+        manualAdjustmentReason: order.manualAdjustmentReason || null,
+        subscriptionCreditsUsed: order.subscriptionCreditsUsed ?? null,
+        walletCreditsUsed: order.walletCreditsUsed ?? null,
+        splitRecorded: order.subscriptionCreditsUsed !== undefined && order.subscriptionCreditsUsed !== null
+          && order.walletCreditsUsed !== undefined && order.walletCreditsUsed !== null,
         tasks: (order.taskIds || []).map(t => ({
           id: t._id?.toString(),
           title: t.title,

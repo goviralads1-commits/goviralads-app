@@ -1314,6 +1314,15 @@ router.get('/tasks', async (req, res) => {
         // truthful refund promise (and to explain a manual adjustment).
         subscriptionCreditsUsed: t.subscriptionCreditsUsed || 0,
         walletCreditsUsed: t.walletCreditsUsed || 0,
+        // Whether BOTH source fields were stored with the record. A legacy task
+        // reads 0/0 only because Mongoose applied the schema defaults, so the
+        // defaults themselves are the truthful test. A partial record (only one
+        // pool stored) leaves the other pool unproven and is treated as
+        // unrecorded. Numeric values are not changed - only labelled.
+        splitRecorded: typeof t.$isDefault === 'function'
+          ? !t.$isDefault('subscriptionCreditsUsed') && !t.$isDefault('walletCreditsUsed')
+          : (t.subscriptionCreditsUsed !== undefined && t.subscriptionCreditsUsed !== null
+            && t.walletCreditsUsed !== undefined && t.walletCreditsUsed !== null),
         creditsRefunded: t.creditsRefunded || 0,
         creditsRefundedAt: t.creditsRefundedAt || null,
         priority: t.priority,
@@ -2982,14 +2991,23 @@ router.patch('/tasks/:taskId/trash', async (req, res) => {
     const refundAmount = Number(task.creditsUsed) || 0;
     const subscriptionRefund = Number(task.subscriptionCreditsUsed) || 0;
     const walletRefund = Number(task.walletCreditsUsed) || 0;
-    const hasSourceSplit = (subscriptionRefund + walletRefund) === refundAmount;
+    // A usable split requires BOTH pools to be stored with the task. A partial
+    // record leaves the other pool unproven, so it must never trigger an
+    // automatic refund even when the stored value equals the charge.
+    const splitRecorded = typeof task.$isDefault === 'function'
+      ? !task.$isDefault('subscriptionCreditsUsed') && !task.$isDefault('walletCreditsUsed')
+      : (task.subscriptionCreditsUsed !== undefined && task.subscriptionCreditsUsed !== null
+        && task.walletCreditsUsed !== undefined && task.walletCreditsUsed !== null);
+    const hasSourceSplit = splitRecorded && (subscriptionRefund + walletRefund) === refundAmount;
     // The refund marker survives restore, so a restored task can be trashed
     // again but never refunds the same deduction twice.
     const alreadyRefunded = Boolean(task.creditsRefundedAt) || (Number(task.creditsRefunded) || 0) > 0;
     // A legacy task has a positive charge but no recorded pool split. Never
     // guess a source: trash it and let an admin adjust the correct pool.
     const requiresManualAdjustment = refundAmount > 0 && !hasSourceSplit && !alreadyRefunded;
-    const refundNow = refundAmount > 0 && hasSourceSplit && !alreadyRefunded;
+    let refundNow = refundAmount > 0 && hasSourceSplit && !alreadyRefunded;
+    let refundProvenInLedger = false;
+    let refundLedgerAmbiguous = false;
 
     if (refundNow) {
       const wallet = await Wallet.findOne({ clientId: task.clientId }).session(session);
@@ -2998,24 +3016,58 @@ router.patch('/tasks/:taskId/trash', async (req, res) => {
         return res.status(404).json({ error: 'Client wallet not found' });
       }
 
-      // Restore each source exactly as it was deducted - never move one credit
-      // type into another.
-      await Wallet.findByIdAndUpdate(wallet._id, {
-        $inc: { subscriptionCredits: subscriptionRefund, walletCredits: walletRefund },
-      }, { session });
-
-      await WalletTransaction.create([{
-        walletId: wallet._id,
+      // DUPLICATE REFUND GUARD: the task marker above is authoritative, but an
+      // older refund may exist without it. A REFUND row proves completion only
+      // when it names this task and this wallet and records both the exact
+      // amount and the exact credit restoration. Rows written before the
+      // credits field existed are incomplete and are never treated as proof.
+      const priorRefund = await WalletTransaction.findOne({
         type: TRANSACTION_TYPES.REFUND,
-        amount: refundAmount,
-        credits: refundAmount,
-        description: `Refund for trashed task: ${task.title} (${subscriptionRefund} subscription + ${walletRefund} wallet)`,
         referenceId: task._id,
-      }], { session });
+      }).session(session);
 
-      task.creditsRefunded = refundAmount;
-      task.creditsRefundedAt = new Date();
+      if (priorRefund) {
+        const priorAmount = Number(priorRefund.amount);
+        const priorCredits = Number(priorRefund.credits);
+        const provesCompletedRefund = priorRefund.type === TRANSACTION_TYPES.REFUND
+          && Boolean(priorRefund.referenceId) && String(priorRefund.referenceId) === String(task._id)
+          && Boolean(priorRefund.walletId) && String(priorRefund.walletId) === String(wallet._id)
+          && Number.isFinite(priorAmount) && priorAmount === refundAmount
+          && Number.isFinite(priorCredits) && priorCredits === refundAmount;
+
+        if (provesCompletedRefund) {
+          refundNow = false;
+          refundProvenInLedger = true;
+        } else {
+          // Completion cannot be proven either way. Never restore the credits
+          // twice; leave the reconciliation to an explicit manual adjustment.
+          refundNow = false;
+          refundLedgerAmbiguous = true;
+        }
+      }
+
+      if (refundNow) {
+        // Restore each source exactly as it was deducted - never move one credit
+        // type into another.
+        await Wallet.findByIdAndUpdate(wallet._id, {
+          $inc: { subscriptionCredits: subscriptionRefund, walletCredits: walletRefund },
+        }, { session });
+
+        await WalletTransaction.create([{
+          walletId: wallet._id,
+          type: TRANSACTION_TYPES.REFUND,
+          amount: refundAmount,
+          credits: refundAmount,
+          description: `Refund for trashed task: ${task.title} (${subscriptionRefund} subscription + ${walletRefund} wallet)`,
+          referenceId: task._id,
+        }], { session });
+
+        task.creditsRefunded = refundAmount;
+        task.creditsRefundedAt = new Date();
+      }
     }
+
+    const manualAdjustmentRequired = requiresManualAdjustment || refundLedgerAmbiguous;
 
     task.isDeleted = true;
     task.deletedAt = new Date();
@@ -3031,11 +3083,15 @@ router.patch('/tasks/:taskId/trash', async (req, res) => {
 
     const message = refundNow
       ? `Task moved to trash and ${refundAmount} credits refunded (${subscriptionRefund} subscription + ${walletRefund} wallet)`
-      : requiresManualAdjustment
-        ? 'Task moved to trash. No automatic refund was issued because this task has no recorded credit-source split. Adjust the client wallet manually with the correct pool (Subscription or Wallet).'
-        : alreadyRefunded
-          ? 'Task moved to trash. Credits for this task were already refunded, so no further refund was issued.'
-          : 'Task moved to trash';
+      : refundProvenInLedger
+        ? 'Task moved to trash. A completed refund for this task already exists in the wallet ledger, so no further refund was issued.'
+        : refundLedgerAmbiguous
+          ? 'Task moved to trash. A previous refund entry exists for this task but does not record enough detail to prove it completed. No automatic refund was issued; verify the wallet ledger and adjust the client wallet manually if needed.'
+          : requiresManualAdjustment
+            ? 'Task moved to trash. No automatic refund was issued because this task has no recorded credit-source split. Adjust the client wallet manually with the correct pool (Subscription or Wallet).'
+            : alreadyRefunded
+              ? 'Task moved to trash. Credits for this task were already refunded, so no further refund was issued.'
+              : 'Task moved to trash';
 
     res.json({
       success: true,
@@ -3043,7 +3099,7 @@ router.patch('/tasks/:taskId/trash', async (req, res) => {
       refundAmount: refundNow ? refundAmount : 0,
       subscriptionRefund: refundNow ? subscriptionRefund : 0,
       walletRefund: refundNow ? walletRefund : 0,
-      requiresManualAdjustment,
+      requiresManualAdjustment: manualAdjustmentRequired,
     });
   } catch (err) {
     if (!committed) await session.abortTransaction();
@@ -3343,12 +3399,20 @@ router.post('/tasks/:taskId/reject', async (req, res) => {
     const refundAmount = Number(task.creditsUsed) || 0;
     const subscriptionRefund = Number(task.subscriptionCreditsUsed) || 0;
     const walletRefund = Number(task.walletCreditsUsed) || 0;
-    const hasSourceSplit = (subscriptionRefund + walletRefund) === refundAmount;
+    // A usable split requires BOTH pools to be stored with the task. A partial
+    // record leaves the other pool unproven, so it must never trigger an
+    // automatic refund even when the stored value equals the charge.
+    const splitRecorded = typeof task.$isDefault === 'function'
+      ? !task.$isDefault('subscriptionCreditsUsed') && !task.$isDefault('walletCreditsUsed')
+      : (task.subscriptionCreditsUsed !== undefined && task.subscriptionCreditsUsed !== null
+        && task.walletCreditsUsed !== undefined && task.walletCreditsUsed !== null);
+    const hasSourceSplit = splitRecorded && (subscriptionRefund + walletRefund) === refundAmount;
     const alreadyRefunded = Boolean(task.creditsRefundedAt) || (Number(task.creditsRefunded) || 0) > 0;
     // A legacy task has a positive charge but no recorded pool split. Never
     // guess a source: reject it and let an admin adjust the correct pool.
     const requiresManualAdjustment = refundAmount > 0 && !hasSourceSplit && !alreadyRefunded;
-    const refundNow = refundAmount > 0 && hasSourceSplit && !alreadyRefunded;
+    let refundNow = refundAmount > 0 && hasSourceSplit && !alreadyRefunded;
+    let refundLedgerAmbiguous = false;
 
     // Idempotency guard independent of the status guard: a task can never be
     // refunded a second time, even if its status is later reset.
@@ -3364,24 +3428,54 @@ router.post('/tasks/:taskId/reject', async (req, res) => {
         return res.status(404).json({ error: 'Client wallet not found' });
       }
 
-      // Restore each source exactly as it was deducted - never move one credit
-      // type into another.
-      await Wallet.findByIdAndUpdate(wallet._id, {
-        $inc: { subscriptionCredits: subscriptionRefund, walletCredits: walletRefund },
-      }, { session });
-
-      await WalletTransaction.create([{
-        walletId: wallet._id,
+      // DUPLICATE REFUND GUARD: only a complete ledger row for this task and
+      // this wallet proves the refund already happened. Rows written before
+      // the credits field existed are incomplete and are never treated as
+      // proof; they require a manual adjustment instead of a second refund.
+      const priorRefund = await WalletTransaction.findOne({
         type: TRANSACTION_TYPES.REFUND,
-        amount: refundAmount,
-        credits: refundAmount,
-        description: `Refund for rejected task: ${task.title} (${subscriptionRefund} subscription + ${walletRefund} wallet)`,
         referenceId: task._id,
-      }], { session });
+      }).session(session);
 
-      task.creditsRefunded = refundAmount;
-      task.creditsRefundedAt = new Date();
+      if (priorRefund) {
+        const priorAmount = Number(priorRefund.amount);
+        const priorCredits = Number(priorRefund.credits);
+        const provesCompletedRefund = priorRefund.type === TRANSACTION_TYPES.REFUND
+          && Boolean(priorRefund.referenceId) && String(priorRefund.referenceId) === String(task._id)
+          && Boolean(priorRefund.walletId) && String(priorRefund.walletId) === String(wallet._id)
+          && Number.isFinite(priorAmount) && priorAmount === refundAmount
+          && Number.isFinite(priorCredits) && priorCredits === refundAmount;
+
+        if (provesCompletedRefund) {
+          await session.abortTransaction();
+          return res.status(400).json({ error: 'A completed refund for this task already exists in the wallet ledger, so it cannot be refunded again.' });
+        }
+        refundNow = false;
+        refundLedgerAmbiguous = true;
+      }
+
+      if (refundNow) {
+        // Restore each source exactly as it was deducted - never move one credit
+        // type into another.
+        await Wallet.findByIdAndUpdate(wallet._id, {
+          $inc: { subscriptionCredits: subscriptionRefund, walletCredits: walletRefund },
+        }, { session });
+
+        await WalletTransaction.create([{
+          walletId: wallet._id,
+          type: TRANSACTION_TYPES.REFUND,
+          amount: refundAmount,
+          credits: refundAmount,
+          description: `Refund for rejected task: ${task.title} (${subscriptionRefund} subscription + ${walletRefund} wallet)`,
+          referenceId: task._id,
+        }], { session });
+
+        task.creditsRefunded = refundAmount;
+        task.creditsRefundedAt = new Date();
+      }
     }
+
+    const manualAdjustmentRequired = requiresManualAdjustment || refundLedgerAmbiguous;
 
     // Update task status
     task.status = TASK_STATUS.CANCELLED;
@@ -3395,7 +3489,7 @@ router.post('/tasks/:taskId/reject', async (req, res) => {
       const refundSentence = subscriptionRefund > 0 && walletRefund > 0
         ? `${subscriptionRefund} subscription credits and ${walletRefund} wallet credits have been returned to their original sources.`
         : `${refundAmount} credits have been refunded${subscriptionRefund > 0 ? ' to your subscription credits' : ' to your wallet'}.`;
-      const noRefundSentence = requiresManualAdjustment
+      const noRefundSentence = manualAdjustmentRequired
         ? 'No credits were automatically refunded for this task.'
         : 'No credits were charged for this task, so no refund was issued.';
       await createNotification({
@@ -3418,13 +3512,15 @@ router.post('/tasks/:taskId/reject', async (req, res) => {
       success: true,
       message: refundNow
         ? `Task rejected and ${refundAmount} credits refunded (${subscriptionRefund} subscription + ${walletRefund} wallet)`
-        : requiresManualAdjustment
-          ? 'Task rejected. No automatic refund was issued because this task has no recorded credit-source split. Adjust the client wallet manually with the correct pool (Subscription or Wallet).'
-          : 'Task rejected with no refund',
+        : refundLedgerAmbiguous
+          ? 'Task rejected. A previous refund entry exists for this task but does not record enough detail to prove it completed. No automatic refund was issued; verify the wallet ledger and adjust the client wallet manually if needed.'
+          : requiresManualAdjustment
+            ? 'Task rejected. No automatic refund was issued because this task has no recorded credit-source split. Adjust the client wallet manually with the correct pool (Subscription or Wallet).'
+            : 'Task rejected with no refund',
       refundAmount: refundNow ? refundAmount : 0,
       subscriptionRefund: refundNow ? subscriptionRefund : 0,
       walletRefund: refundNow ? walletRefund : 0,
-      requiresManualAdjustment,
+      requiresManualAdjustment: manualAdjustmentRequired,
       task: {
         id: task._id.toString(),
         title: task.title,
@@ -4182,11 +4278,20 @@ router.get('/orders', async (req, res) => {
     const _caller = await User.findById(req.user.id).populate('customRole');
     if (!_caller || _caller.customRole) return res.status(403).json({ error: 'Forbidden' });
 
-    const { status, fromDate, toDate } = req.query;
+    const { status, fromDate, toDate, manualAdjustment } = req.query;
     const query = {};
     
     if (status && ORDER_STATUS[status]) {
       query.orderStatus = status;
+    }
+
+    // Manual-adjustment queue: rejected orders whose credit split could not be
+    // refunded automatically and that an admin has not marked as resolved yet.
+    // Read-only filtering - no order, payment or balance field is changed here.
+    if (manualAdjustment === 'pending') {
+      query.orderStatus = ORDER_STATUS.REJECTED;
+      query.manualAdjustmentRequiredAt = { $ne: null };
+      query.manualAdjustmentResolvedAt = null;
     }
 
     // Date range filter
@@ -4234,6 +4339,16 @@ router.get('/orders', async (req, res) => {
         approvedAt: order.approvedAt,
         rejectedAt: order.rejectedAt,
         completedAt: order.completedAt,
+        // Split provenance and manual-adjustment tracking. Booleans are derived
+        // from stored fields only; no financial value is recalculated here.
+        subscriptionCreditsUsed: order.subscriptionCreditsUsed || 0,
+        walletCreditsUsed: order.walletCreditsUsed || 0,
+        splitRecorded: order.subscriptionCreditsUsed !== undefined && order.subscriptionCreditsUsed !== null
+          && order.walletCreditsUsed !== undefined && order.walletCreditsUsed !== null,
+        manualAdjustmentPending: Boolean(order.manualAdjustmentRequiredAt) && !order.manualAdjustmentResolvedAt,
+        manualAdjustmentRequiredAt: order.manualAdjustmentRequiredAt || null,
+        manualAdjustmentResolvedAt: order.manualAdjustmentResolvedAt || null,
+        manualAdjustmentReason: order.manualAdjustmentReason || null,
       })),
     });
   } catch (err) {
@@ -4288,6 +4403,11 @@ router.get('/plan-orders', async (req, res) => {
         orderStatus: order.orderStatus,
         subscriptionCreditsUsed: order.subscriptionCreditsUsed || 0,
         walletCreditsUsed: order.walletCreditsUsed || 0,
+        // Lean reads omit legacy paths entirely, so presence is the truthful
+        // test here: an explicit 0 is a recorded split, a missing path is not.
+        // BOTH pools must be present; a partial snapshot cannot prove a source.
+        splitRecorded: order.subscriptionCreditsUsed !== undefined && order.subscriptionCreditsUsed !== null
+          && order.walletCreditsUsed !== undefined && order.walletCreditsUsed !== null,
         taskIds: (order.taskIds || []).map(id => id.toString()),
         createdAt: order.createdAt,
         approvedAt: order.approvedAt || null,
@@ -4322,8 +4442,14 @@ router.get('/orders/:orderId', async (req, res) => {
     if (!order) {
       return res.status(404).json({ error: 'Order not found' });
     }
-    
-    return res.status(200).json({ order });
+
+    // Lean reads omit legacy paths entirely: an explicit 0 is a recorded split,
+    // a missing path is a legacy record. Both pools must be present, so a
+    // partial snapshot is treated as unrecorded. No numeric value is altered.
+    const splitRecorded = order.subscriptionCreditsUsed !== undefined && order.subscriptionCreditsUsed !== null
+      && order.walletCreditsUsed !== undefined && order.walletCreditsUsed !== null;
+
+    return res.status(200).json({ order: { ...order, splitRecorded } });
   } catch (err) {
     console.error('[ADMIN/ORDERS] Fetch single error:', err);
     return res.status(500).json({ error: 'Failed to fetch order' });
@@ -4707,12 +4833,33 @@ router.post('/orders/:orderId/reject', async (req, res) => {
     // there is nothing to refund and the wallet must never be credited here -
     // not even when the client has recorded a payment claim.
     const isUpiOrder = order.paymentMethod === 'UPI';
+    if (!isUpiOrder && (order.paymentStatus === PAYMENT_STATUS.REFUNDED || order.refundTransactionId || order.refundedAt)) {
+      await session.abortTransaction();
+      return res.status(409).json({ error: 'This order already carries refund evidence. No additional refund was issued; review the order before retrying.' });
+    }
+
+    // Claim the pending order with a real conditional write in this transaction,
+    // before any financial write. Concurrent snapshots cannot both acquire this
+    // document: MongoDB raises WriteConflict for the loser. An abort rolls back
+    // this status change together with every ledger and wallet write.
+    const rejectionClaim = await Order.updateOne(
+      { _id: order._id, orderStatus: ORDER_STATUS.PENDING_APPROVAL },
+      { $set: { orderStatus: ORDER_STATUS.REJECTED } },
+      { session },
+    );
+    if (rejectionClaim.modifiedCount !== 1) {
+      await session.abortTransaction();
+      return res.status(409).json({ error: 'The order is no longer pending approval. Reload the order; no refund was issued by this request.' });
+    }
+
     let refundTx = null;
     // Source-wise refund amounts, kept outside the block so the rejection
     // message and email can state exactly where the credits were returned.
     let subscriptionRefund = 0;
     let walletRefund = 0;
     let refundTotal = 0;
+    let requiresManualAdjustment = false;
+    let manualAdjustmentReason = null;
 
     if (!isUpiOrder) {
       const wallet = await Wallet.findOne({ clientId: order.clientId }).session(session);
@@ -4721,27 +4868,50 @@ router.post('/orders/:orderId/reject', async (req, res) => {
         return res.status(404).json({ error: 'Client wallet not found' });
       }
 
+      // Extra retry guard: an order that already carries an ORDER_REFUND row is
+      // never refunded again, even if its status was reset out of band. The
+      // conditional order write above is the concurrent guard; this lookup
+      // additionally blocks historical ledger evidence without guessing completion.
+      const priorOrderRefund = await WalletTransaction.findOne({
+        type: TRANSACTION_TYPES.ORDER_REFUND || 'ORDER_REFUND',
+        referenceId: order._id,
+      }).session(session);
+      if (priorOrderRefund) {
+        await session.abortTransaction();
+        return res.status(409).json({
+          error: 'This order already has a refund transaction. No additional refund was issued.',
+        });
+      }
+
       // Restore each source exactly as it was deducted; never the order price.
       subscriptionRefund = Number(order.subscriptionCreditsUsed) || 0;
       walletRefund = Number(order.walletCreditsUsed) || 0;
       refundTotal = subscriptionRefund + walletRefund;
 
-      // Orders created before the split snapshot carry no source values. The
-      // ledger is then the only proof of what was actually charged, so restore
-      // the recorded ORDER_PAYMENT amount instead of assuming the order total.
-      if (refundTotal === 0 && order.transactionId) {
-        const paymentTx = await WalletTransaction.findById(order.transactionId).session(session);
-        if (paymentTx && paymentTx.type === 'ORDER_PAYMENT') {
-          walletRefund = Math.min(
-            Math.abs(Number(paymentTx.amount) || 0),
-            Number(order.totalAmount) || 0
-          );
-          refundTotal = walletRefund;
-        }
+      // LEGACY / PARTIAL ORDER SAFETY: orders created before the split snapshot
+      // carry no source fields, and the ledger cannot reveal the source either
+      // (the hybrid system was already live when they were paid). A partial
+      // record (only one pool stored) leaves the other pool unproven. Never
+      // guess a pool and never refund the order total into wallet credits:
+      // require BOTH sources plus an exact reconciliation with the charged
+      // order total, otherwise reject without an automatic refund and require
+      // a manual adjustment. Complete, reconciling splits keep the existing
+      // source-wise refund unchanged.
+      const splitPresent = order.subscriptionCreditsUsed !== undefined && order.subscriptionCreditsUsed !== null
+        && order.walletCreditsUsed !== undefined && order.walletCreditsUsed !== null;
+      const splitRecorded = splitPresent && (typeof order.$isDefault !== 'function'
+        || (!order.$isDefault('subscriptionCreditsUsed') && !order.$isDefault('walletCreditsUsed')));
+      const orderCharge = Number(order.totalAmount) || 0;
+      const splitReconciles = splitRecorded && refundTotal === orderCharge;
+      // A zero-value order owes nothing, so an unrecorded split is not a
+      // manual-adjustment case for it.
+      requiresManualAdjustment = !splitReconciles && (orderCharge > 0 || refundTotal > 0);
+      if (requiresManualAdjustment) {
+        manualAdjustmentReason = splitRecorded ? 'SPLIT_INCONSISTENT' : 'SPLIT_NOT_RECORDED';
       }
 
       // No deduction means no refund: never mint credits on rejection.
-      if (refundTotal > 0) {
+      if (refundTotal > 0 && !requiresManualAdjustment) {
         refundTx = await WalletTransaction.create([{
           walletId: wallet._id,
           type: TRANSACTION_TYPES.ORDER_REFUND || 'ORDER_REFUND',
@@ -4769,17 +4939,29 @@ router.post('/orders/:orderId/reject', async (req, res) => {
     order.rejectedBy = adminId;
     order.rejectedAt = new Date();
     order.rejectionReason = reason || 'Order rejected by admin';
+    if (requiresManualAdjustment) {
+      // Tracking only: no balance, ledger, order status or payment change.
+      order.manualAdjustmentRequiredAt = new Date();
+      order.manualAdjustmentReason = manualAdjustmentReason;
+      order.manualAdjustmentResolvedAt = null;
+      order.manualAdjustmentResolvedBy = null;
+    }
     await order.save({ session });
     
     await session.commitTransaction();
     
     // Notify client (outside transaction)
     try {
+      const manualAdjustmentDetail = manualAdjustmentReason === 'SPLIT_INCONSISTENT'
+        ? 'the recorded credit split does not match the order total'
+        : 'the original credit split was not fully recorded';
       const rejectionMessage = isUpiOrder
         ? `Your order ${order.orderId} was rejected. No credits were deducted for this UPI payment.${reason ? ' Reason: ' + reason : ''}`
-        : refundTx
-          ? `Your order ${order.orderId} was rejected. ${subscriptionRefund} subscription credits and ${walletRefund} wallet credits have been returned to their original sources.${reason ? ' Reason: ' + reason : ''}`
-          : `Your order ${order.orderId} was rejected. No credits were deducted for this order, so no refund was issued.${reason ? ' Reason: ' + reason : ''}`;
+        : requiresManualAdjustment
+          ? `Your order ${order.orderId} was rejected. No automatic refund was issued because ${manualAdjustmentDetail}. Manual review and adjustment are required.${reason ? ' Reason: ' + reason : ''}`
+          : refundTx
+            ? `Your order ${order.orderId} was rejected. ${subscriptionRefund} subscription credits and ${walletRefund} wallet credits have been returned to their original sources.${reason ? ' Reason: ' + reason : ''}`
+            : `Your order ${order.orderId} was rejected. No credits were deducted for this order, so no refund was issued.${reason ? ' Reason: ' + reason : ''}`;
       await createNotification({
         recipientId: order.clientId,
         type: NOTIFICATION_TYPES.ORDER_REJECTED || 'ORDER_REJECTED',
@@ -4800,6 +4982,11 @@ router.post('/orders/:orderId/reject', async (req, res) => {
           amount: order.totalAmount,
           subscriptionCredits: subscriptionRefund,
           walletCredits: walletRefund,
+          // Tells the email template that no refund was written for this
+          // rejection, so it must not claim any credits were returned.
+          requiresManualAdjustment,
+          refundCompleted: Boolean(refundTx),
+          manualAdjustmentReason: requiresManualAdjustment ? manualAdjustmentReason : null,
         },
         emailIdempotencyKey: `order-rejected-${order._id}`,
       });
@@ -4810,9 +4997,11 @@ router.post('/orders/:orderId/reject', async (req, res) => {
         title: 'Order Rejected',
         body: isUpiOrder
           ? `Your order ${order.orderId} was rejected.${reason ? ' Reason: ' + reason : ''}`
-          : refundTx
-            ? `Your order ${order.orderId} was rejected. ${refundTotal} credits refunded.${reason ? ' Reason: ' + reason : ''}`
-            : `Your order ${order.orderId} was rejected. No credits were deducted, so no refund was issued.${reason ? ' Reason: ' + reason : ''}`
+          : requiresManualAdjustment
+            ? `Your order ${order.orderId} was rejected. No automatic refund was issued because ${manualAdjustmentDetail}. Manual review and adjustment are required.${reason ? ' Reason: ' + reason : ''}`
+            : refundTx
+              ? `Your order ${order.orderId} was rejected. ${refundTotal} credits refunded.${reason ? ' Reason: ' + reason : ''}`
+              : `Your order ${order.orderId} was rejected. No credits were deducted, so no refund was issued.${reason ? ' Reason: ' + reason : ''}`
       }, {
         type: 'order_event',
         orderId: String(order._id),
@@ -4827,22 +5016,92 @@ router.post('/orders/:orderId/reject', async (req, res) => {
       success: true,
       message: isUpiOrder
         ? 'Order rejected. No wallet refund was required for this UPI payment.'
-        : refundTotal > 0
-          ? `Order rejected and ${refundTotal} credits refunded.`
-          : 'Order rejected. No credits were deducted, so no refund was issued.',
+        : requiresManualAdjustment
+          ? manualAdjustmentReason === 'SPLIT_INCONSISTENT'
+            ? 'Order rejected. No automatic refund was issued because the recorded credit split does not match the order total. Manual review is required. Adjust the client wallet manually only after verifying the correct amount and pool (Subscription or Wallet).'
+            : 'Order rejected. No automatic refund was issued because the original credit split was not fully recorded. Manual review is required. Adjust the client wallet manually only after verifying the correct amount and pool (Subscription or Wallet).'
+          : refundTx
+            ? `Order rejected and ${refundTotal} credits refunded.`
+            : 'Order rejected. No credits were deducted, so no refund was issued.',
       order: {
         orderId: order.orderId,
         orderStatus: order.orderStatus,
         paymentStatus: order.paymentStatus,
-        refundAmount: isUpiOrder ? 0 : refundTotal,
+        // A manual adjustment means this request refunded nothing: report 0
+        // instead of the split total that was never written to the wallet.
+        refundAmount: refundTx ? refundTotal : 0,
+        requiresManualAdjustment,
+        manualAdjustmentReason: requiresManualAdjustment ? manualAdjustmentReason : null,
       },
     });
   } catch (err) {
     await session.abortTransaction();
     console.error('[ADMIN/ORDERS] Reject error:', err);
+    // Conflicts do not prove that another request completed a refund.
+    if (err && (err.code === 112 || err.codeName === 'WriteConflict')) {
+      return res.status(409).json({ error: 'This order conflicted with another request. No refund was issued by this request; reload the order.' });
+    }
+    if (err && err.code === 11000) {
+      return res.status(409).json({ error: 'A conflicting record prevented rejection. No refund was issued by this request; reload the order.' });
+    }
     return res.status(500).json({ error: 'Failed to reject order' });
   } finally {
     session.endSession();
+  }
+});
+
+// PATCH /admin/orders/:orderId/manual-adjustment - resolve or reopen the manual
+// credit adjustment of a rejected order. Bookkeeping only: this endpoint never
+// moves credits, writes a ledger row, or changes order/payment status.
+router.patch('/orders/:orderId/manual-adjustment', async (req, res) => {
+  // SECURITY: same main-admin gate as rejecting the order.
+  const _caller = await User.findById(req.user.id).populate('customRole');
+  if (!_caller || _caller.customRole) return res.status(403).json({ error: 'Forbidden' });
+  if (!mongoose.isValidObjectId(req.params.orderId)) return res.status(400).json({ error: 'Invalid order id' });
+
+  try {
+    if (typeof req.body?.resolved !== 'boolean') {
+      return res.status(400).json({ error: 'resolved must be a boolean' });
+    }
+    const resolved = req.body.resolved;
+    const order = await Order.findById(req.params.orderId)
+      .select('orderStatus manualAdjustmentRequiredAt manualAdjustmentResolvedAt')
+      .lean();
+    if (!order) return res.status(404).json({ error: 'Order not found' });
+    if (order.orderStatus !== ORDER_STATUS.REJECTED || !order.manualAdjustmentRequiredAt) {
+      return res.status(400).json({ error: 'This order has no manual adjustment to track' });
+    }
+
+    const update = resolved
+      ? { manualAdjustmentResolvedAt: new Date(), manualAdjustmentResolvedBy: req.user.id }
+      : { manualAdjustmentResolvedAt: null, manualAdjustmentResolvedBy: null };
+    const result = await Order.updateOne(
+      {
+        _id: order._id,
+        orderStatus: ORDER_STATUS.REJECTED,
+        manualAdjustmentRequiredAt: { $ne: null },
+        manualAdjustmentResolvedAt: order.manualAdjustmentResolvedAt || null,
+      },
+      { $set: update },
+    );
+    if (result.matchedCount === 0) {
+      return res.status(409).json({ error: 'The manual adjustment state changed. Reload the order.' });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: resolved
+        ? 'Manual adjustment marked as completed. No credits were moved by this action.'
+        : 'Manual adjustment reopened.',
+      order: {
+        id: order._id.toString(),
+        manualAdjustmentPending: !resolved,
+        manualAdjustmentResolvedAt: resolved ? update.manualAdjustmentResolvedAt : null,
+      },
+    });
+  } catch (err) {
+    console.error('[ADMIN/ORDERS] Manual adjustment update error:', err);
+    return res.status(500).json({ error: 'Failed to update manual adjustment' });
   }
 });
 

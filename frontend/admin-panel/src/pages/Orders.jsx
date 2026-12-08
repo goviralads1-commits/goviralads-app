@@ -4,7 +4,7 @@ import api from '../services/api';
 import Header from '../components/Header';
 import OrderContentPanel from '../components/OrderContentPanel';
 
-const ORDER_STATUSES = ['ALL', 'PENDING_APPROVAL', 'APPROVED', 'REJECTED', 'IN_PROGRESS', 'COMPLETED'];
+const ORDER_STATUSES = ['ALL', 'PENDING_APPROVAL', 'APPROVED', 'REJECTED', 'IN_PROGRESS', 'COMPLETED', 'MANUAL_ADJUSTMENT'];
 
 const statusColors = {
   PENDING_APPROVAL: { bg: '#fef3c7', text: '#b45309', label: 'Pending' },
@@ -12,6 +12,42 @@ const statusColors = {
   REJECTED: { bg: '#fee2e2', text: '#dc2626', label: 'Rejected' },
   IN_PROGRESS: { bg: '#e0e7ff', text: '#4f46e5', label: 'In Progress' },
   COMPLETED: { bg: '#dcfce7', text: '#16a34a', label: 'Completed' },
+  MANUAL_ADJUSTMENT: { bg: '#fef3c7', text: '#b45309', label: 'Needs Adjustment' },
+};
+
+// The order list exposes the persisted credit split. An automatic refund may
+// only be promised when BOTH pools were stored and they reconcile exactly with
+// the charged total - the same rule the server applies before refunding.
+const getOrderRefundInfo = (order) => {
+  const total = Number(order?.totalAmount) || 0;
+  const subscription = Number(order?.subscriptionCreditsUsed) || 0;
+  const wallet = Number(order?.walletCreditsUsed) || 0;
+  const splitRecorded = order?.splitRecorded === true;
+  return {
+    total,
+    subscription,
+    wallet,
+    splitRecorded,
+    refundTotal: subscription + wallet,
+    hasSourceSplit: splitRecorded && (subscription + wallet) === total,
+  };
+};
+
+const getOrderRejectNotice = (order, formatAmount) => {
+  if (order?.paymentMethod === 'UPI') {
+    return 'This UPI order was never charged to the client wallet, so no wallet refund will be issued. Rejecting only closes the order.';
+  }
+  const info = getOrderRefundInfo(order);
+  if (info.total <= 0 && info.refundTotal <= 0) {
+    return 'No credits were charged for this order, so no refund will be issued.';
+  }
+  if (!info.splitRecorded) {
+    return 'Automatic refund will not be issued for this order because the original credit split was not fully recorded. Rejecting will close the order; manual review and adjustment will be required.';
+  }
+  if (!info.hasSourceSplit) {
+    return `The recorded credit split (${info.subscription} subscription + ${info.wallet} wallet) does not match the order total of ${formatAmount(info.total)}. Automatic refund will not be issued; rejecting will close the order and manual review and adjustment will be required.`;
+  }
+  return `This will automatically refund ${formatAmount(info.total)} to the same credit sources that were charged.`;
 };
 
 const Orders = () => {
@@ -29,6 +65,7 @@ const Orders = () => {
   // to the currently open order, shown read-only for authorized admins.
   const [planInquiries, setPlanInquiries] = useState([]);
   const [actionLoading, setActionLoading] = useState(false);
+  const [manualAdjustmentLoading, setManualAdjustmentLoading] = useState(false);
   const [toast, setToast] = useState(null);
   const [rejectionReason, setRejectionReason] = useState('');
   const [showRejectModal, setShowRejectModal] = useState(false);
@@ -56,7 +93,8 @@ const Orders = () => {
     setLoading(true);
     try {
       const params = {};
-      if (statusFilter !== 'ALL') params.status = statusFilter;
+      if (statusFilter === 'MANUAL_ADJUSTMENT') params.manualAdjustment = 'pending';
+      else if (statusFilter !== 'ALL') params.status = statusFilter;
       if (fromDate) params.fromDate = fromDate;
       if (toDate) params.toDate = toDate;
       console.log('[Orders] Fetching with params:', params);
@@ -152,7 +190,7 @@ const Orders = () => {
       const res = await api.post(`/admin/orders/${selectedOrder.id || selectedOrder._id}/reject`, {
         reason: rejectionReason || 'Order rejected by admin'
       });
-      setToast({ type: 'success', message: res.data.message || 'Order rejected and refunded.' });
+      setToast({ type: 'success', message: res.data.message || 'Order rejected.' });
       setShowRejectModal(false);
       setShowDetailModal(false);
       setSelectedOrder(null);
@@ -171,6 +209,25 @@ const Orders = () => {
     setApprovalTeam(getPlanDefaults(order));
   };
 
+  // Tracking only: the wallet adjustment itself is performed separately and is
+  // never triggered by this call.
+  const handleResolveManualAdjustment = async (resolved) => {
+    if (!selectedOrder || manualAdjustmentLoading) return;
+    if (resolved && !window.confirm('Confirm that manual review and any required adjustment have been completed separately. This action only updates tracking and does not move credits.')) return;
+    setManualAdjustmentLoading(true);
+    try {
+      const res = await api.patch(`/admin/orders/${selectedOrder.id || selectedOrder._id}/manual-adjustment`, { resolved });
+      setToast({ type: 'success', message: res.data.message || 'Manual adjustment marked as completed.' });
+      setShowDetailModal(false);
+      setSelectedOrder(null);
+      fetchOrders();
+    } catch (err) {
+      setToast({ type: 'error', message: err.response?.data?.error || 'Failed to update manual adjustment' });
+    } finally {
+      setManualAdjustmentLoading(false);
+    }
+  };
+
   const formatDate = (dateStr) => {
     if (!dateStr) return '-';
     return new Date(dateStr).toLocaleDateString('en-IN', {
@@ -181,6 +238,8 @@ const Orders = () => {
   const formatCurrency = (amount) => {
     return `${(amount || 0).toLocaleString('en-IN')} credits`;
   };
+
+  const rejectNotice = getOrderRejectNotice(selectedOrder, formatCurrency);
 
   return (
     <div style={{ minHeight: '100vh', backgroundColor: '#f8fafc', paddingBottom: '100px' }}>
@@ -295,7 +354,9 @@ const Orders = () => {
               No orders found
             </h2>
             <p style={{ fontSize: '14px', color: '#64748b' }}>
-              {statusFilter !== 'ALL' ? `No ${statusColors[statusFilter]?.label.toLowerCase()} orders` : 'Orders will appear here when clients place them'}
+              {statusFilter === 'MANUAL_ADJUSTMENT'
+                ? 'No orders awaiting manual adjustment'
+                : statusFilter !== 'ALL' ? `No ${statusColors[statusFilter]?.label.toLowerCase()} orders` : 'Orders will appear here when clients place them'}
             </p>
           </div>
         ) : (
@@ -354,6 +415,19 @@ const Orders = () => {
                     </span>
                   </div>
                 )}
+
+                {order.manualAdjustmentPending && (
+                  <div style={{
+                    marginTop: '12px', padding: '10px 14px',
+                    backgroundColor: '#fffbeb', borderRadius: '10px',
+                    display: 'flex', alignItems: 'center', gap: '8px'
+                  }}>
+                    <span style={{ fontSize: '16px' }}>⚠️</span>
+                    <span style={{ fontSize: '13px', fontWeight: '600', color: '#b45309' }}>
+                      Manual credit adjustment pending
+                    </span>
+                  </div>
+                )}
               </div>
             ))}
           </div>
@@ -406,6 +480,42 @@ const Orders = () => {
 
             {/* Modal Content */}
             <div style={{ padding: '24px' }}>
+              {selectedOrder.manualAdjustmentRequiredAt && (
+                <div style={{
+                  backgroundColor: selectedOrder.manualAdjustmentPending ? '#fffbeb' : '#f0fdf4',
+                  border: `1px solid ${selectedOrder.manualAdjustmentPending ? '#fcd34d' : '#bbf7d0'}`,
+                  borderRadius: '12px', padding: '16px', marginBottom: '24px'
+                }}>
+                  <h4 style={{ fontSize: '14px', fontWeight: '700', color: selectedOrder.manualAdjustmentPending ? '#b45309' : '#16a34a', margin: '0 0 8px' }}>
+                    {selectedOrder.manualAdjustmentPending ? '⚠️ Manual credit adjustment pending' : '✅ Manual review marked completed'}
+                  </h4>
+                  <p style={{ margin: '0 0 8px', fontSize: '13px', color: '#475569' }}>
+                    {selectedOrder.manualAdjustmentReason === 'SPLIT_INCONSISTENT'
+                      ? 'The recorded credit split does not match the order total. Manual review was required; no automatic refund was issued.'
+                      : 'The original credit split was not fully recorded. Manual review was required; no automatic refund was issued.'}
+                    {!selectedOrder.manualAdjustmentPending && ` Review marked completed on ${formatDate(selectedOrder.manualAdjustmentResolvedAt)}. This is not confirmation of an automatic refund.`}
+                  </p>
+                  <>
+                      <p style={{ margin: '0 0 12px', fontSize: '12px', color: '#92400e' }}>
+                        Verify the amount and credit source before any separate adjustment. Mark the review completed only after that work is finished. This action only updates tracking and never moves credits or changes order/payment status.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => handleResolveManualAdjustment(selectedOrder.manualAdjustmentPending)}
+                        disabled={manualAdjustmentLoading}
+                        style={{
+                          padding: '10px 16px', border: 'none', borderRadius: '10px',
+                          backgroundColor: manualAdjustmentLoading ? '#94a3b8' : '#b45309',
+                          color: '#fff', fontSize: '13px', fontWeight: '600',
+                          cursor: manualAdjustmentLoading ? 'not-allowed' : 'pointer'
+                        }}
+                      >
+                        {manualAdjustmentLoading ? 'Saving...' : selectedOrder.manualAdjustmentPending ? 'Mark review as completed' : 'Reopen manual review'}
+                      </button>
+                  </>
+                </div>
+              )}
+
               {/* Client Info */}
               <div style={{ marginBottom: '24px' }}>
                 <h4 style={{ fontSize: '14px', fontWeight: '600', color: '#64748b', margin: '0 0 12px' }}>
@@ -735,9 +845,7 @@ const Orders = () => {
               Reject Order?
             </h3>
             <p style={{ fontSize: '14px', color: '#64748b', margin: '0 0 20px' }}>
-              {selectedOrder?.paymentMethod === 'UPI'
-                ? 'This UPI order was never charged to the client wallet, so no wallet refund will be issued. Rejecting only closes the order.'
-                : `This will refund ${formatCurrency(selectedOrder?.totalAmount)} to the client's wallet.`}
+              {rejectNotice}
             </p>
             
             <textarea

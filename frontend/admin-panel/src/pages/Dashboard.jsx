@@ -21,11 +21,15 @@ const getTaskRefundInfo = (task) => {
   const charged = Number(task?.creditsUsed) || 0;
   const subscription = Number(task?.subscriptionCreditsUsed) || 0;
   const wallet = Number(task?.walletCreditsUsed) || 0;
+  // The server labels legacy records explicitly; a payload without the flag is
+  // treated as recorded only when it actually carries a split.
+  const splitRecorded = typeof task?.splitRecorded === 'boolean' ? task.splitRecorded : charged > 0;
   return {
     charged,
     subscription,
     wallet,
-    hasSourceSplit: (subscription + wallet) === charged,
+    splitRecorded,
+    hasSourceSplit: splitRecorded && (subscription + wallet) === charged,
     alreadyRefunded: Boolean(task?.creditsRefundedAt) || (Number(task?.creditsRefunded) || 0) > 0,
   };
 };
@@ -52,11 +56,16 @@ const describeTaskRejectRefund = (order, isOrderLinked, linkedOrder = null) => {
     const subscription = Number(linkedOrder.subscriptionCreditsUsed) || 0;
     const wallet = Number(linkedOrder.walletCreditsUsed) || 0;
     const charged = subscription + wallet;
-    if (charged > 0) {
+    // The order detail payload labels a legacy record. Without a recorded
+    // split the original pool is unknowable, so no automatic refund is offered.
+    const splitRecorded = typeof linkedOrder.splitRecorded === 'boolean'
+      ? linkedOrder.splitRecorded
+      : charged > 0;
+    if (splitRecorded && charged > 0) {
       return `${question} If rejection succeeds, ${charged} credits will be returned to their original sources: ${subscription} Subscription Credits + ${wallet} Wallet Credits.`;
     }
-    if (linkedOrder.transactionId && (Number(linkedOrder.totalAmount) || 0) > 0) {
-      return `${question} This order has no recorded credit-source split. A refund is available only if the server verifies a qualifying recorded order payment; any eligible amount will be returned as Wallet Credits, capped at the order total. Without a qualifying deduction, no refund will be issued.`;
+    if (!splitRecorded) {
+      return `${question} This order has no recorded credit-source split, so no automatic credit refund will be issued. Reject it, then adjust the client's Subscription or Wallet credits manually.`;
     }
     return `${question} No refundable credit deduction is recorded for this order, so no refund will be issued.`;
   }
@@ -179,8 +188,15 @@ const Dashboard = () => {
       const res = isOrderLinked
         ? await api.post(`/admin/orders/${order.orderId}/reject`, { reason })
         : await api.post(`/admin/tasks/${order.id || order._id}/reject`, { reason });
-      const refunded = Number(isOrderLinked ? res.data?.order?.refundAmount : res.data?.refundAmount) || 0;
-      showToast('success', refunded > 0 ? `Order rejected and ${refunded} credits refunded` : 'Order rejected with no refund');
+      const resData = res.data || {};
+      const refunded = Number(isOrderLinked ? resData?.order?.refundAmount : resData?.refundAmount) || 0;
+      const needsManualAdjustment = Boolean(isOrderLinked ? resData?.order?.requiresManualAdjustment : resData?.requiresManualAdjustment);
+      showToast(
+        needsManualAdjustment ? 'error' : 'success',
+        needsManualAdjustment
+          ? 'Order rejected. Adjust the client\'s credits manually because no automatic refund was issued.'
+          : (refunded > 0 ? `Order rejected and ${refunded} credits refunded` : 'Order rejected with no refund'),
+      );
       fetchData();
     } catch (err) {
       showToast('error', err.response?.data?.error || 'Failed to reject order');

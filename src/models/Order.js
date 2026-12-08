@@ -305,6 +305,28 @@ const orderSchema = new mongoose.Schema(
       ref: 'WalletTransaction',
       default: null,
     },
+
+    // Manual-adjustment tracking for a rejected order whose credit split could
+    // not be refunded automatically. Bookkeeping only: these fields never take
+    // part in a balance change, a refund, an order status or a payment status.
+    manualAdjustmentRequiredAt: {
+      type: Date,
+      default: null,
+    },
+    manualAdjustmentReason: {
+      type: String,
+      enum: ['SPLIT_NOT_RECORDED', 'SPLIT_INCONSISTENT', null],
+      default: null,
+    },
+    manualAdjustmentResolvedAt: {
+      type: Date,
+      default: null,
+    },
+    manualAdjustmentResolvedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+    },
   },
   {
     timestamps: true,

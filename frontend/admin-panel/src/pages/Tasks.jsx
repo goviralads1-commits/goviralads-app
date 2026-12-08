@@ -12,11 +12,15 @@ const getTaskRefundInfo = (task) => {
   const charged = Number(task?.creditsUsed) || 0;
   const subscription = Number(task?.subscriptionCreditsUsed) || 0;
   const wallet = Number(task?.walletCreditsUsed) || 0;
+  // The server labels legacy records explicitly; a payload without the flag is
+  // treated as recorded only when it actually carries a split.
+  const splitRecorded = typeof task?.splitRecorded === 'boolean' ? task.splitRecorded : charged > 0;
   return {
     charged,
     subscription,
     wallet,
-    hasSourceSplit: (subscription + wallet) === charged,
+    splitRecorded,
+    hasSourceSplit: splitRecorded && (subscription + wallet) === charged,
     alreadyRefunded: Boolean(task?.creditsRefundedAt),
   };
 };

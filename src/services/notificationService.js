@@ -399,10 +399,22 @@ async function triggerNotificationEmail(notifData) {
         if (taskUrl) bodyText += ' Open your task to share the required links, instructions or files through the task chat.';
       } else if (isUpi) {
         bodyText = `Your order${orderNumber ? ` ${orderNumber}` : ''}${planNames ? ` for ${planNames}` : ''} was rejected. No credits were deducted for this order, so no wallet refund applies. No refund has been issued automatically; if you believe a payment was debited from your bank account, please contact support.`;
+      } else if (emailData.requiresManualAdjustment === true) {
+        // No automatic refund was written for this rejection. The email must
+        // never imply otherwise: an admin must verify the amount and source
+        // before any adjustment is made.
+        const manualReason = emailData.manualAdjustmentReason === 'SPLIT_INCONSISTENT'
+          ? 'the recorded credit split does not match the order total'
+          : 'the original credit split was not fully recorded';
+        bodyText = `Your order${orderNumber ? ` ${orderNumber}` : ''}${planNames ? ` for ${planNames}` : ''} was rejected. No credits have been refunded yet: ${manualReason}, so this refund requires manual review and adjustment by our team.`;
+      } else if (amount === 0 && subscriptionCredits === 0 && walletCredits === 0) {
+        // A recorded 0/0 (or any zero-deduction) order owes nothing: never say
+        // that 0 credits were "returned".
+        bodyText = `Your order${orderNumber ? ` ${orderNumber}` : ''}${planNames ? ` for ${planNames}` : ''} was rejected. No credits were deducted for this order, so no refund was issued.`;
+      } else if (emailData.refundCompleted === true && (subscriptionCredits > 0 || walletCredits > 0)) {
+        bodyText = `Your order${orderNumber ? ` ${orderNumber}` : ''}${planNames ? ` for ${planNames}` : ''} was rejected. ${subscriptionCredits} subscription credits and ${walletCredits} wallet credits have been returned to their original sources.`;
       } else {
-        bodyText = subscriptionCredits > 0 || walletCredits > 0
-          ? `Your order${orderNumber ? ` ${orderNumber}` : ''}${planNames ? ` for ${planNames}` : ''} was rejected. ${subscriptionCredits} subscription credits and ${walletCredits} wallet credits have been returned to their original sources.`
-          : `Your order${orderNumber ? ` ${orderNumber}` : ''}${planNames ? ` for ${planNames}` : ''} was rejected. ${amountLabel || 'The deducted credits'} have been returned to your wallet.`;
+        bodyText = `Your order${orderNumber ? ` ${orderNumber}` : ''}${planNames ? ` for ${planNames}` : ''} was rejected. No automatic refund is confirmed. Manual review is required before any credit adjustment.`;
       }
 
       const details = [

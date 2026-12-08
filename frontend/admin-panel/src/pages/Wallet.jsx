@@ -46,6 +46,9 @@ const PlanOrderCard = ({ order, highlighted, archived, canManage, canOpenOrder, 
     .map(p => `${p.title}${Number(p.quantity) > 1 ? ` x${p.quantity}` : ''}`)
     .join(', ') || 'Plan';
   const creditSplit = (Number(order.subscriptionCreditsUsed) || 0) + (Number(order.walletCreditsUsed) || 0);
+  // The server labels a legacy record explicitly; never present its defaulted
+  // 0/0 as a genuine zero deduction.
+  const splitRecorded = order.splitRecorded === true;
   const isPending = order.orderStatus === 'PENDING_APPROVAL';
 
   return (
@@ -89,7 +92,9 @@ const PlanOrderCard = ({ order, highlighted, archived, canManage, canOpenOrder, 
           </p>
         ) : (
           <p style={{fontSize: '12px', color: '#475569', margin: '0 0 4px 0'}}>
-            {creditSplit.toLocaleString()} credits deducted ({Number(order.subscriptionCreditsUsed) || 0} subscription + {Number(order.walletCreditsUsed) || 0} wallet)
+            {splitRecorded
+              ? `${creditSplit.toLocaleString()} credits deducted (${Number(order.subscriptionCreditsUsed) || 0} subscription + ${Number(order.walletCreditsUsed) || 0} wallet)`
+              : 'Source split not recorded (legacy)'}
           </p>
         )}
         <p style={{fontSize: '11px', color: '#94a3b8', margin: 0}}>

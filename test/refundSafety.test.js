@@ -75,11 +75,13 @@ function response() {
 // values that cross back into the host are normalized before deep comparison.
 const plain = value => JSON.parse(JSON.stringify(value));
 
-// A handler fixture with a wallet, one task/order document and an optional
-// ledger row reachable through order.transactionId.
-function fixture({ order = null, task = null, paymentTx = null } = {}) {
+// A handler fixture with a wallet, one task/order document, an optional
+// payment ledger row reachable through order.transactionId and an optional
+// historical REFUND row reachable through the duplicate-refund guard.
+function fixture({ order = null, task = null, paymentTx = null, refundTx = null } = {}) {
   const calls = {
     walletLookups: 0, walletIncrements: [], ledgerLookups: 0, writes: [],
+    ledgerRefundLookups: 0, refundWriteFailures: 0, rejectionClaims: [],
     notifications: [], pushes: [], commissionReversals: [], commits: 0, aborts: 0,
   };
   const wallet = { _id: ID.wallet, clientId: ID.client };
@@ -104,15 +106,31 @@ function fixture({ order = null, task = null, paymentTx = null } = {}) {
   };
   const WalletTransaction = {
     create: async docs => {
+      if (calls.refundWriteFailures > 0) {
+        calls.refundWriteFailures--;
+        throw new Error('simulated transaction write failure');
+      }
       const list = Array.isArray(docs) ? docs : [docs];
       calls.writes.push(...list);
       const created = list.map(doc => ({ ...doc, _id: ID.refund }));
       return Array.isArray(docs) ? created : created[0];
     },
     findById: id => { calls.ledgerLookups++; return docQuery(id === ID.payment ? paymentTx : null); },
+    findOne: query => {
+      calls.ledgerRefundLookups++;
+      const row = refundTx && String(query.referenceId) === String(refundTx.referenceId) ? refundTx : null;
+      return docQuery(row);
+    },
   };
   const Task = { findById: () => docQuery(task) };
-  const Order = { findById: () => docQuery(order) };
+  const Order = {
+    findById: () => docQuery(order),
+    updateOne: async (filter, update, options) => {
+      assert.equal(options.session, session);
+      calls.rejectionClaims.push(plain({ filter, update }));
+      return { modifiedCount: order?.orderStatus === filter.orderStatus ? 1 : 0 };
+    },
+  };
   const session = {
     startTransaction() {},
     async commitTransaction() { calls.commits++; },
@@ -184,6 +202,16 @@ function pendingTask(overrides = {}) {
     async save() { this.saved = true; },
     ...overrides,
   };
+}
+
+// Simulates a document read from MongoDB: only the listed paths were stored,
+// so Mongoose has to supply the schema default for everything else. This is
+// what lets the tests exercise the real $isDefault() branch instead of the
+// plain-object presence fallback.
+function withStoredSplit(doc, storedPaths = []) {
+  const stored = new Set(storedPaths);
+  doc.$isDefault = path => !stored.has(path);
+  return doc;
 }
 
 const rejectOrder = (f, body = { reason: 'Rejected in test' }) => f.run(
@@ -258,37 +286,57 @@ test('subscription-only rejection returns credits to the subscription pool only'
   assert.equal(res.body.order.refundAmount, 1000);
 });
 
-test('legacy wallet order refunds the recorded charge, not the order price', async () => {
+test('a legacy wallet order with no recorded split is rejected without an automatic refund', async () => {
+  // Both split paths are absent, exactly like the 15 pending production
+  // orders. The ledger still holds the original ORDER_PAYMENT, but it cannot
+  // prove which pool was charged, so it must not be used to assign wallet
+  // credits.
   const order = walletOrder({
-    subscriptionCreditsUsed: 0, walletCreditsUsed: 0, totalAmount: 1000, transactionId: ID.payment,
+    subscriptionCreditsUsed: undefined,
+    walletCreditsUsed: undefined,
+    totalAmount: 1000,
+    transactionId: ID.payment,
+  });
+  const f = fixture({ order, paymentTx: { _id: ID.payment, type: TRANSACTION_TYPES.ORDER_PAYMENT, amount: -1000 } });
+  const res = await rejectOrder(f);
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(f.calls.walletLookups, 1);
+  assert.deepEqual(f.calls.walletIncrements, []);
+  assert.deepEqual(f.calls.writes, []);
+  assert.equal(f.calls.ledgerLookups, 0, 'the order ledger must no longer infer a refund source');
+  assert.equal(order.orderStatus, ORDER_STATUS.REJECTED);
+  assert.equal(order.paymentStatus, PAYMENT_STATUS.PAID, 'no refund means payment status is unchanged');
+  assert.equal(order.refundedAt, undefined);
+  assert.equal(order.refundTransactionId, undefined);
+  assert.equal(res.body.order.refundAmount, 0);
+  assert.equal(res.body.order.requiresManualAdjustment, true);
+  assert.match(res.body.message, /original credit split was not fully recorded/);
+  assert.match(res.body.message, /Adjust the client wallet manually/);
+  assert.match(f.calls.notifications[0].message, /manual review and adjustment are required/i);
+  assert.doesNotMatch(f.calls.notifications[0].message, /have been returned|credits refunded/i);
+  assert.doesNotMatch(f.calls.pushes[0].payload.body, /\(?:refunded|returned\)/i);
+});
+
+test('a legacy wallet order is not refunded even when the ledger amount is smaller than the price', async () => {
+  const order = walletOrder({
+    subscriptionCreditsUsed: undefined,
+    walletCreditsUsed: undefined,
+    totalAmount: 1000,
+    transactionId: ID.payment,
   });
   const f = fixture({ order, paymentTx: { _id: ID.payment, type: TRANSACTION_TYPES.ORDER_PAYMENT, amount: -800 } });
   const res = await rejectOrder(f);
 
-  assert.equal(f.calls.ledgerLookups, 1);
-  assert.deepEqual(f.calls.walletIncrements, [{
-    id: ID.wallet,
-    update: { $inc: { subscriptionCredits: 0, walletCredits: 800 } },
-  }]);
-  assert.equal(f.calls.writes[0].amount, 800);
-  assert.equal(res.body.order.refundAmount, 800);
-  assert.match(res.body.message, /800 credits refunded/);
+  assert.equal(f.calls.writes.length, 0);
+  assert.deepEqual(f.calls.walletIncrements, []);
+  assert.equal(res.body.order.refundAmount, 0);
+  assert.equal(res.body.order.requiresManualAdjustment, true);
 });
 
-test('legacy ledger evidence is capped at the order total', async () => {
+test('a recorded 0/0 split is a genuine zero deduction, not a legacy record', async () => {
   const order = walletOrder({
-    subscriptionCreditsUsed: 0, walletCreditsUsed: 0, totalAmount: 1000, transactionId: ID.payment,
-  });
-  const f = fixture({ order, paymentTx: { _id: ID.payment, type: TRANSACTION_TYPES.ORDER_PAYMENT, amount: -1500 } });
-  const res = await rejectOrder(f);
-
-  assert.equal(f.calls.writes[0].amount, 1000);
-  assert.equal(res.body.order.refundAmount, 1000);
-});
-
-test('legacy order without deduction evidence receives nothing', async () => {
-  const order = walletOrder({
-    subscriptionCreditsUsed: 0, walletCreditsUsed: 0, totalAmount: 1000, transactionId: null,
+    subscriptionCreditsUsed: 0, walletCreditsUsed: 0, totalAmount: 0, transactionId: ID.payment,
   });
   const f = fixture({ order });
   const res = await rejectOrder(f);
@@ -296,16 +344,87 @@ test('legacy order without deduction evidence receives nothing', async () => {
   assert.equal(res.statusCode, 200);
   assert.deepEqual(f.calls.walletIncrements, []);
   assert.deepEqual(f.calls.writes, []);
-  assert.equal(order.paymentStatus, PAYMENT_STATUS.PAID);
-  assert.equal(order.refundedAt, undefined);
+  assert.equal(f.calls.ledgerLookups, 0);
   assert.equal(res.body.order.refundAmount, 0);
+  assert.equal(res.body.order.requiresManualAdjustment, false, 'a recorded 0/0 must not ask for a manual adjustment');
   assert.match(res.body.message, /No credits were deducted/);
   assert.match(f.calls.notifications[0].message, /no refund was issued/);
 });
 
-test('an unrelated ledger row is not treated as a payment', async () => {
+test('a recorded 0/0 split that contradicts the order total needs manual review', async () => {
+  // Both pools are stored, but a 1000-credit order cannot have deducted 0.
+  // The record is inconsistent, so it must not be refunded or silently closed.
+  const order = withStoredSplit(walletOrder({
+    subscriptionCreditsUsed: 0, walletCreditsUsed: 0, totalAmount: 1000,
+  }), ['subscriptionCreditsUsed', 'walletCreditsUsed']);
+  const f = fixture({ order });
+  const res = await rejectOrder(f);
+
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(f.calls.walletIncrements, []);
+  assert.deepEqual(f.calls.writes, []);
+  assert.equal(res.body.order.refundAmount, 0);
+  assert.equal(res.body.order.requiresManualAdjustment, true);
+  assert.equal(order.paymentStatus, PAYMENT_STATUS.PAID);
+});
+
+test('a partial order split is never auto-refunded even when it equals the charge', async () => {
+  // Only the subscription pool was stored; wallet is a schema default. The
+  // stored value happens to equal the order total, which must still not be
+  // enough to move credits into that pool automatically.
+  const order = withStoredSplit(walletOrder({
+    subscriptionCreditsUsed: 300, walletCreditsUsed: 0, totalAmount: 300, transactionId: ID.payment,
+  }), ['subscriptionCreditsUsed']);
+  const f = fixture({ order, paymentTx: { _id: ID.payment, type: TRANSACTION_TYPES.ORDER_PAYMENT, amount: -300 } });
+  const res = await rejectOrder(f);
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(f.calls.walletLookups, 1);
+  assert.deepEqual(f.calls.walletIncrements, []);
+  assert.deepEqual(f.calls.writes, []);
+  assert.equal(f.calls.ledgerLookups, 0, 'a partial split must never be completed from ledger evidence');
+  assert.equal(res.body.order.refundAmount, 0);
+  assert.equal(res.body.order.requiresManualAdjustment, true);
+  assert.equal(order.orderStatus, ORDER_STATUS.REJECTED);
+  assert.equal(order.paymentStatus, PAYMENT_STATUS.PAID);
+  assert.equal(order.refundedAt, undefined);
+  assert.equal(order.refundTransactionId, undefined);
+  assert.match(res.body.message, /original credit split was not fully recorded/);
+  assert.doesNotMatch(f.calls.notifications[0].message, /have been returned/);
+});
+
+test('a partial wallet-only order split is never auto-refunded when its sum misses the charge', async () => {
+  const order = withStoredSplit(walletOrder({
+    subscriptionCreditsUsed: 0, walletCreditsUsed: 300, totalAmount: 1000,
+  }), ['walletCreditsUsed']);
+  const f = fixture({ order });
+  const res = await rejectOrder(f);
+
+  assert.deepEqual(f.calls.walletIncrements, []);
+  assert.deepEqual(f.calls.writes, []);
+  assert.equal(res.body.order.refundAmount, 0);
+  assert.equal(res.body.order.requiresManualAdjustment, true);
+  assert.equal(order.paymentStatus, PAYMENT_STATUS.PAID);
+});
+
+test('a complete split that does not reconcile with the order total needs manual review', async () => {
+  // Both pools are recorded, but 300 + 700 does not explain a 1200 charge.
+  const order = withStoredSplit(walletOrder({
+    subscriptionCreditsUsed: 300, walletCreditsUsed: 700, totalAmount: 1200,
+  }), ['subscriptionCreditsUsed', 'walletCreditsUsed']);
+  const f = fixture({ order });
+  const res = await rejectOrder(f);
+
+  assert.deepEqual(f.calls.walletIncrements, []);
+  assert.deepEqual(f.calls.writes, []);
+  assert.equal(res.body.order.refundAmount, 0);
+  assert.equal(res.body.order.requiresManualAdjustment, true);
+  assert.equal(order.paymentStatus, PAYMENT_STATUS.PAID);
+});
+
+test('an unrelated ledger row is never treated as a payment or a source', async () => {
   const order = walletOrder({
-    subscriptionCreditsUsed: 0, walletCreditsUsed: 0, totalAmount: 1000, transactionId: ID.payment,
+    subscriptionCreditsUsed: undefined, walletCreditsUsed: undefined, totalAmount: 1000, transactionId: ID.payment,
   });
   const f = fixture({ order, paymentTx: { _id: ID.payment, type: TRANSACTION_TYPES.ADMIN_ADJUSTMENT, amount: 5000 } });
   const res = await rejectOrder(f);
@@ -313,6 +432,113 @@ test('an unrelated ledger row is not treated as a payment', async () => {
   assert.deepEqual(f.calls.walletIncrements, []);
   assert.deepEqual(f.calls.writes, []);
   assert.equal(res.body.order.refundAmount, 0);
+  assert.equal(res.body.order.requiresManualAdjustment, true);
+});
+
+test('repeated order rejection refunds and notifies only once', async () => {
+  const f = fixture({ order: walletOrder() });
+  assert.equal((await rejectOrder(f)).statusCode, 200);
+  assert.equal((await rejectOrder(f)).statusCode, 400);
+  assert.equal(f.calls.rejectionClaims.length, 1);
+  assert.equal(f.calls.writes.length, 1);
+  assert.equal(f.calls.walletIncrements.length, 1);
+  assert.equal(f.calls.notifications.length, 1);
+  assert.equal(f.calls.pushes.length, 1);
+  assert.equal(f.calls.commits, 1);
+});
+
+test('order refund markers block replay even with a reset pending status', async () => {
+  for (const marker of [{ paymentStatus: 'REFUNDED' }, { refundTransactionId: ID.refund }, { refundedAt: new Date() }]) {
+    const f = fixture({ order: walletOrder(marker) });
+    assert.equal((await rejectOrder(f)).statusCode, 409);
+    assert.equal(f.calls.rejectionClaims.length, 0);
+    assert.equal(f.calls.writes.length, 0);
+    assert.equal(f.calls.walletIncrements.length, 0);
+    assert.equal(f.calls.commits, 0);
+  }
+});
+
+test('an existing ORDER_REFUND row blocks replay without claiming completion', async () => {
+  const f = fixture({ order: walletOrder(), refundTx: { referenceId: ID.order, type: 'ORDER_REFUND' } });
+  const res = await rejectOrder(f);
+  assert.equal(res.statusCode, 409);
+  assert.match(res.body.error, /already has a refund transaction/);
+  assert.doesNotMatch(res.body.error, /already rejected and refunded/);
+  assert.equal(f.calls.writes.length, 0);
+  assert.equal(f.calls.walletIncrements.length, 0);
+  assert.equal(f.calls.notifications.length, 0);
+  assert.equal(f.calls.commits, 0);
+  assert.equal(f.calls.aborts, 1);
+});
+
+test('failed order refund can retry without a duplicate credit or notification', async () => {
+  const order = walletOrder();
+  const f = fixture({ order });
+  f.calls.refundWriteFailures = 1;
+  assert.equal((await rejectOrder(f)).statusCode, 500);
+  assert.equal(order.orderStatus, 'PENDING_APPROVAL');
+  assert.equal(f.calls.walletIncrements.length, 0);
+  assert.equal(f.calls.notifications.length, 0);
+  assert.equal((await rejectOrder(f)).statusCode, 200);
+  assert.equal(f.calls.writes.length, 1);
+  assert.equal(f.calls.walletIncrements.length, 1);
+  assert.equal(f.calls.notifications.length, 1);
+});
+
+for (const [label, split, reason] of [
+  ['missing', { subscriptionCreditsUsed: undefined, walletCreditsUsed: undefined }, 'SPLIT_NOT_RECORDED'],
+  ['partial', { subscriptionCreditsUsed: 1000, walletCreditsUsed: undefined }, 'SPLIT_NOT_RECORDED'],
+  ['null', { subscriptionCreditsUsed: 1000, walletCreditsUsed: null, $isDefault: () => false }, 'SPLIT_NOT_RECORDED'],
+  ['inconsistent', { subscriptionCreditsUsed: 300, walletCreditsUsed: 500 }, 'SPLIT_INCONSISTENT'],
+  ['positive zero split', { subscriptionCreditsUsed: 0, walletCreditsUsed: 0 }, 'SPLIT_INCONSISTENT'],
+  ['zero charge positive split', { totalAmount: 0, subscriptionCreditsUsed: 300, walletCreditsUsed: 500 }, 'SPLIT_INCONSISTENT'],
+]) {
+  test(`manual order tracking and all rejection payloads preserve the ${label} reason`, async () => {
+    const order = walletOrder(split);
+    const f = fixture({ order });
+    const res = await rejectOrder(f);
+    assert.equal(res.statusCode, 200);
+    assert.ok(order.manualAdjustmentRequiredAt);
+    assert.equal(order.manualAdjustmentReason, reason);
+    assert.equal(order.manualAdjustmentResolvedAt, null);
+    assert.equal(order.manualAdjustmentResolvedBy, null);
+    assert.equal(order.paymentStatus, 'PAID');
+    assert.equal(res.body.order.refundAmount, 0);
+    assert.equal(res.body.order.manualAdjustmentReason, reason);
+    assert.equal(f.calls.walletIncrements.length, 0);
+    assert.equal(f.calls.writes.length, 0);
+    const notification = f.calls.notifications[0];
+    assert.equal(notification.emailData.manualAdjustmentReason, reason);
+    assert.equal(notification.emailData.refundCompleted, false);
+    for (const text of [res.body.message, notification.message, f.calls.pushes[0].payload.body]) {
+      assert.match(text, /manual review/i);
+      assert.doesNotMatch(text, /credits refunded|have been returned/i);
+      if (reason === 'SPLIT_INCONSISTENT') {
+        assert.match(text, /recorded credit split does not match/);
+        assert.doesNotMatch(text, /not recorded|no recorded/);
+      } else {
+        assert.match(text, /original credit split was not fully recorded/);
+      }
+    }
+  });
+}
+
+test('zero-value and successful automatic refunds never enter the manual queue', async () => {
+  for (const split of [{}, { totalAmount: 0, subscriptionCreditsUsed: 0, walletCreditsUsed: 0 }]) {
+    const order = walletOrder(split);
+    const f = fixture({ order });
+    const res = await rejectOrder(f);
+    assert.equal(res.statusCode, 200);
+    assert.equal(order.manualAdjustmentRequiredAt, undefined);
+    assert.equal(res.body.order.requiresManualAdjustment, false);
+    assert.equal(f.calls.notifications[0].emailData.refundCompleted, order.totalAmount > 0);
+    if (!order.totalAmount) {
+      for (const text of [res.body.message, f.calls.notifications[0].message, f.calls.pushes[0].payload.body]) {
+        assert.match(text, /no refund was issued/);
+        assert.doesNotMatch(text, /credits refunded|have been returned/);
+      }
+    }
+  }
 });
 
 // ----------------------------------------------------------- task trash ----
@@ -420,6 +646,60 @@ test('a legacy task with no source split is trashed without guessing a refund', 
   assert.equal(task.creditsRefundedAt, null);
 });
 
+test('trashing a partial subscription-only task requires manual adjustment', async () => {
+  // Wallet was never stored, so it is a schema default even though the
+  // subscription value alone happens to equal the charge.
+  const task = withStoredSplit(pendingTask({
+    creditsUsed: 300, creditCost: 300, subscriptionCreditsUsed: 300, walletCreditsUsed: 0,
+  }), ['subscriptionCreditsUsed']);
+  const f = fixture({ task });
+  const res = await f.run('patch', '/tasks/:taskId/trash', { params: { taskId: ID.task } });
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.refundAmount, 0);
+  assert.equal(res.body.requiresManualAdjustment, true);
+  assert.equal(f.calls.walletLookups, 0);
+  assert.deepEqual(f.calls.walletIncrements, []);
+  assert.deepEqual(f.calls.writes, []);
+  assert.match(res.body.message, /no recorded credit-source split/);
+  assert.match(res.body.message, /Adjust the client wallet manually/);
+  assert.equal(task.isDeleted, true);
+  assert.equal(task.creditsRefunded, 0);
+  assert.equal(task.creditsRefundedAt, null);
+});
+
+test('trashing a partial wallet-only task whose sum misses the charge requires manual adjustment', async () => {
+  const task = withStoredSplit(pendingTask({
+    creditsUsed: 1000, creditCost: 1000, subscriptionCreditsUsed: 0, walletCreditsUsed: 300,
+  }), ['walletCreditsUsed']);
+  const f = fixture({ task });
+  const res = await f.run('patch', '/tasks/:taskId/trash', { params: { taskId: ID.task } });
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.refundAmount, 0);
+  assert.equal(res.body.requiresManualAdjustment, true);
+  assert.deepEqual(f.calls.walletIncrements, []);
+  assert.deepEqual(f.calls.writes, []);
+  assert.equal(task.isDeleted, true);
+  assert.equal(task.creditsRefunded, 0);
+});
+
+test('trashing a task with a recorded 0/0 split refunds nothing and needs no adjustment', async () => {
+  const task = withStoredSplit(pendingTask({ creditsUsed: 0, creditCost: 500 }), [
+    'subscriptionCreditsUsed', 'walletCreditsUsed',
+  ]);
+  const f = fixture({ task });
+  const res = await f.run('patch', '/tasks/:taskId/trash', { params: { taskId: ID.task } });
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.refundAmount, 0);
+  assert.equal(res.body.requiresManualAdjustment, false, 'a recorded 0/0 is not a missing split');
+  assert.equal(res.body.message, 'Task moved to trash');
+  assert.deepEqual(f.calls.walletIncrements, []);
+  assert.deepEqual(f.calls.writes, []);
+  assert.equal(task.isDeleted, true);
+});
+
 test('double trash requests refund the same deduction once', async () => {
   const task = pendingTask({
     creditsUsed: 100, creditCost: 100, subscriptionCreditsUsed: 70, walletCreditsUsed: 30,
@@ -462,6 +742,138 @@ test('trash -> restore -> trash never refunds the same deduction twice', async (
   assert.equal(f.calls.walletIncrements.length, 1);
   assert.equal(f.calls.writes.length, 1);
   assert.equal(f.calls.commits, 2);
+});
+
+// ------------------------------------- duplicate refund ledger guard ----
+
+const completeRefundRow = (overrides = {}) => ({
+  _id: ID.refund,
+  type: TRANSACTION_TYPES.REFUND,
+  referenceId: ID.task,
+  walletId: ID.wallet,
+  amount: 100,
+  credits: 100,
+  ...overrides,
+});
+
+test('the first valid split-based refund writes exactly one restoration', async () => {
+  const task = pendingTask({
+    creditsUsed: 100, creditCost: 100, subscriptionCreditsUsed: 70, walletCreditsUsed: 30,
+  });
+  const f = fixture({ task });
+  const res = await f.run('patch', '/tasks/:taskId/trash', { params: { taskId: ID.task } });
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(f.calls.ledgerRefundLookups, 1, 'the guard must inspect the ledger before writing');
+  assert.equal(f.calls.writes.length, 1);
+  assert.equal(f.calls.writes[0].type, TRANSACTION_TYPES.REFUND);
+  assert.equal(f.calls.writes[0].amount, 100);
+  assert.equal(f.calls.writes[0].credits, 100);
+  assert.deepEqual(f.calls.walletIncrements, [{
+    id: ID.wallet,
+    update: { $inc: { subscriptionCredits: 70, walletCredits: 30 } },
+  }]);
+  assert.equal(res.body.refundAmount, 100);
+  assert.equal(res.body.requiresManualAdjustment, false);
+  assert.equal(task.creditsRefunded, 100);
+});
+
+test('a complete historical REFUND row blocks a second automatic refund', async () => {
+  const task = pendingTask({
+    creditsUsed: 100, creditCost: 100, subscriptionCreditsUsed: 70, walletCreditsUsed: 30,
+  });
+  const f = fixture({ task, refundTx: completeRefundRow() });
+  const res = await f.run('patch', '/tasks/:taskId/trash', { params: { taskId: ID.task } });
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.refundAmount, 0);
+  assert.equal(res.body.requiresManualAdjustment, false, 'a proven refund is not a manual adjustment');
+  assert.match(res.body.message, /already exists in the wallet ledger/);
+  assert.deepEqual(f.calls.walletIncrements, []);
+  assert.deepEqual(f.calls.writes, []);
+  assert.equal(task.creditsRefunded, 0, 'a historical ledger row is never backfilled into the task');
+  assert.equal(task.isDeleted, true);
+});
+
+test('a historical REFUND row with missing completion evidence requires manual review', async () => {
+  const task = pendingTask({
+    creditsUsed: 100, creditCost: 100, subscriptionCreditsUsed: 70, walletCreditsUsed: 30,
+  });
+  // The row predates the credits field: the amount alone cannot prove that any
+  // credits were actually restored, so it must not be trusted as completion.
+  const f = fixture({ task, refundTx: completeRefundRow({ credits: undefined }) });
+  const res = await f.run('patch', '/tasks/:taskId/trash', { params: { taskId: ID.task } });
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.refundAmount, 0);
+  assert.equal(res.body.requiresManualAdjustment, true);
+  assert.match(res.body.message, /does not record enough detail/);
+  assert.match(res.body.message, /adjust the client wallet manually/i);
+  assert.deepEqual(f.calls.walletIncrements, []);
+  assert.deepEqual(f.calls.writes, []);
+  assert.equal(task.creditsRefunded, 0);
+});
+
+test('an ambiguous REFUND row naming another wallet is not treated as completion', async () => {
+  const task = pendingTask({
+    creditsUsed: 100, subscriptionCreditsUsed: 70, walletCreditsUsed: 30,
+  });
+  const f = fixture({ task, refundTx: completeRefundRow({ walletId: ID.order }) });
+  const res = await f.run('post', '/tasks/:taskId/reject', {
+    params: { taskId: ID.task }, body: { reason: 'Duplicate purchase' },
+  });
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.refundAmount, 0);
+  assert.equal(res.body.requiresManualAdjustment, true);
+  assert.equal(task.status, TASK_STATUS.CANCELLED);
+  assert.deepEqual(f.calls.walletIncrements, []);
+  assert.deepEqual(f.calls.writes, []);
+  assert.match(f.calls.notifications[0].message, /No credits were automatically refunded/);
+});
+
+test('reject refuses a duplicate refund already proven by the ledger', async () => {
+  const task = pendingTask({
+    creditsUsed: 100, creditsRefunded: 0, creditsRefundedAt: null,
+    subscriptionCreditsUsed: 70, walletCreditsUsed: 30,
+  });
+  const f = fixture({ task, refundTx: completeRefundRow() });
+  const res = await f.run('post', '/tasks/:taskId/reject', {
+    params: { taskId: ID.task }, body: { reason: 'Duplicate purchase' },
+  });
+
+  assert.equal(res.statusCode, 400);
+  assert.match(res.body.error, /already exists in the wallet ledger/);
+  assert.equal(task.status, TASK_STATUS.PENDING_APPROVAL, 'the aborted reject must not change status');
+  assert.deepEqual(f.calls.walletIncrements, []);
+  assert.deepEqual(f.calls.writes, []);
+  assert.equal(f.calls.commits, 0);
+});
+
+test('a failed refund transaction rolls back and a retry refunds exactly once', async () => {
+  const task = pendingTask({
+    creditsUsed: 100, creditCost: 100, subscriptionCreditsUsed: 70, walletCreditsUsed: 30,
+  });
+  const f = fixture({ task });
+  f.calls.refundWriteFailures = 1;
+
+  const failed = await f.run('patch', '/tasks/:taskId/trash', { params: { taskId: ID.task } });
+  assert.equal(failed.statusCode, 500);
+  assert.equal(f.calls.commits, 0);
+  assert.equal(f.calls.aborts, 1);
+  assert.deepEqual(f.calls.writes, []);
+  assert.equal(task.isDeleted, undefined, 'the task write must not survive the aborted transaction');
+  assert.equal(task.creditsRefunded, 0);
+  assert.equal(task.creditsRefundedAt, null);
+
+  const retried = await f.run('patch', '/tasks/:taskId/trash', { params: { taskId: ID.task } });
+  assert.equal(retried.statusCode, 200);
+  assert.equal(retried.body.refundAmount, 100);
+  assert.equal(f.calls.writes.length, 1);
+  assert.equal(f.calls.commits, 1);
+  assert.equal(task.isDeleted, true);
+  assert.equal(task.creditsRefunded, 100);
+  assert.ok(task.creditsRefundedAt);
 });
 
 // ---------------------------------------------------------- task reject ----
@@ -573,6 +985,64 @@ test('a legacy task with no source split is rejected without guessing a refund',
   assert.match(res.body.message, /no recorded credit-source split/);
   assert.match(f.calls.notifications[0].message, /No credits were automatically refunded/);
   assert.doesNotMatch(f.calls.notifications[0].message, /400 credits have been refunded/);
+});
+
+test('rejecting a partial subscription-only task requires manual adjustment', async () => {
+  const task = withStoredSplit(pendingTask({
+    creditsUsed: 300, creditCost: 300, subscriptionCreditsUsed: 300, walletCreditsUsed: 0,
+  }), ['subscriptionCreditsUsed']);
+  const f = fixture({ task });
+  const res = await f.run('post', '/tasks/:taskId/reject', {
+    params: { taskId: ID.task }, body: { reason: 'Unavailable' },
+  });
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.refundAmount, 0);
+  assert.equal(res.body.requiresManualAdjustment, true);
+  assert.equal(f.calls.walletLookups, 0);
+  assert.deepEqual(f.calls.walletIncrements, []);
+  assert.deepEqual(f.calls.writes, []);
+  assert.equal(task.status, TASK_STATUS.CANCELLED);
+  assert.equal(task.creditsRefunded, 0);
+  assert.match(res.body.message, /no recorded credit-source split/);
+  assert.match(f.calls.notifications[0].message, /No credits were automatically refunded/);
+});
+
+test('rejecting a partial wallet-only task whose sum misses the charge requires manual adjustment', async () => {
+  const task = withStoredSplit(pendingTask({
+    creditsUsed: 1000, creditCost: 1000, subscriptionCreditsUsed: 0, walletCreditsUsed: 300,
+  }), ['walletCreditsUsed']);
+  const f = fixture({ task });
+  const res = await f.run('post', '/tasks/:taskId/reject', {
+    params: { taskId: ID.task }, body: { reason: 'Unavailable' },
+  });
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.refundAmount, 0);
+  assert.equal(res.body.requiresManualAdjustment, true);
+  assert.deepEqual(f.calls.walletIncrements, []);
+  assert.deepEqual(f.calls.writes, []);
+  assert.equal(task.status, TASK_STATUS.CANCELLED);
+  assert.equal(task.creditsRefunded, 0);
+  assert.match(f.calls.notifications[0].message, /No credits were automatically refunded/);
+});
+
+test('rejecting a task with a recorded 0/0 split needs no adjustment', async () => {
+  const task = withStoredSplit(pendingTask({ creditsUsed: 0, creditCost: 400 }), [
+    'subscriptionCreditsUsed', 'walletCreditsUsed',
+  ]);
+  const f = fixture({ task });
+  const res = await f.run('post', '/tasks/:taskId/reject', {
+    params: { taskId: ID.task }, body: { reason: 'Unavailable' },
+  });
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.refundAmount, 0);
+  assert.equal(res.body.requiresManualAdjustment, false, 'a recorded 0/0 is not a missing split');
+  assert.equal(res.body.message, 'Task rejected with no refund');
+  assert.deepEqual(f.calls.walletIncrements, []);
+  assert.deepEqual(f.calls.writes, []);
+  assert.equal(task.status, TASK_STATUS.CANCELLED);
 });
 
 test('repeated reject requests refund only once', async () => {
@@ -743,22 +1213,40 @@ test('refund paths guard order-linked tasks and never use the price label', () =
     // Every task refund is source-wise: the two pools are restored separately.
     assert.match(source, /const subscriptionRefund = Number\(task\.subscriptionCreditsUsed\) \|\| 0;/);
     assert.match(source, /const walletRefund = Number\(task\.walletCreditsUsed\) \|\| 0;/);
-    assert.match(source, /const hasSourceSplit = \(subscriptionRefund \+ walletRefund\) === refundAmount;/);
+    assert.match(source, /const splitRecorded = typeof task\.\$isDefault === 'function'/);
+    assert.match(source, /!task\.\$isDefault\('subscriptionCreditsUsed'\) && !task\.\$isDefault\('walletCreditsUsed'\)/);
+    assert.match(source, /const hasSourceSplit = splitRecorded && \(subscriptionRefund \+ walletRefund\) === refundAmount;/);
     assert.match(source, /\$inc: \{ subscriptionCredits: subscriptionRefund, walletCredits: walletRefund \}/);
     // Duplicate refunds are impossible: both flows carry the same two guards.
     assert.match(source, /const alreadyRefunded = /);
     assert.match(source, /const requiresManualAdjustment = /);
     assert.match(source, /creditsRefundedAt = new Date\(\)/);
+    // The ledger guard inspects completion evidence instead of trusting a
+    // generic REFUND row, and runs inside the same session before any write.
+    assert.match(source, /WalletTransaction\.findOne\(\{/);
+    assert.match(source, /provesCompletedRefund/);
+    assert.match(source, /String\(priorRefund\.referenceId\) === String\(task\._id\)/);
+    assert.match(source, /String\(priorRefund\.walletId\) === String\(wallet\._id\)/);
+    assert.match(source, /priorCredits === refundAmount/);
   }
   assert.match(trash, /type: TRANSACTION_TYPES\.REFUND/);
   assert.match(reject, /type: TRANSACTION_TYPES\.REFUND/);
 
   assert.match(orderReject, /subscriptionRefund = Number\(order\.subscriptionCreditsUsed\) \|\| 0;/);
   assert.match(orderReject, /walletRefund = Number\(order\.walletCreditsUsed\) \|\| 0;/);
-  assert.match(orderReject, /if \(refundTotal > 0\)/);
+  assert.match(orderReject, /if \(refundTotal > 0 && !requiresManualAdjustment\)/);
+  assert.match(orderReject, /const splitReconciles = splitRecorded && refundTotal === orderCharge;/);
+  assert.match(orderReject, /requiresManualAdjustment = !splitReconciles && \(orderCharge > 0 \|\| refundTotal > 0\);/);
+  assert.match(orderReject, /const splitRecorded = splitPresent && \(typeof order\.\$isDefault !== 'function'/);
+  assert.match(orderReject, /!order\.\$isDefault\('subscriptionCreditsUsed'\) && !order\.\$isDefault\('walletCreditsUsed'\)/);
   assert.doesNotMatch(orderReject, /hasSplit/);
   assert.doesNotMatch(orderReject, /walletRefund = order\.totalAmount/);
   assert.doesNotMatch(orderReject, /referenceModel/);
+  // A legacy order is never refunded from ledger evidence: the fallback that
+  // assigned 100% to wallet credits is gone.
+  assert.doesNotMatch(orderReject, /ORDER_PAYMENT/);
+  assert.doesNotMatch(orderReject, /WalletTransaction\.findById/);
+  assert.doesNotMatch(orderReject, /Math\.min\(/);
 
   // The admin list payload carries the persisted link the UI guards depend on.
   assert.match(routeSource('get', '/tasks'), /orderId: t\.orderId \? t\.orderId\.toString\(\) : null/);
@@ -883,17 +1371,17 @@ test('Dashboard linked confirmations use order deductions, never the task charge
   }
 });
 
-test('Dashboard linked zero-credit and UPI orders never promise a refund', () => {
+test('Dashboard linked zero-credit, legacy and UPI orders never promise a refund', () => {
   const { describeTaskRejectRefund } = dashboardRefundFixture();
   const task = pendingTask({ orderId: ID.order, creditsUsed: 5000 });
   for (const order of [
-    walletOrder({ subscriptionCreditsUsed: 0, walletCreditsUsed: 0, transactionId: null }),
-    walletOrder({ subscriptionCreditsUsed: 0, walletCreditsUsed: 0, totalAmount: 0, transactionId: ID.payment }),
-    walletOrder({ paymentMethod: 'UPI', clientPaymentClaimedAt: new Date(0) }),
+    walletOrder({ subscriptionCreditsUsed: 0, walletCreditsUsed: 0, splitRecorded: true, transactionId: null }),
+    walletOrder({ subscriptionCreditsUsed: 0, walletCreditsUsed: 0, splitRecorded: true, totalAmount: 0 }),
+    walletOrder({ paymentMethod: 'UPI', splitRecorded: false, clientPaymentClaimedAt: new Date(0) }),
   ]) {
     const message = describeTaskRejectRefund(task, true, order);
-    assert.match(message, /no (?:credit )?refund will be issued/i);
-    assert.doesNotMatch(message, /credits will be returned|refund is issued once|5000/);
+    assert.match(message, /no (?:automatic )?(?:credit )?refund will be issued/i);
+    assert.doesNotMatch(message, /credits will be returned|5000/);
   }
 });
 
@@ -906,22 +1394,24 @@ test('Dashboard linked non-pending orders do not promise rejection or refunds', 
   }
 });
 
-test('Dashboard legacy linked orders defer uncertain payment evidence to the server', () => {
+test('Dashboard legacy linked orders require manual adjustment, never a guessed refund', () => {
   const { describeTaskRejectRefund } = dashboardRefundFixture();
   const task = pendingTask({ orderId: ID.order, creditsUsed: 0 });
-  const order = walletOrder({ subscriptionCreditsUsed: 0, walletCreditsUsed: 0, transactionId: ID.payment });
+  const order = walletOrder({
+    subscriptionCreditsUsed: 0, walletCreditsUsed: 0, splitRecorded: false, transactionId: ID.payment,
+  });
   const message = describeTaskRejectRefund(task, true, order);
-  assert.match(message, /only if the server verifies a qualifying recorded order payment/);
-  assert.match(message, /Wallet Credits, capped at the order total/);
-  assert.match(message, /Without a qualifying deduction, no refund will be issued/);
-  assert.doesNotMatch(message, /1000 credits will be returned|No credits were charged/);
+  assert.match(message, /no recorded credit-source split/);
+  assert.match(message, /no automatic credit refund will be issued/);
+  assert.match(message, /adjust the client's Subscription or Wallet credits manually/);
+  assert.doesNotMatch(message, /credits will be returned|only if the server verifies|capped at the order total/);
   assert.match(describeTaskRejectRefund(task, true), /No refund is guaranteed/);
 });
 
 test('Dashboard loads the actual linked order before confirmation and keeps the order reject route', async () => {
   for (const linkedOrder of [
     walletOrder(),
-    walletOrder({ subscriptionCreditsUsed: 0, walletCreditsUsed: 0 }),
+    walletOrder({ subscriptionCreditsUsed: 0, walletCreditsUsed: 0, splitRecorded: false }),
   ]) {
     const f = dashboardRefundFixture({ linkedOrder });
     const task = pendingTask({ orderId: ID.order });
@@ -976,7 +1466,7 @@ test('admin UI only promises refunds that the server can issue', () => {
   assert.match(tasks, /No credits were charged, so no refund will be issued/);
   // The copy is derived from the persisted split, not from the price label.
   assert.match(tasks, /const getTaskRefundInfo = \(task\) =>/);
-  assert.match(tasks, /hasSourceSplit: \(subscription \+ wallet\) === charged/);
+  assert.match(tasks, /hasSourceSplit: splitRecorded && \(subscription \+ wallet\) === charged/);
   assert.match(tasks, /const approvalRefundInfo = getTaskRefundInfo\(approvalModal\.task\);/);
   assert.match(tasks, /approvalRefundInfo\.charged > 0 && !approvalRefundInfo\.hasSourceSplit/);
   assert.doesNotMatch(tasks, /Number\(approvalModal\.task\?\.creditsUsed\) > 0/);
@@ -1006,4 +1496,29 @@ test('admin UI only promises refunds that the server can issue', () => {
   assert.match(dashboard, /no recorded credit-source split/);
   assert.match(dashboard, /No credits were charged for this task, so no refund will be issued/);
   assert.doesNotMatch(dashboard, /credits will be refunded to the client's wallet/);
+
+  // Legacy vs zero is labelled from the server flag, never inferred from 0/0.
+  assert.match(tasks, /const splitRecorded = typeof task\?\.splitRecorded === 'boolean'/);
+  assert.match(dashboard, /const splitRecorded = typeof task\?\.splitRecorded === 'boolean'/);
+  const walletUi = read('frontend/admin-panel/src/pages/Wallet.jsx');
+  assert.match(walletUi, /order\.splitRecorded === true/);
+  assert.match(walletUi, /Source split not recorded \(legacy\)/);
+});
+
+test('admin APIs label legacy splits without changing any numeric value', () => {
+  const planOrders = routeSource('get', '/plan-orders');
+  assert.match(planOrders, /subscriptionCreditsUsed: order\.subscriptionCreditsUsed \|\| 0/);
+  assert.match(planOrders, /walletCreditsUsed: order\.walletCreditsUsed \|\| 0/);
+  assert.match(planOrders, /splitRecorded: order\.subscriptionCreditsUsed !== undefined && order\.subscriptionCreditsUsed !== null\s+&& order\.walletCreditsUsed !== undefined && order\.walletCreditsUsed !== null/);
+
+  const orderDetail = routeSource('get', '/orders/:orderId');
+  assert.match(orderDetail, /const splitRecorded = order\.subscriptionCreditsUsed !== undefined && order\.subscriptionCreditsUsed !== null\s+&& order\.walletCreditsUsed !== undefined && order\.walletCreditsUsed !== null/);
+  assert.match(orderDetail, /order: \{ \.\.\.order, splitRecorded \}/);
+
+  const tasks = routeSource('get', '/tasks');
+  assert.match(tasks, /splitRecorded:/);
+  // Only a hydrated document can tell a stored 0 from a schema default, and a
+  // partial record is unrecorded because both pools are required.
+  assert.match(tasks, /!t\.\$isDefault\('subscriptionCreditsUsed'\) && !t\.\$isDefault\('walletCreditsUsed'\)/);
+  assert.match(tasks, /t\.subscriptionCreditsUsed !== undefined && t\.subscriptionCreditsUsed !== null\s+&& t\.walletCreditsUsed !== undefined && t\.walletCreditsUsed !== null/);
 });

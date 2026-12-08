@@ -13,6 +13,40 @@ const statusColors = {
   COMPLETED: { bg: '#dcfce7', text: '#16a34a', label: 'Completed' },
 };
 
+// Only a completed refund may be reported as returned credits. The server sets
+// paymentStatus to REFUNDED when (and only when) it wrote the refund, so legacy
+// or partial-split orders - which are rejected without an automatic refund -
+// must never claim the credits came back.
+const getRejectedOrderRefundNotice = (order, formatAmount) => {
+  if (!order) return null;
+  const total = Number(order.totalAmount);
+  const splitTotal = (Number(order.subscriptionCreditsUsed) || 0) + (Number(order.walletCreditsUsed) || 0);
+  if (order.paymentMethod !== 'UPI' && total === 0 && splitTotal === 0) {
+    return 'No credits were charged for this order, so no credit refund is due.';
+  }
+  if (order.paymentStatus === 'REFUNDED') {
+    return order.paymentMethod === 'UPI'
+      ? `💰 ${formatAmount(order.totalAmount)} has been refunded to your wallet`
+      : `💰 ${formatAmount(order.totalAmount)} has been refunded to the original credit sources.`;
+  }
+  if (order.paymentMethod === 'UPI' && order.paymentStatus !== 'PAID') {
+    return 'No payment was verified for this order, so nothing was charged.';
+  }
+  if (order.manualAdjustmentResolved) {
+    return 'Our team has marked the manual credit review for this order as completed. This tracking status does not confirm an automatic refund.';
+  }
+  const needsReview = 'No refund has been completed for this order yet. This refund requires manual review and adjustment by our team.';
+  if (order.paymentMethod !== 'UPI') {
+    if (order.manualAdjustmentReason === 'SPLIT_INCONSISTENT' || (order.splitRecorded === true && splitTotal !== total)) {
+      return `The recorded credit split is inconsistent with the order total. ${needsReview}`;
+    }
+    if (order.manualAdjustmentReason === 'SPLIT_NOT_RECORDED' || order.splitRecorded === false) {
+      return `The original credit split was not fully recorded. ${needsReview}`;
+    }
+  }
+  return needsReview;
+};
+
 const Orders = () => {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
@@ -83,6 +117,8 @@ const Orders = () => {
   const formatCurrency = (amount) => {
     return `${(amount || 0).toLocaleString('en-IN')} credits`;
   };
+
+  const rejectedRefundNotice = getRejectedOrderRefundNotice(selectedOrder, formatCurrency);
 
   return (
     <div style={{ minHeight: '100vh', backgroundColor: '#f8fafc', paddingBottom: '100px' }}>
@@ -426,15 +462,9 @@ const Orders = () => {
                       <p style={{ margin: 0, fontSize: '14px', color: '#991b1b' }}>
                         {selectedOrder.rejectionReason}
                       </p>
-                      {selectedOrder.paymentMethod === 'UPI' && selectedOrder.paymentStatus !== 'PAID' ? (
-                        <p style={{ margin: '12px 0 0', fontSize: '13px', color: '#dc2626', fontWeight: '500' }}>
-                          No payment was verified for this order, so nothing was charged.
-                        </p>
-                      ) : (
-                        <p style={{ margin: '12px 0 0', fontSize: '13px', color: '#dc2626', fontWeight: '500' }}>
-                          💰 {formatCurrency(selectedOrder.totalAmount)} has been refunded to your wallet
-                        </p>
-                      )}
+                      <p style={{ margin: '12px 0 0', fontSize: '13px', color: '#dc2626', fontWeight: '500' }}>
+                        {rejectedRefundNotice}
+                      </p>
                     </div>
                   )}
 
