@@ -174,7 +174,7 @@ const createDefaultMilestones = () => {
  * @param {Object} task - Mongoose Task document
  * @returns {Object} - Updated task with new progress data
  */
-const updateTaskProgress = async (task) => {
+const updateTaskProgress = async (task, { session } = {}) => {
   // Calculate new progress
   const newProgress = calculateProgress(task);
   
@@ -185,7 +185,7 @@ const updateTaskProgress = async (task) => {
   task.progress = Math.round(newProgress * 10) / 10; // Round to 1 decimal
   task.milestones = updatedMilestones;
   
-  await task.save();
+  await task.save(session ? { session } : {});
   
   return task;
 };

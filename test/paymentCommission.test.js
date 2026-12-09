@@ -170,6 +170,7 @@ function buildTaskService({ assignmentsByClient = {} } = {}) {
     },
   };
   const service = evaluate('src/services/taskService.js', {
+    mongoose: {}, './creditLotService': {},
     '../models/Task': { Task: {}, TASK_STATUS: {} },
     '../models/Wallet': unusedModel,
     '../models/WalletTransaction': { WalletTransaction: {}, TRANSACTION_TYPES: {} },
@@ -193,38 +194,56 @@ let TASK_PURCHASE_SEQ = 0;
 function buildTaskPurchaseHarness({ wallet, template }) {
   const createdTasks = [];
   const transactions = [];
-  const walletState = { ...wallet };
+  const walletState = { _id: 'wallet', ...wallet };
+  const session = { active: false, inTransaction() { return this.active; }, endSession() {},
+    async withTransaction(work) { this.active = true; try { return await work(); } finally { this.active = false; } } };
+  const query = value => ({ session(s) { assert.equal(s, session); return this; },
+    async exec() { return value; }, then(yes, no) { return this.exec().then(yes, no); } });
 
   const Task = {
-    async create(data) {
-      const row = { _id: `task-${++TASK_PURCHASE_SEQ}`, ...data };
+    async create(rows, options) {
+      assert.equal(options.session, session);
+      const row = { _id: `task-${++TASK_PURCHASE_SEQ}`, ...rows[0] };
       createdTasks.push(row);
-      return row;
+      return [row];
+    },
+    findById(id) { return query(createdTasks.find(row => row._id === id)); },
+    async findByIdAndUpdate(id, update, options) {
+      assert.equal(options.session, session); const row = createdTasks.find(task => task._id === id);
+      Object.assign(row, update); return row;
     },
   };
   const Wallet = {
-    findOne(query) {
-      return { async exec() { return query.clientId === walletState.clientId ? walletState : null; } };
+    findOne(filter) {
+      return query(filter.clientId === walletState.clientId ? walletState : null);
     },
-    findByIdAndUpdate(_id, update) {
+    findOneAndUpdate(filter, update, options) {
+      assert.equal(options.session, session); assert.equal(options.creditAccountingManaged, true);
+      for (const field of ['walletCredits', 'subscriptionCredits']) {
+        if ((walletState[field] || 0) < filter[field].$gte) return query(null);
+      }
       for (const [field, delta] of Object.entries(update.$inc || {})) {
         walletState[field] = (walletState[field] || 0) + delta;
       }
-      return Promise.resolve(walletState);
+      return query(walletState);
     },
-    findById() { return Promise.resolve(walletState); },
   };
   const WalletTransaction = {
-    async create(data) { transactions.push(data); return data; },
+    async create(rows, options) { assert.equal(options.session, session); transactions.push(...rows); return rows; },
   };
   const User = {
-    findById() { return { async exec() { return { _id: walletState.clientId, role: 'CLIENT' }; } }; },
+    findById() { return query({ _id: walletState.clientId, role: 'CLIENT' }); },
   };
   const TaskTemplate = {
-    findById() { return { async exec() { return template; } }; },
+    findById() { return query(template); },
   };
 
   const service = evaluate('src/services/taskService.js', {
+    mongoose: { startSession: async () => session },
+    './creditLotService': { managed: s => ({ session: s, creditAccountingManaged: true }), consume: async args => {
+      assert.equal(args.session, session); assert.equal(session.active, true);
+      assert.equal(args.ledger.amount, -(args.subscriptionCredits + args.walletCredits));
+    } },
     '../models/Task': { Task, TASK_STATUS: { PENDING: 'PENDING' } },
     '../models/Wallet': Wallet,
     '../models/WalletTransaction': { WalletTransaction, TRANSACTION_TYPES: { TASK_PURCHASE: 'TASK_PURCHASE' } },

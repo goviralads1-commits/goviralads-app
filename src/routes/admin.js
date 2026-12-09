@@ -1,13 +1,14 @@
 const express = require('express');
 const mongoose = require('mongoose');
 const Wallet = require('../models/Wallet');
+const creditLots = require('../services/creditLotService');
 const { WalletTransaction, TRANSACTION_TYPES } = require('../models/WalletTransaction');
 const { RechargeRequest, RECHARGE_STATUS } = require('../models/RechargeRequest');
 const { Task, TASK_STATUS } = require('../models/Task');
 const { Category } = require('../models/Category');
 const TaskTemplate = require('../models/TaskTemplate');
 const Role = require('../models/Role');
-const { assignTaskToClient, updateTaskProgressAutomatically, getClientTeamAssignedUsers } = require('../services/taskService');
+const { assignTaskToClient, getClientTeamAssignedUsers } = require('../services/taskService');
 const progressService = require('../services/progressService');
 const { getSystemOverview, getCreditFlowByPeriod, getTopSpenders, getTaskAnalyticsByTemplate, getTaskAnalyticsByStatus, getClientWalletSummary, getClientTaskSummary, getClientRecentActivity } = require('../services/reportingService');
 const { getNotificationsForUser, markNotificationAsRead, markAllNotificationsAsRead, createNotification, getUnreadCount, NOTIFICATION_TYPES, ENTITY_TYPES } = require('../services/notificationService');
@@ -429,55 +430,38 @@ router.post('/recharge-requests/:id/approve', async (req, res) => {
     console.log('Request ID:', id);
     console.log('Admin ID:', adminId);
 
-    // ATOMIC STATUS UPDATE - Status acts as lock to prevent double approval
-    console.log('[RECHARGE_APPROVE_DEBUG] Attempting atomic update for request:', id, 'with status PENDING');
-    const updatedRequest = await RechargeRequest.findOneAndUpdate(
-      { _id: id, status: RECHARGE_STATUS.PENDING },
-      {
-        $set: {
-          status: RECHARGE_STATUS.APPROVED,
-          reviewedBy: adminId,
-          reviewedAt: new Date()
-        }
-      },
-      { new: true }
-    ).exec();
-
-    console.log('[RECHARGE_APPROVE_DEBUG] Atomic update result:', updatedRequest ? 'SUCCESS - Document updated' : 'FAILED - No document matched');
-    
-    if (!updatedRequest) {
-      console.log('[RECHARGE_APPROVE_DEBUG] Request not found or already processed. Checking request...');
-      const checkRequest = await RechargeRequest.findById(id).exec();
-      if (checkRequest) {
-        console.log('[RECHARGE_APPROVE_DEBUG] Request exists with status:', checkRequest.status);
-      } else {
-        console.log('[RECHARGE_APPROVE_DEBUG] Request does not exist in database');
-      }
-      return res.status(400).json({ error: 'Request already processed' });
+    const session = await mongoose.startSession();
+    let updatedRequest, wallet, transaction;
+    try {
+      await session.withTransaction(async () => {
+        updatedRequest = await RechargeRequest.findOneAndUpdate(
+          { _id: id, status: RECHARGE_STATUS.PENDING },
+          { $set: { status: RECHARGE_STATUS.APPROVED, reviewedBy: adminId, reviewedAt: new Date() } },
+          { new: true, session }
+        ).exec();
+        if (!updatedRequest) throw Object.assign(new Error('Request already processed'), { status: 400 });
+        const clientExists = await User.findOne({ _id: updatedRequest.clientId, role: 'CLIENT', isDeleted: { $ne: true } }).session(session).exec();
+        if (!clientExists) throw new Error('Client account is unavailable');
+        wallet = await Wallet.findOne({ clientId: updatedRequest.clientId }).session(session).exec();
+        if (!wallet) throw Object.assign(new Error('Wallet not found for this client'), { status: 404 });
+        if (!Number.isFinite(updatedRequest.amount) || updatedRequest.amount <= 0) throw new Error('Invalid recharge amount');
+        wallet = await Wallet.findByIdAndUpdate(wallet._id,
+          { $inc: { walletCredits: updatedRequest.amount } }, { new: true, ...creditLots.managed(session) });
+        [transaction] = await WalletTransaction.create([{
+          walletId: wallet._id,
+          type: TRANSACTION_TYPES.RECHARGE_APPROVED,
+          credits: updatedRequest.amount,
+          amount: updatedRequest.amount,
+          description: updatedRequest.paymentReference ? `Recharge approved (Ref: ${updatedRequest.paymentReference})` : 'Recharge approved',
+          referenceId: updatedRequest._id,
+        }], { session });
+        await creditLots.issuePurchase({ walletId: wallet._id, request: updatedRequest, ledger: transaction, sourceModel: 'RechargeRequest', session });
+      });
+    } catch (err) {
+      return res.status(err.status || 500).json({ error: err.status ? err.message : 'Recharge approval failed; financial transaction rolled back' });
+    } finally {
+      await session.endSession();
     }
-
-    console.log('Step 2: Request approved atomically, ID:', updatedRequest._id.toString());
-    console.log('[RECHARGE_APPROVE_DEBUG] Updated request status:', updatedRequest.status);
-
-    const wallet = await Wallet.findOne({ clientId: updatedRequest.clientId }).exec();
-    console.log('Step 3: Found wallet:', wallet ? wallet._id.toString() : 'NOT FOUND');
-
-    if (!wallet) {
-      return res.status(404).json({ error: 'Wallet not found for this client' });
-    }
-
-    wallet.walletCredits = (wallet.walletCredits || 0) + updatedRequest.amount;
-    // DO NOT update balance - walletCredits is the single source of truth
-    await wallet.save();
-    console.log('Step 4: Wallet saved, walletCredits:', wallet.walletCredits);
-
-    const transaction = await WalletTransaction.create({
-      walletId: wallet._id,
-      type: TRANSACTION_TYPES.RECHARGE_APPROVED,
-      amount: updatedRequest.amount,
-      description: updatedRequest.paymentReference ? `Recharge approved (Ref: ${updatedRequest.paymentReference})` : 'Recharge approved',
-      referenceId: updatedRequest._id,
-    });
     console.log('Step 5: Transaction created:', transaction._id.toString());
 
     // --- PAYMENT COMMISSION (client-level) ---
@@ -528,19 +512,15 @@ router.post('/recharge-requests/:id/approve', async (req, res) => {
     }
 
     // --- Email Hook (HIGH PRIORITY FIX) ---
-    console.log('[EMAIL TRIGGER] Recharge approved - attempting to send email to client');
+    // Client email addresses are personal data: never write them to server logs.
     try {
       const clientUser = await User.findById(updatedRequest.clientId).exec();
-      console.log('[EMAIL TRIGGER] Client found:', clientUser ? 'YES' : 'NO');
-      console.log('[EMAIL TRIGGER] Client identifier:', clientUser?.identifier);
-      
       const recipientEmail = clientUser?.identifier;
       
       if (!recipientEmail) {
-        console.error('[EMAIL TRIGGER] ❌ Cannot send email: No identifier found for client');
+        console.error('[EMAIL TRIGGER] Cannot send wallet update email: no identifier on client');
       } else if (!emailService.isValidEmail(recipientEmail)) {
-        console.error('[EMAIL TRIGGER] ❌ Cannot send email: identifier is not a valid email:', recipientEmail);
-        console.error('[EMAIL TRIGGER]   Tip: User.identifier must be an email address for email delivery');
+        console.error('[EMAIL TRIGGER] Cannot send wallet update email: identifier is not a valid email');
       } else {
         const emailResult = await emailService.sendWalletUpdate(recipientEmail, {
           amount: updatedRequest.amount,
@@ -549,14 +529,13 @@ router.post('/recharge-requests/:id/approve', async (req, res) => {
         });
         
         if (emailResult.success) {
-          console.log('[EMAIL TRIGGER] ✅ Wallet update email sent successfully to:', recipientEmail);
-          console.log('[EMAIL TRIGGER]   Message ID:', emailResult.messageId);
+          console.log('[EMAIL TRIGGER] Wallet update email sent, message id:', emailResult.messageId);
         } else {
-          console.error('[EMAIL TRIGGER] ❌ Email failed:', emailResult.reason || emailResult.error);
+          console.error('[EMAIL TRIGGER] Wallet update email failed:', emailResult.reason || emailResult.error);
         }
       }
     } catch (emailErr) {
-      console.error('[EMAIL TRIGGER] ❌ Exception during email send:', emailErr.message);
+      console.error('[EMAIL TRIGGER] Exception during wallet update email send:', emailErr.message);
     }
     // ------------------------------------
 
@@ -571,6 +550,7 @@ router.post('/recharge-requests/:id/approve', async (req, res) => {
       transactionId: transaction._id.toString(),
       invoiceId: invoice?._id?.toString() || null,
       invoiceNumber: invoice?.invoiceNumber || null,
+      billingWarning: invoice ? null : 'Recharge approved, but no invoice was issued. Tax treatment and payment reconciliation require review; this is not a tax-free/exempt designation. Do not repeat the approval or request additional payment.',
     });
   } catch (err) {
     console.error('=== APPROVE ERROR ===' );
@@ -673,7 +653,8 @@ router.delete('/recharge-requests/:id', async (req, res) => {
       return res.status(400).json({ error: 'Only PENDING requests can be deleted' });
     }
 
-    await RechargeRequest.findByIdAndDelete(id).exec();
+    const removed = await RechargeRequest.findOneAndDelete({ _id: id, status: RECHARGE_STATUS.PENDING }).exec();
+    if (!removed) return res.status(409).json({ error: 'Request changed; approved history is protected' });
 
     return res.status(200).json({ message: 'Request deleted', id });
   } catch (err) {
@@ -759,40 +740,15 @@ router.post('/subscription-requests/:id/approve', async (req, res) => {
     console.log('=== SUBSCRIPTION APPROVE START ===');
     console.log('Request ID:', id);
 
-    // STEP 1: Create financial invoice BEFORE any state changes
-    // If invoice creation fails, request stays PENDING → fully retryable.
-    // Duplicate check: if invoice already exists for this request, reuse it (safe retry).
-    let invoice = null;
-    const existingInvoice = await Invoice.findOne({ subscriptionRequestId: id }).exec();
-    if (existingInvoice) {
-      invoice = existingInvoice;
-      console.log('[BILLING] Invoice already exists for subscription:', invoice.invoiceNumber, '— reusing (retry path)');
-    } else {
-      // Need request + plan data for invoice — fetch before creating
-      const preCheck = await SubscriptionRequest.findById(id).exec();
-      if (!preCheck) {
-        return res.status(404).json({ error: 'Subscription request not found' });
-      }
-      if (preCheck.status === SUBSCRIPTION_REQUEST_STATUS.APPROVED) {
-        return res.status(400).json({ error: 'Request already processed' });
-      }
-      if (preCheck.status !== SUBSCRIPTION_REQUEST_STATUS.PENDING) {
-        return res.status(400).json({ error: 'Request not available for processing' });
-      }
-      invoice = await billingService.createInvoiceForSubscription(preCheck, null, adminId);
-      if (!invoice) {
-        console.error('[BILLING] CRITICAL: Subscription invoice creation failed. Credits NOT granted. Request stays PENDING for retry.');
-        return res.status(500).json({
-          error: 'Invoice creation failed. Credits have NOT been granted. Please retry the approval.',
-          requestId: id,
-        });
-      }
-      console.log('[BILLING] Subscription invoice created:', invoice.invoiceNumber);
+    const preCheck = await SubscriptionRequest.findById(id).exec();
+    if (!preCheck) return res.status(404).json({ error: 'Subscription request not found' });
+    if (preCheck.status !== SUBSCRIPTION_REQUEST_STATUS.PENDING) {
+      return res.status(400).json({ error: 'Request already processed or unavailable' });
     }
+    let invoice = null;
 
-    // STEP 2: Atomic status update + credit grant + wallet transaction in MongoDB transaction
-    // If any step fails, ALL changes roll back — request stays PENDING for retry.
-    // Invoice (created above) is preserved for retry since it exists outside the transaction.
+    // The required invoice, its number, payment ledger and credit grant commit together.
+    // A billing hold rolls back the approval; existing invoices are never rewritten.
     const mongoose = require('mongoose');
     const session = await mongoose.startSession();
 
@@ -820,6 +776,9 @@ router.post('/subscription-requests/:id/approve', async (req, res) => {
         if (!updatedRequest.clientId) {
           throw new Error('Invalid clientId in request');
         }
+
+        const clientExists = await User.findOne({ _id: updatedRequest.clientId, role: 'CLIENT', isDeleted: { $ne: true } }).session(session).exec();
+        if (!clientExists) throw new Error('Client account is unavailable');
 
         // Grant EXACTLY what was agreed when the client paid. The request carries
         // an immutable snapshot (price, credits, plan bonus, coupon bonus,
@@ -859,19 +818,21 @@ router.post('/subscription-requests/:id/approve', async (req, res) => {
         const newExpiry = new Date(now.getTime() + validityDays * 24 * 60 * 60 * 1000);
         updatedWallet = await Wallet.findByIdAndUpdate(
           wallet._id,
-          {
-            $inc: { subscriptionCredits: creditsToAdd },
-            $set: {
-              subscriptionExpiresAt: newExpiry,
-              currentPlanId: updatedRequest.planId,
-              currentPlanPrice: planPrice
-            }
-          },
-          { new: true, session }
+          updatedRequest.creditPool === 'WALLET'
+            ? { $inc: { walletCredits: creditsToAdd } }
+            : {
+              $inc: { subscriptionCredits: creditsToAdd },
+              $set: {
+                subscriptionExpiresAt: newExpiry,
+                currentPlanId: updatedRequest.planId,
+                currentPlanPrice: planPrice
+              }
+            },
+          { new: true, ...creditLots.managed(session) }
         );
 
         // Safety check: ensure credits not negative
-        if (updatedWallet.subscriptionCredits < 0) {
+        if (updatedRequest.creditPool !== 'WALLET' && updatedWallet.subscriptionCredits < 0) {
           await Wallet.findByIdAndUpdate(wallet._id, { $set: { subscriptionCredits: 0 } }, { session });
         }
 
@@ -881,10 +842,13 @@ router.post('/subscription-requests/:id/approve', async (req, res) => {
           type: 'SUBSCRIPTION_PURCHASE',
           amount: -paidAmount,
           credits: creditsToAdd,
-          description: `Subscription Plan: ${updatedRequest.planName}`,
+          description: `${updatedRequest.creditPool === 'WALLET' ? 'Non-expiring Wallet Pack' : 'Subscription Plan'}: ${updatedRequest.planName}`,
           referenceId: updatedRequest._id,
         }], { session });
         transaction = transaction[0];
+        await creditLots.issuePurchase({ walletId: wallet._id, request: updatedRequest, ledger: transaction, sourceModel: 'SubscriptionRequest', session });
+        invoice = await billingService.createInvoiceForSubscription(updatedRequest, transaction, adminId, session);
+        if (!invoice) throw new Error('Required subscription invoice was not created');
       });
     } catch (txErr) {
       await session.endSession();
@@ -893,6 +857,9 @@ router.post('/subscription-requests/:id/approve', async (req, res) => {
         return res.status(400).json({ error: 'Request already processed' });
       }
       console.error('[SUB_APPROVE] Transaction aborted, all changes rolled back:', txErr.message);
+      if (txErr.code === 'BILLING_RECONCILIATION_REQUIRED') {
+        return res.status(409).json({ code: txErr.code, error: `${txErr.message} Approval remains pending; no credits were granted.`, creditsGranted: false, requestId: id });
+      }
       return res.status(500).json({ error: 'Failed to approve subscription request', details: txErr.message });
     }
     await session.endSession();
@@ -1051,7 +1018,8 @@ router.delete('/subscription-requests/:id', async (req, res) => {
       return res.status(400).json({ error: 'Only PENDING requests can be deleted' });
     }
 
-    await SubscriptionRequest.findByIdAndDelete(id).exec();
+    const removed = await SubscriptionRequest.findOneAndDelete({ _id: id, status: SUBSCRIPTION_REQUEST_STATUS.PENDING }).exec();
+    if (!removed) return res.status(409).json({ error: 'Request changed; approved history is protected' });
 
     return res.status(200).json({ message: 'Request deleted', id });
   } catch (err) {
@@ -2869,12 +2837,8 @@ router.post('/tasks/assign', async (req, res) => {
       ...(defaultCommissionRoles && Array.isArray(defaultCommissionRoles) && defaultCommissionRoles.length > 0 ? { defaultCommissionRoles } : {}),
     };
 
-    // 3. Deduct & Assign (Service Level)
+    // 3. Deduct, assign and initialize progress in one service transaction.
     const result = await assignTaskToClient(adminId, clientId, taskDetails);
-    
-    if (result.task.progressMode === 'AUTO') {
-      await updateTaskProgressAutomatically(result.task._id);
-    }
 
     // 4. Notification
     console.log('[NOTIFICATION DEBUG] Creating notification for clientId:', clientId);
@@ -2891,25 +2855,20 @@ router.post('/tasks/assign', async (req, res) => {
         notifyByEmail: true, // Email trigger for important event
         notifyByPush: true,
       });
-      console.log('[NOTIFICATION DEBUG] Notification created successfully:', notifResult._id, 'for recipient:', clientId);
     } catch (err) {
       console.error('[FORENSIC] Notification Error (Non-Fatal):', err.message);
     }
 
     // 5. Email Notification (HIGH PRIORITY FIX)
-    console.log('[EMAIL TRIGGER] Task created - attempting to send email to client');
+    // Client email addresses are personal data: never write them to server logs.
     try {
       const clientUser = await User.findById(clientId).exec();
-      console.log('[EMAIL TRIGGER] Client found:', clientUser ? 'YES' : 'NO');
-      console.log('[EMAIL TRIGGER] Client identifier:', clientUser?.identifier);
-      
       const recipientEmail = clientUser?.identifier;
       
       if (!recipientEmail) {
-        console.error('[EMAIL TRIGGER] ❌ Cannot send email: No identifier found for client');
+        console.error('[EMAIL TRIGGER] Cannot send new task email: no identifier on client');
       } else if (!emailService.isValidEmail(recipientEmail)) {
-        console.error('[EMAIL TRIGGER] ❌ Cannot send email: identifier is not a valid email:', recipientEmail);
-        console.error('[EMAIL TRIGGER]   Tip: User.identifier must be an email address for email delivery');
+        console.error('[EMAIL TRIGGER] Cannot send new task email: identifier is not a valid email');
       } else {
         const emailResult = await emailService.sendNewTask(recipientEmail, {
           taskTitle: title,
@@ -2920,14 +2879,13 @@ router.post('/tasks/assign', async (req, res) => {
         });
         
         if (emailResult.success) {
-          console.log('[EMAIL TRIGGER] ✅ New task email sent successfully to:', recipientEmail);
-          console.log('[EMAIL TRIGGER]   Message ID:', emailResult.messageId);
+          console.log('[EMAIL TRIGGER] New task email sent, message id:', emailResult.messageId);
         } else {
-          console.error('[EMAIL TRIGGER] ❌ Email failed:', emailResult.reason || emailResult.error);
+          console.error('[EMAIL TRIGGER] New task email failed:', emailResult.reason || emailResult.error);
         }
       }
     } catch (emailErr) {
-      console.error('[EMAIL TRIGGER] ❌ Exception during email send:', emailErr.message);
+      console.error('[EMAIL TRIGGER] Exception during new task email send:', emailErr.message);
     }
 
     console.log('[FORENSIC] ========== TASK CREATED ==========');
@@ -4793,6 +4751,7 @@ router.post('/orders/:orderId/approve', async (req, res) => {
         paymentStatus: order.paymentStatus,
         taskCount: createdTaskIds.length,
         invoiceNumber: orderInvoice?.invoiceNumber || null,
+        billingWarning: orderInvoice ? null : 'Order approved, but no invoice was issued. Tax treatment and payment reconciliation require review; this is not a tax-free/exempt designation. Credit values must not be treated as INR. Do not repeat the approval.',
       },
     });
   } catch (err) {
@@ -4924,7 +4883,9 @@ router.post('/orders/:orderId/reject', async (req, res) => {
         // Update wallet balance by source — never move one credit type into another.
         await Wallet.findByIdAndUpdate(wallet._id, {
           $inc: { subscriptionCredits: subscriptionRefund, walletCredits: walletRefund },
-        }, { session });
+        }, creditLots.managed(session));
+        await creditLots.reverse({ walletId: wallet._id, ledger: refundTx[0], originalLedgerId: order.transactionId,
+          walletCredits: walletRefund, subscriptionCredits: subscriptionRefund, session });
       }
     }
 

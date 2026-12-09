@@ -66,8 +66,14 @@ const invoiceSchema = new mongoose.Schema(
     subscriptionRequestId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'SubscriptionRequest',
-      default: null,
+      default: undefined,
     },
+
+    // Prospective reconciliation evidence; absent on historical invoices.
+    billingVersion: { type: Number, immutable: true },
+    paidAmount: { type: Number, min: 0, immutable: true },
+    currencyCode: { type: String, immutable: true },
+    currencySymbol: { type: String, immutable: true },
 
     // Financial details
     amount: {
@@ -164,8 +170,8 @@ invoiceSchema.index({ status: 1, createdAt: -1 });
 invoiceSchema.index({ orderId: 1 });
 
 // Prevent duplicate subscription invoices at database level
-// Sparse: only indexes documents where subscriptionRequestId is non-null
-// (existing RECHARGE/ORDER/REFUND invoices have null and are unaffected)
+// Sparse excludes missing fields, not explicit null. New unrelated invoices omit
+// this field. Existing index/data reconciliation requires a separate release check.
 invoiceSchema.index({ subscriptionRequestId: 1 }, { unique: true, sparse: true });
 
 const Invoice = mongoose.model('Invoice', invoiceSchema);

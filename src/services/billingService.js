@@ -3,6 +3,63 @@ const { Receipt, RECEIPT_STATUS } = require('../models/Receipt');
 const BillingConfig = require('../models/BillingConfig');
 const User = require('../models/User');
 
+function billingHold(message) {
+  const error = new Error(`Invoice not issued: ${message}`);
+  error.code = 'BILLING_RECONCILIATION_REQUIRED';
+  throw error;
+}
+
+function money(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0
+      || !Number.isSafeInteger(Math.round(value * 100))
+      || Math.abs(value * 100 - Math.round(value * 100)) > 1e-6) {
+    billingHold('missing or invalid monetary amount; no amount was inferred.');
+  }
+  return Math.round(value * 100);
+}
+
+function purchasePaymentMethod(request) {
+  const method = typeof request.paymentMethod === 'string' ? request.paymentMethod.trim() : '';
+  if ((request.intentId && method && method.toUpperCase() !== 'UPI')
+      || /^(wallet|credits|subscription)$/i.test(method)) {
+    billingHold('payment method conflicts with the cash purchase source.');
+  }
+  return method.toUpperCase() === 'UPI' || request.intentId ? 'UPI' : method || 'Not recorded';
+}
+
+function validatePayment(request, transaction, amount, type, sign) {
+  money(amount);
+  if (request.status !== 'APPROVED' || !request._id || !transaction?._id
+      || transaction.type !== type || String(transaction.referenceId) !== String(request._id)
+      || money(sign * transaction.amount) !== money(amount)) {
+    billingHold('approved request and payment ledger do not reconcile.');
+  }
+}
+
+function validateInvoiceAmounts(invoice, paidAmount) {
+  const base = money(invoice.amount), tax = money(invoice.taxAmount), total = money(invoice.totalAmount);
+  const details = invoice.taxDetails || {};
+  const cgst = money(details.cgst), sgst = money(details.sgst), igst = money(details.igst);
+  if (base + tax !== total || cgst + sgst + igst !== tax
+      || (igst > 0 && (cgst > 0 || sgst > 0))
+      || (tax > 0 && (!details.isGstInvoice || !details.gstEnabled))) {
+    billingHold('invoice total and tax lines do not reconcile.');
+  }
+  if (total !== money(paidAmount)) {
+    billingHold('invoice total differs from recorded payment. CA confirmation of pricing/tax treatment is required; no additional payment is requested.');
+  }
+  // A disabled switch, absent customer GSTIN or zero calculation is not evidence
+  // of exemption. No approved zero-tax treatment is recorded by this workflow.
+  if (tax === 0) {
+    billingHold('tax treatment is unconfirmed. Zero calculated tax does not establish tax-free or exempt status. CA-confirmed treatment and reconciled billing evidence are required.');
+  }
+}
+
+function invoiceEvidence(config, paidAmount) {
+  if (config.currencyCode !== 'INR') billingHold('configured currency does not match the INR payment source.');
+  return { billingVersion: 1, paidAmount, currencyCode: 'INR', currencySymbol: config.currencySymbol || '₹' };
+}
+
 /**
  * Calculate tax details for an invoice
  * @param {Number} amount - Base amount
@@ -52,11 +109,11 @@ function calculateTaxDetails(amount, config, clientBilling) {
 /**
  * Generate unique invoice number: INV-2024-001234
  */
-async function generateInvoiceNumber() {
+async function generateInvoiceNumber(session) {
   const config = await BillingConfig.findOneAndUpdate(
     { configType: 'BILLING_CONFIG' },
     { $inc: { currentInvoiceSeq: 1 } },
-    { new: true, upsert: true }
+    { new: true, upsert: true, ...(session ? { session } : {}) }
   );
   const year = new Date().getFullYear();
   const seq = String(config.currentInvoiceSeq).padStart(6, '0');
@@ -86,8 +143,10 @@ async function generateReceiptNumber() {
  */
 async function createInvoiceForRecharge(rechargeRequest, transaction, adminId) {
   try {
+    validatePayment(rechargeRequest, transaction, rechargeRequest.amount, 'RECHARGE_APPROVED', 1);
+    const paymentMethod = purchasePaymentMethod(rechargeRequest);
     const config = await BillingConfig.getConfig();
-    const invoiceNumber = await generateInvoiceNumber();
+    const evidence = invoiceEvidence(config, rechargeRequest.amount);
     
     // Get client billing info
     const client = await User.findById(rechargeRequest.clientId).select('billing identifier profile');
@@ -96,8 +155,11 @@ async function createInvoiceForRecharge(rechargeRequest, transaction, adminId) {
     // Calculate tax
     const { taxDetails, taxAmount } = calculateTaxDetails(rechargeRequest.amount, config, clientBilling);
     const totalAmount = rechargeRequest.amount + taxAmount;
+    validateInvoiceAmounts({ amount: rechargeRequest.amount, taxAmount, totalAmount, taxDetails }, rechargeRequest.amount);
+    const invoiceNumber = await generateInvoiceNumber();
 
     const invoice = await Invoice.create({
+      ...evidence,
       invoiceNumber,
       invoiceType: INVOICE_TYPE.RECHARGE,
       clientId: rechargeRequest.clientId,
@@ -106,7 +168,7 @@ async function createInvoiceForRecharge(rechargeRequest, transaction, adminId) {
       amount: rechargeRequest.amount,
       taxAmount,
       totalAmount,
-      paymentMethod: 'Online Transfer',
+      paymentMethod,
       paymentReference: rechargeRequest.paymentReference || '',
       status: INVOICE_STATUS.FINALIZED,
       isDownloadableByClient: config.defaultClientInvoiceDownload,
@@ -152,23 +214,30 @@ async function createInvoiceForRecharge(rechargeRequest, transaction, adminId) {
  * @param {String} adminId - Admin who approved
  * @returns {Object} Created invoice
  */
-async function createInvoiceForSubscription(subscriptionRequest, transaction, adminId) {
+async function createInvoiceForSubscription(subscriptionRequest, transaction, adminId, session) {
   try {
-    const config = await BillingConfig.getConfig();
-    const invoiceNumber = await generateInvoiceNumber();
+    if (!session?.inTransaction()) billingHold('subscription invoice requires the approval transaction.');
+    const paidAmount = subscriptionRequest.finalPrice;
+    validatePayment(subscriptionRequest, transaction, paidAmount, 'SUBSCRIPTION_PURCHASE', -1);
+    const paymentMethod = purchasePaymentMethod(subscriptionRequest);
+    const existing = await Invoice.findOne({ subscriptionRequestId: subscriptionRequest._id }).session(session).exec();
+    if (existing) billingHold('an existing invoice requires explicit historical reconciliation; it was not reused or changed.');
+    const config = await BillingConfig.findOne({ configType: 'BILLING_CONFIG' }).session(session).exec();
+    if (!config) billingHold('billing configuration is missing.');
+    const evidence = invoiceEvidence(config, paidAmount);
     
     // Get client billing info
-    const client = await User.findById(subscriptionRequest.clientId).select('billing identifier profile');
+    const client = await User.findById(subscriptionRequest.clientId).select('billing identifier profile').session(session);
     const clientBilling = client?.billing || {};
-    
-    // Invoice amount = actual money paid (finalPrice after any coupon discount)
-    const paidAmount = Number(subscriptionRequest.finalPrice) || 0;
     
     // Calculate tax
     const { taxDetails, taxAmount } = calculateTaxDetails(paidAmount, config, clientBilling);
     const totalAmount = paidAmount + taxAmount;
+    validateInvoiceAmounts({ amount: paidAmount, taxAmount, totalAmount, taxDetails }, paidAmount);
+    const invoiceNumber = await generateInvoiceNumber(session);
 
-    const invoice = await Invoice.create({
+    const [invoice] = await Invoice.create([{
+      ...evidence,
       invoiceNumber,
       invoiceType: INVOICE_TYPE.SUBSCRIPTION,
       clientId: subscriptionRequest.clientId,
@@ -177,7 +246,7 @@ async function createInvoiceForSubscription(subscriptionRequest, transaction, ad
       amount: paidAmount,
       taxAmount,
       totalAmount,
-      paymentMethod: 'Online Transfer',
+      paymentMethod,
       paymentReference: subscriptionRequest.transactionId || '',
       status: INVOICE_STATUS.FINALIZED,
       isDownloadableByClient: config.defaultClientInvoiceDownload,
@@ -204,15 +273,15 @@ async function createInvoiceForSubscription(subscriptionRequest, transaction, ad
         gstNumber: clientBilling.gstNumber || '',
       },
       taxDetails,
-    });
+    }], { session });
 
     console.log(`[BILLING] Invoice ${invoiceNumber} created for subscription ${subscriptionRequest._id}` + 
       (taxDetails.isGstInvoice ? ` (GST: ${taxAmount})` : ' (Non-GST)'));
     return invoice;
   } catch (err) {
     console.error('[BILLING] Failed to create subscription invoice:', err.message);
-    // Don't throw - invoice creation failure shouldn't block subscription approval
-    return null;
+    // Preserve driver error labels so withTransaction can retry the entire approval.
+    throw err;
   }
 }
 
@@ -224,8 +293,23 @@ async function createInvoiceForSubscription(subscriptionRequest, transaction, ad
  */
 async function createInvoiceForOrder(order, adminId) {
   try {
+    if (order.paymentMethod !== 'UPI') {
+      billingHold('credit-funded order has no approved INR taxable valuation; credits were not converted to money.');
+    }
+    if (order.orderStatus !== 'APPROVED' || order.paymentStatus !== 'PAID' || !order.approvedAt) {
+      billingHold('UPI order payment has not been approved.');
+    }
+    const paidAmount = order.totalAmount;
+    const totalPaise = money(paidAmount);
+    if (!order.items?.length || order.items.reduce((sum, item) => {
+      if (!Number.isSafeInteger(item.quantity) || item.quantity <= 0
+          || money(item.unitPrice) * item.quantity !== money(item.totalPrice)) {
+        billingHold('order item quantity and price do not reconcile.');
+      }
+      return sum + money(item.totalPrice);
+    }, 0) !== totalPaise) billingHold('order items do not match the recorded payment.');
     const config = await BillingConfig.getConfig();
-    const invoiceNumber = await generateInvoiceNumber();
+    const evidence = invoiceEvidence(config, paidAmount);
     
     // Get client billing info
     const client = await User.findById(order.clientId).select('billing identifier profile');
@@ -234,8 +318,11 @@ async function createInvoiceForOrder(order, adminId) {
     // Calculate tax
     const { taxDetails, taxAmount } = calculateTaxDetails(order.totalAmount, config, clientBilling);
     const totalAmount = order.totalAmount + taxAmount;
+    validateInvoiceAmounts({ amount: paidAmount, taxAmount, totalAmount, taxDetails }, paidAmount);
+    const invoiceNumber = await generateInvoiceNumber();
 
     const invoice = await Invoice.create({
+      ...evidence,
       invoiceNumber,
       invoiceType: INVOICE_TYPE.ORDER,
       clientId: order.clientId,
@@ -250,8 +337,8 @@ async function createInvoiceForOrder(order, adminId) {
       amount: order.totalAmount,
       taxAmount,
       totalAmount,
-      paymentMethod: 'Wallet',
-      paymentReference: order.orderId,
+      paymentMethod: 'UPI',
+      paymentReference: order.paymentReference || '',
       status: INVOICE_STATUS.FINALIZED,
       isDownloadableByClient: config.defaultClientInvoiceDownload,
       generatedBy: adminId,
@@ -298,26 +385,27 @@ async function createInvoiceForOrder(order, adminId) {
  */
 async function createReceiptForTaskPurchase(task, transaction, clientId) {
   try {
+    const creditsUsed = task.creditsUsed ?? task.creditCost;
+    if (typeof creditsUsed !== 'number' || !Number.isFinite(creditsUsed) || creditsUsed < 0) {
+      billingHold('invalid credit usage for receipt.');
+    }
+    if (!transaction?._id || !['TASK_PURCHASE', 'TASK_ASSIGNED'].includes(transaction.type)
+        || String(transaction.referenceId) !== String(task._id)
+        || String(task.clientId) !== String(clientId)
+        || typeof transaction.amount !== 'number' || Math.abs(-transaction.amount - creditsUsed) > 1e-8
+        || !Number.isFinite(transaction.amount)) billingHold('receipt credit debit does not reconcile.');
     const config = await BillingConfig.getConfig();
     const receiptNumber = await generateReceiptNumber();
-
-    // Find recent invoices for this client to reference
-    const recentInvoices = await Invoice.find({
-      clientId,
-      status: INVOICE_STATUS.FINALIZED,
-    })
-      .sort({ createdAt: -1 })
-      .limit(3)
-      .select('_id')
-      .exec();
 
     const receipt = await Receipt.create({
       receiptNumber,
       clientId,
       taskId: task._id,
       transactionId: transaction?._id || null,
-      rechargeInvoiceIds: recentInvoices.map(inv => inv._id),
-      creditsUsed: task.creditsUsed || task.creditCost,
+      billingVersion: 1,
+      // Recency is not evidence of which purchase funded this consumption.
+      rechargeInvoiceIds: [],
+      creditsUsed,
       taskTitle: task.title,
       status: RECEIPT_STATUS.GENERATED,
       isDownloadableByClient: config.defaultClientReceiptDownload,
@@ -490,7 +578,9 @@ async function updateInvoice(invoiceId, updates) {
   const allowedUpdates = {};
   if (updates.notes !== undefined) allowedUpdates.notes = updates.notes;
   if (updates.status !== undefined) allowedUpdates.status = updates.status;
-  if (updates.paymentMethod !== undefined) allowedUpdates.paymentMethod = updates.paymentMethod;
+  if (updates.paymentMethod !== undefined) {
+    billingHold('payment labels cannot be edited independently of the original payment evidence.');
+  }
 
   const invoice = await Invoice.findByIdAndUpdate(
     invoiceId,

@@ -33,8 +33,11 @@ async function getAgencyBranding() {
  * @returns {Buffer} PDF buffer
  */
 async function generateInvoicePDF(invoice) {
-  const config = await BillingConfig.getConfig();
-  const agencyBranding = await getAgencyBranding();
+  // New documents use only issuance snapshots. Do not re-render historical ones
+  // under new rules or fill an intentionally empty GSTIN from live settings.
+  const frozen = invoice.billingVersion === 1;
+  const config = frozen ? { currencySymbol: invoice.currencySymbol } : await BillingConfig.getConfig();
+  const agencyBranding = frozen ? {} : await getAgencyBranding();
   
   return new Promise((resolve, reject) => {
     try {
@@ -92,10 +95,15 @@ async function generateInvoicePDF(invoice) {
       doc.text(`Date: ${invoiceDate}`);
       doc.text(`Status: ${invoice.status}`);
       doc.text(`Type: ${isGstInvoice ? 'GST Invoice' : 'Non-GST Invoice'}`);
+      if (frozen) {
+        doc.text(`Payment Method: ${invoice.paymentMethod}`);
+        doc.text(`Payment Reference: ${invoice.paymentReference || 'Not recorded'}`);
+        doc.text(`Recorded Payment: ${invoice.currencyCode} ${invoice.paidAmount.toFixed(2)}`);
+      }
       doc.moveDown();
 
       // Bill To (use snapshot if available, fallback to live data)
-      const client = invoice.clientId;
+      const client = frozen ? null : invoice.clientId;
       const billing = client?.billing || {};
       const profile = client?.profile || {};
       
@@ -283,7 +291,7 @@ async function generateInvoicePDF(invoice) {
       doc.moveDown(0.5);
       
       // Grand Total
-      const totalAmount = invoice.totalAmount || invoice.amount;
+      const totalAmount = frozen ? (invoice.totalAmount ?? invoice.amount) : (invoice.totalAmount || invoice.amount);
       doc.fontSize(12).font('Helvetica-Bold');
       doc.text(`Grand Total:`, totalsStartX, doc.y);
       doc.text(`${currencySymbol}${totalAmount.toLocaleString()}`, totalsStartX + 100, doc.y - 14, { align: 'right', width: totalsWidth - 100 });
@@ -327,7 +335,7 @@ async function generateReceiptPDF(receipt) {
 
       // Header
       doc.fontSize(24).font('Helvetica-Bold').text('SERVICE RECEIPT', { align: 'center' });
-      doc.fontSize(10).fillColor('#64748b').text('Paid via Wallet Credits', { align: 'center' });
+      doc.fontSize(10).fillColor('#64748b').text(receipt.billingVersion === 1 ? 'Paid via Credits' : 'Paid via Wallet Credits', { align: 'center' });
       doc.moveDown();
 
       // Company Details (Priority: agencyBranding > config)
@@ -435,9 +443,15 @@ async function generateReceiptPDF(receipt) {
       }
 
       // Footer
-      doc.fontSize(9).fillColor('#64748b')
-        .text('This receipt confirms payment via wallet credits. No additional tax invoice required.', 50, 720, { align: 'center' });
-      doc.text('Credits were previously invoiced during wallet recharge.', { align: 'center' });
+      if (receipt.billingVersion === 1) {
+        doc.fontSize(9).fillColor('#64748b')
+          .text('This receipt records credit consumption, not a new cash payment.', 50, 720, { align: 'center' });
+        doc.text('It does not determine GST treatment or replace any legally required tax document.', { align: 'center' });
+      } else {
+        doc.fontSize(9).fillColor('#64748b')
+          .text('This receipt confirms payment via wallet credits. No additional tax invoice required.', 50, 720, { align: 'center' });
+        doc.text('Credits were previously invoiced during wallet recharge.', { align: 'center' });
+      }
 
       doc.end();
     } catch (err) {

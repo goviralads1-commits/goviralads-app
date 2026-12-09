@@ -140,6 +140,9 @@ function fixture({ order = null, task = null, paymentTx = null, refundTx = null 
 
   const mocks = {
     Task, Order, Wallet, WalletTransaction,
+    creditLots: { managed: s => ({ session: s }), reverse: async ({ session: s, walletCredits, subscriptionCredits, ledger }) => {
+      assert.equal(s, session); assert.equal(walletCredits + subscriptionCredits, ledger.credits);
+    } },
     mongoose: { startSession: async () => session },
     User: { findById: () => ({ populate: async () => ({ customRole: null }) }) },
     createNotification: async payload => { calls.notifications.push(payload); },

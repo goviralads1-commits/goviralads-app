@@ -139,7 +139,7 @@ const Orders = () => {
   // Auto-hide toast
   useEffect(() => {
     if (toast) {
-      const timer = setTimeout(() => setToast(null), 4000);
+      const timer = setTimeout(() => setToast(null), toast.type === 'warning' ? 15000 : 4000);
       return () => clearTimeout(timer);
     }
   }, [toast]);
@@ -170,7 +170,8 @@ const Orders = () => {
         assignedUsers: validTeam.map(u => ({ userId: u.userId, percentage: u.percentage })),
       };
       const res = await api.post(`/admin/orders/${selectedOrder.id || selectedOrder._id}/approve`, payload);
-      setToast({ type: 'success', message: res.data.message || 'Order approved successfully!' });
+      const warning = res.data.order?.billingWarning;
+      setToast({ type: warning ? 'warning' : 'success', message: warning || res.data.message || 'Order approved successfully!' });
       setShowDetailModal(false);
       setSelectedOrder(null);
       setApprovalTeam([]);
@@ -249,7 +250,7 @@ const Orders = () => {
       {toast && (
         <div style={{
           position: 'fixed', top: '80px', left: '50%', transform: 'translateX(-50%)',
-          backgroundColor: toast.type === 'error' ? '#dc2626' : '#16a34a',
+          backgroundColor: toast.type === 'error' ? '#dc2626' : toast.type === 'warning' ? '#b45309' : '#16a34a',
           color: '#fff', padding: '14px 28px', borderRadius: '12px',
           fontSize: '14px', fontWeight: '600', boxShadow: '0 8px 32px rgba(0,0,0,0.2)',
           zIndex: 1000, maxWidth: '90%', textAlign: 'center'

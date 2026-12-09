@@ -6,6 +6,41 @@ const User = require('../models/User');
 const { Employee, EMPLOYEE_STATUS } = require('../models/Employee');
 const { ClientEmployeeAssignment, ASSIGNMENT_STATUS } = require('../models/ClientEmployeeAssignment');
 const progressService = require('./progressService');
+const mongoose = require('mongoose');
+const creditLots = require('./creditLotService');
+
+async function withTaskTransaction(work) {
+  const session = await mongoose.startSession();
+  try {
+    return await session.withTransaction(() => work(session));
+  } finally {
+    await session.endSession();
+  }
+}
+
+function validateTaskCharge(amount, wallet) {
+  for (const value of [amount, wallet.walletCredits ?? 0, wallet.subscriptionCredits ?? 0]) {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+      throw new Error('Invalid task charge or wallet credit balance');
+    }
+  }
+}
+
+async function debitTaskWallet(wallet, subDeduct, walletDeduct, session) {
+  const debitTime = new Date();
+  const updatedWallet = await Wallet.findOneAndUpdate(
+    { _id: wallet._id,
+      walletCredits: { $gte: walletDeduct },
+      subscriptionCredits: { $gte: subDeduct },
+      ...(subDeduct > 0 ? { subscriptionExpiresAt: { $gt: debitTime } } : {}),
+    },
+    { $inc: { subscriptionCredits: -subDeduct, walletCredits: -walletDeduct } },
+    { new: true, ...creditLots.managed(session) }
+  ).exec();
+  if (!updatedWallet) throw new Error('Insufficient balance');
+  const subActive = updatedWallet.subscriptionExpiresAt && new Date(updatedWallet.subscriptionExpiresAt) > debitTime;
+  return (subActive ? (updatedWallet.subscriptionCredits || 0) : 0) + (updatedWallet.walletCredits || 0);
+}
 
 /**
  * Fetch client's assigned team and convert to task.assignedUsers format.
@@ -14,12 +49,14 @@ const progressService = require('./progressService');
  * 
  * COMMISSION SOURCE OF TRUTH: Employee.commissionSettings (not assignment)
  */
-async function getClientTeamAssignedUsers(clientId) {
+async function getClientTeamAssignedUsers(clientId, session) {
   try {
-    const assignments = await ClientEmployeeAssignment.find({
+    const query = ClientEmployeeAssignment.find({
       clientId,
       status: ASSIGNMENT_STATUS.ACTIVE,
-    }).populate('employeeId').exec();
+    }).populate('employeeId');
+    if (session) query.session(session);
+    const assignments = await query.exec();
 
     const assignedUsers = [];
     for (const assignment of assignments) {
@@ -43,19 +80,24 @@ async function getClientTeamAssignedUsers(clientId) {
     return assignedUsers;
   } catch (err) {
     console.error('getClientTeamAssignedUsers error:', err.message);
+    if (session) throw err;
     return [];
   }
 }
 
 async function purchaseTaskFromTemplate(clientId, templateId, taskOptions = {}) {
+  return withTaskTransaction(session => purchaseTaskInTransaction(clientId, templateId, taskOptions, session));
+}
+
+async function purchaseTaskInTransaction(clientId, templateId, taskOptions, session) {
   // Validate client exists
-  const client = await User.findById(clientId).exec();
-  if (!client || client.role !== 'CLIENT') {
+  const client = await User.findById(clientId).session(session).exec();
+  if (!client || client.role !== 'CLIENT' || client.isDeleted) {
     throw new Error('Client not found');
   }
 
   // Validate template exists and is active
-  const template = await TaskTemplate.findById(templateId).exec();
+  const template = await TaskTemplate.findById(templateId).session(session).exec();
   if (!template) {
     throw new Error('Task template not found');
   }
@@ -64,7 +106,7 @@ async function purchaseTaskFromTemplate(clientId, templateId, taskOptions = {}) 
   }
 
   // Validate wallet exists
-  let wallet = await Wallet.findOne({ clientId }).exec();
+  const wallet = await Wallet.findOne({ clientId }).session(session).exec();
   if (!wallet) {
     throw new Error('Client wallet not found');
   }
@@ -76,6 +118,7 @@ async function purchaseTaskFromTemplate(clientId, templateId, taskOptions = {}) 
   const availableWalletCredits = wallet.walletCredits || 0;
   const totalAvailable = availableSubCredits + availableWalletCredits;
 
+  validateTaskCharge(template.creditCost, wallet);
   if (totalAvailable < template.creditCost) {
     throw new Error('Insufficient balance');
   }
@@ -84,18 +127,8 @@ async function purchaseTaskFromTemplate(clientId, templateId, taskOptions = {}) 
   const remainingAfterSub = template.creditCost - subDeduct;
   const walletDeduct = Math.min(availableWalletCredits, remainingAfterSub);
 
-  let newBalance, transaction, task;
-  
-  try {
-    // Deduct from dual-pool system (NOT legacy balance)
-    const incUpdate = {};
-    if (subDeduct > 0) incUpdate.subscriptionCredits = -subDeduct;
-    if (walletDeduct > 0) incUpdate.walletCredits = -walletDeduct;
-    await Wallet.findByIdAndUpdate(wallet._id, { $inc: incUpdate });
-
-    const updatedWallet = await Wallet.findById(wallet._id);
-    const updatedSubNotExpired = updatedWallet.subscriptionExpiresAt && new Date(updatedWallet.subscriptionExpiresAt) > now;
-    newBalance = (updatedSubNotExpired ? (updatedWallet.subscriptionCredits || 0) : 0) + (updatedWallet.walletCredits || 0);
+  const newBalance = await debitTaskWallet(wallet, subDeduct, walletDeduct, session);
+  {
 
     // Copy Plan's Default Team as snapshot (no fallback to client team)
     const taskAssignedUsers = (template.defaultAssignedUsers || [])
@@ -106,7 +139,7 @@ async function purchaseTaskFromTemplate(clientId, templateId, taskOptions = {}) 
       }));
 
     // Create Task entry
-    task = await Task.create({ 
+    const [task] = await Task.create([{
       clientId,
       title: template.name,
       description: template.description,
@@ -131,43 +164,39 @@ async function purchaseTaskFromTemplate(clientId, templateId, taskOptions = {}) 
       progress: taskOptions.progress || 0,
       // Copy from Plan's Default Team (snapshot)
       ...(taskAssignedUsers.length > 0 ? { assignedUsers: taskAssignedUsers } : {}),
-    });
+    }], { session });
+    if (task.progressMode === 'AUTO') await updateTaskProgressAutomatically(task._id, session);
 
     // Create WalletTransaction entry
-    transaction = await WalletTransaction.create({ 
+    const [transaction] = await WalletTransaction.create([{
       walletId: wallet._id,
       type: TRANSACTION_TYPES.TASK_PURCHASE,
       amount: -template.creditCost,
       description: `Purchased task: ${template.name}`,
       referenceId: task._id,
-    });
-  } catch (err) {
-    console.error('Purchase task partial error:', err.message);
-    if (!task) {
-      // Rollback wallet if task creation failed
-      const rollbackInc = {};
-      if (subDeduct > 0) rollbackInc.subscriptionCredits = subDeduct;
-      if (walletDeduct > 0) rollbackInc.walletCredits = walletDeduct;
-      await Wallet.findByIdAndUpdate(wallet._id, { $inc: rollbackInc });
-      throw err;
-    }
+    }], { session });
+    await creditLots.consume({ walletId: wallet._id, ledger: transaction,
+      walletCredits: walletDeduct, subscriptionCredits: subDeduct, session });
+    return { task, newBalance, transaction };
   }
-
-  return { task, newBalance, transaction };
 }
 
 async function assignTaskToClient(adminId, clientId, taskDetails) {
+  return withTaskTransaction(session => assignTaskInTransaction(adminId, clientId, taskDetails, session));
+}
+
+async function assignTaskInTransaction(adminId, clientId, taskDetails, session) {
   console.log('=== TASK SERVICE: ASSIGN START ===' );
   
   // Validate client exists
-  const client = await User.findById(clientId).exec();
-  if (!client || client.role !== 'CLIENT') {
+  const client = await User.findById(clientId).session(session).exec();
+  if (!client || client.role !== 'CLIENT' || client.isDeleted) {
     throw new Error('Client not found');
   }
   console.log('Step 1: Client found');
 
   // Validate wallet exists
-  let wallet = await Wallet.findOne({ clientId }).exec();
+  const wallet = await Wallet.findOne({ clientId }).session(session).exec();
   if (!wallet) {
     throw new Error('Client wallet not found');
   }
@@ -190,6 +219,7 @@ async function assignTaskToClient(adminId, clientId, taskDetails) {
   console.log('Offer Price:', taskDetails.offerPrice || 'not set');
   console.log('Final Wallet Deduction:', finalChargeAmount);
 
+  validateTaskCharge(finalChargeAmount, wallet);
   if (totalAvailable < finalChargeAmount) {
     throw new Error('Insufficient balance');
   }
@@ -199,24 +229,14 @@ async function assignTaskToClient(adminId, clientId, taskDetails) {
   const remainingAfterSub = finalChargeAmount - subDeduct;
   const walletDeduct = Math.min(availableWalletCredits, remainingAfterSub);
 
-  let newBalance, transaction, task;
-  
-  try {
-    // Step 4: Deduct from dual-pool system (NOT legacy balance)
-    const incUpdate = {};
-    if (subDeduct > 0) incUpdate.subscriptionCredits = -subDeduct;
-    if (walletDeduct > 0) incUpdate.walletCredits = -walletDeduct;
-    await Wallet.findByIdAndUpdate(wallet._id, { $inc: incUpdate });
-
-    const updatedWallet = await Wallet.findById(wallet._id);
-    const updatedSubNotExpired = updatedWallet.subscriptionExpiresAt && new Date(updatedWallet.subscriptionExpiresAt) > now;
-    newBalance = (updatedSubNotExpired ? (updatedWallet.subscriptionCredits || 0) : 0) + (updatedWallet.walletCredits || 0);
+  const newBalance = await debitTaskWallet(wallet, subDeduct, walletDeduct, session);
+  {
     console.log('Step 4: Wallet deducted, new balance:', newBalance);
 
     // Step 4.5: Auto-populate assignedUsers from client's team if not explicitly provided
     let resolvedAssignedUsers = taskDetails.assignedUsers;
     if (!resolvedAssignedUsers || !Array.isArray(resolvedAssignedUsers) || resolvedAssignedUsers.length === 0) {
-      const teamUsers = await getClientTeamAssignedUsers(clientId);
+      const teamUsers = await getClientTeamAssignedUsers(clientId, session);
       if (teamUsers.length > 0) {
         resolvedAssignedUsers = teamUsers;
         console.log('Step 4.5: Auto-populated assignedUsers from client team:', teamUsers.length, 'members');
@@ -224,7 +244,7 @@ async function assignTaskToClient(adminId, clientId, taskDetails) {
     }
 
     // Step 5: Create Task entry
-    task = await Task.create({ 
+    const [task] = await Task.create([{
       clientId,
       title: taskDetails.title,
       description: taskDetails.description,
@@ -269,41 +289,31 @@ async function assignTaskToClient(adminId, clientId, taskDetails) {
       // MULTI-ASSIGNMENT & COMMISSION ROLE TEMPLATES
       ...(resolvedAssignedUsers && resolvedAssignedUsers.length > 0 ? { assignedUsers: resolvedAssignedUsers } : {}),
       ...(taskDetails.defaultCommissionRoles ? { defaultCommissionRoles: taskDetails.defaultCommissionRoles } : {}),
-    });
+    }], { session });
     console.log('Step 5: Task created:', task._id.toString());
 
     // Step 5.5: Calculate initial progress and update milestones
-    await progressService.updateTaskProgress(task);
+    await progressService.updateTaskProgress(task, { session });
+    if (task.progressMode === 'AUTO') await updateTaskProgressAutomatically(task._id, session);
 
     // Step 6: Create WalletTransaction entry with task reference
-    transaction = await WalletTransaction.create({ 
+    const [transaction] = await WalletTransaction.create([{
       walletId: wallet._id,
       type: TRANSACTION_TYPES.TASK_ASSIGNED,
       amount: -finalChargeAmount,
       description: `Assigned task: ${taskDetails.title}`,
       referenceId: task._id,
-    });
+    }], { session });
+    await creditLots.consume({ walletId: wallet._id, ledger: transaction,
+      walletCredits: walletDeduct, subscriptionCredits: subDeduct, session });
     console.log('Step 6: Transaction created:', transaction._id.toString());
 
     // --- Billing Hook removed (module not available) ---
     console.log('Step 7: Billing hook skipped');
     
     console.log('=== TASK SERVICE: ASSIGN COMPLETE ===' );
-  } catch (err) {
-    // If task was created but transaction failed, we still return success
-    // because the core operation (task + wallet deduction) succeeded
-    console.error('Task assign partial error:', err.message);
-    if (!task) {
-      // Rollback wallet if task creation failed
-      const rollbackInc = {};
-      if (subDeduct > 0) rollbackInc.subscriptionCredits = subDeduct;
-      if (walletDeduct > 0) rollbackInc.walletCredits = walletDeduct;
-      await Wallet.findByIdAndUpdate(wallet._id, { $inc: rollbackInc });
-      throw err;
-    }
+    return { task, newBalance, transaction };
   }
-
-  return { task, newBalance, transaction };
 }
 
 // Utility function to calculate progress based on start/end dates
@@ -337,9 +347,11 @@ const calculateProgressFromTimeline = (startDate, endDate) => {
 };
 
 // Function to update task progress automatically
-const updateTaskProgressAutomatically = async (taskId) => {
+const updateTaskProgressAutomatically = async (taskId, session) => {
   try {
-    const task = await Task.findById(taskId);
+    const query = Task.findById(taskId);
+    if (session) query.session(session);
+    const task = await query;
     if (!task || task.progressMode !== 'AUTO') {
       return task;
     }
@@ -353,7 +365,7 @@ const updateTaskProgressAutomatically = async (taskId) => {
         const updatedTask = await Task.findByIdAndUpdate(
           taskId,
           { progress: calculatedProgress },
-          { new: true }
+          { new: true, ...(session ? { session } : {}) }
         );
         return updatedTask;
       }

@@ -36,6 +36,9 @@ const receiptSchema = new mongoose.Schema(
       ref: 'Invoice',
     }],
 
+    // Prospective rendering only; historical receipts retain their existing form.
+    billingVersion: { type: Number, immutable: true },
+
     // Financial details
     creditsUsed: {
       type: Number,

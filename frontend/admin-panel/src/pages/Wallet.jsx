@@ -444,9 +444,10 @@ const Wallet = () => {
   const handleApprove = async (requestId) => {
     try {
       setLoadingId(requestId);
-      await api.post(`/admin/recharge-requests/${requestId}/approve`);
-      setToast('Approved successfully');
-      setTimeout(() => setToast(null), 3000);
+      const res = await api.post(`/admin/recharge-requests/${requestId}/approve`);
+      const warning = res.data.billingWarning;
+      setToast(warning ? { type: 'warning', message: warning } : 'Approved successfully');
+      setTimeout(() => setToast(null), warning ? 15000 : 3000);
       try {
         await Promise.all([fetchWallets(), fetchRechargeRequests()]);
         if (selectedClient) await fetchClientWallet(selectedClient);
@@ -500,7 +501,7 @@ const Wallet = () => {
       console.error('Subscription approve error:', err);
       // Error - show red toast
       setToast({ type: 'error', message: err.response?.data?.details || err.response?.data?.error || 'Failed to approve' });
-      setTimeout(() => setToast(null), 4000);
+      setTimeout(() => setToast(null), err.response?.data?.code === 'BILLING_RECONCILIATION_REQUIRED' ? 15000 : 4000);
     } finally {
       setLoadingId(null);
     }
@@ -710,7 +711,7 @@ const Wallet = () => {
           return (
             <div style={{
               position: 'fixed', top: '80px', left: '50%', transform: 'translateX(-50%)',
-              backgroundColor: isError ? '#ef4444' : '#10b981',
+              backgroundColor: isError ? '#ef4444' : toast?.type === 'warning' ? '#b45309' : '#10b981',
               color: '#fff', padding: '12px 24px', borderRadius: '12px', fontSize: '14px', fontWeight: '600',
               boxShadow: '0 8px 24px rgba(0,0,0,0.15)', zIndex: 100
             }}>
