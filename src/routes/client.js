@@ -2,6 +2,7 @@ const express = require('express');
 const mongoose = require('mongoose');
 const crypto = require('crypto');
 const Wallet = require('../models/Wallet');
+const creditLots = require('../services/creditLotService');
 const { WalletTransaction, TRANSACTION_TYPES } = require('../models/WalletTransaction');
 const { RechargeRequest, RECHARGE_STATUS } = require('../models/RechargeRequest');
 const { RechargeIntent, RECHARGE_INTENT_STATUS, PAYMENT_INTENT_PURPOSE } = require('../models/RechargeIntent');
@@ -22,7 +23,7 @@ const pdfService = require('../services/pdfService');
 const User = require('../models/User');
 const OfficeConfig = require('../models/OfficeConfig');
 const { hashPassword, verifyPassword } = require('../services/passwordService');
-const { purchaseTaskFromTemplate, updateTaskProgressAutomatically, getClientTeamAssignedUsers } = require('../services/taskService');
+const { purchaseTaskFromTemplate, getClientTeamAssignedUsers } = require('../services/taskService');
 const { getClientWalletSummary, getClientTaskSummary, getClientRecentActivity } = require('../services/reportingService');
 const { getNotificationsForUser, markNotificationAsRead, markAllNotificationsAsRead, createNotification, getUnreadCount, NOTIFICATION_TYPES, ENTITY_TYPES } = require('../services/notificationService');
 const { authenticateJWT } = require('../middleware/auth');
@@ -2691,12 +2692,8 @@ router.post('/tasks/purchase', async (req, res) => {
       progressMode: progressMode || 'AUTO',
     };
     
+    // Initial progress is included in the service's financial transaction.
     const result = await purchaseTaskFromTemplate(clientId, templateId, taskOptions);
-    
-    // If progress mode is AUTO, update progress automatically
-    if (result.task.progressMode === 'AUTO') {
-      await updateTaskProgressAutomatically(result.task._id);
-    }
 
     // --- Notification Hook (Phase 5) ---
     try {
@@ -5805,13 +5802,16 @@ router.post('/purchase-cart', async (req, res) => {
       // check) is what makes the deduction safe: if the balance dropped, this
       // matches nothing and the transaction is aborted instead of overdrawing.
       const balanceGuard = {};
-      if (subDeduct > 0) balanceGuard.subscriptionCredits = { $gte: subDeduct };
+      if (subDeduct > 0) {
+        balanceGuard.subscriptionCredits = { $gte: subDeduct };
+        balanceGuard.subscriptionExpiresAt = { $gt: new Date() };
+      }
       if (walletDeduct > 0) balanceGuard.walletCredits = { $gte: walletDeduct };
 
       const walletUpdate = await Wallet.findOneAndUpdate(
         { _id: wallet._id, ...balanceGuard },
         { $inc: incUpdate },
-        { new: true, session }
+        { new: true, ...creditLots.managed(session) }
       );
 
       if (!walletUpdate) {
@@ -5851,6 +5851,8 @@ router.post('/purchase-cart', async (req, res) => {
       }], { session });
 
       transaction = transactionDocs[0];
+      await creditLots.consume({ walletId: wallet._id, ledger: transaction,
+        walletCredits: walletDeduct, subscriptionCredits: subDeduct, session });
 
       // 11. Link transaction to order (INSIDE TRANSACTION)
       order.transactionId = transaction._id;
@@ -6627,6 +6629,112 @@ router.post('/earnings/redeem-request', async (req, res) => {
   } catch (err) {
     console.error('[CLIENT-REDEEM-REQUEST] Error:', err.message);
     return res.status(500).json({ error: 'Failed to submit redeem request.' });
+  }
+});
+
+// ================== ACCOUNT DELETION (CLIENT SELF-SERVICE) ==================
+// Google Play account-deletion requirement: an authenticated client can delete
+// their own account and personal data from inside the app.
+//
+// CROSS-CLIENT SAFETY: both routes act ONLY on req.user.id. No user id is ever
+// read from the URL, query string or body, so it is structurally impossible for
+// one client to delete or preview another client's account or data.
+const {
+  DELETION_CONFIRMATION_PHRASE,
+  RETENTION_RULES,
+  previewSelfDeletion,
+  deleteClientAccount,
+} = require('../services/accountDeletionService');
+
+// GET /client/account/deletion-preview
+// Read-only summary powering the confirmation screen. Destroys nothing.
+router.get('/account/deletion-preview', async (req, res) => {
+  try {
+    const preview = await previewSelfDeletion(req.user.id);
+    return res.status(200).json({ success: true, preview });
+  } catch (err) {
+    if (!err.status) console.error('[ACCOUNT-DELETE] preview error:', err.message);
+    return res
+      .status(err.status || 500)
+      .json({ error: err.status ? err.message : 'Failed to build deletion preview' });
+  }
+});
+
+// DELETE /client/account
+// Permanently deletes the signed-in client's own account.
+// Requires BOTH the typed confirmation phrase AND the current password, so a
+// stolen but still-valid token cannot destroy the account on its own.
+router.delete('/account', async (req, res) => {
+  const clientId = req.user.id;
+  const { confirmPhrase, currentPassword } = req.body || {};
+
+  if (confirmPhrase !== DELETION_CONFIRMATION_PHRASE) {
+    return res.status(400).json({
+      error: `Confirmation phrase must be exactly: ${DELETION_CONFIRMATION_PHRASE}`,
+      expectedPhrase: DELETION_CONFIRMATION_PHRASE,
+    });
+  }
+
+  if (typeof currentPassword !== 'string' || !currentPassword) {
+    return res.status(400).json({ error: 'Your current password is required to delete your account' });
+  }
+
+  try {
+    const user = await User.findById(clientId).exec();
+    if (!user) return res.status(404).json({ error: 'Account not found' });
+    if (user.role !== 'CLIENT') {
+      return res.status(403).json({ error: 'Only CLIENT accounts can be deleted through this flow' });
+    }
+
+    const isValid = await verifyPassword(currentPassword, user.passwordHash);
+    // 403, not 401 — see handleChangePassword above. A wrong password must leave the
+    // user signed in on the confirmation screen so they can retry, not log them out.
+    if (!isValid) {
+      return res.status(403).json({
+        error: 'Current password is incorrect',
+        code: 'CURRENT_PASSWORD_INCORRECT',
+      });
+    }
+
+    const remainingCredits = await (async () => {
+      try {
+        const wallet = await Wallet.findOne({ clientId }, 'walletCredits').lean().exec();
+        return wallet ? wallet.walletCredits || 0 : 0;
+      } catch {
+        return 0;
+      }
+    })();
+
+    const session = await mongoose.startSession();
+    try {
+      let summary = null;
+      await session.withTransaction(async () => {
+        summary = await deleteClientAccount(clientId, { session });
+      });
+
+      console.log(`[ACCOUNT-DELETE] Client account erased by self-service request: ${clientId}`);
+
+      return res.status(200).json({
+        success: true,
+        accountDeleted: true,
+        message: 'Your account access and listed nonfinancial records have been deleted. Protected financial and audit records remain unchanged and may contain identifying information.',
+        deleted: summary,
+        inaccessibleWalletCredits: remainingCredits,
+        retentionRules: RETENTION_RULES,
+      });
+    } catch (txErr) {
+      console.error('[ACCOUNT-DELETE] transaction error:', txErr.message);
+      return res.status(500).json({
+        error: 'Account deletion failed. The operation was rolled back and your account is unchanged.',
+      });
+    } finally {
+      await session.endSession();
+    }
+  } catch (err) {
+    if (!err.status) console.error('[ACCOUNT-DELETE] error:', err.message);
+    return res
+      .status(err.status || 500)
+      .json({ error: err.status ? err.message : 'Account deletion failed' });
   }
 });
 

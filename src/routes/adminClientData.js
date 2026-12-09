@@ -208,6 +208,8 @@ router.get('/preview', async (req, res) => {
       noticeReferences: noticeRefs,
       protectedAdminId: protectedAdmin._id.toString(),
       freshStartPhrase: FRESH_START_PHRASE,
+      deletionBlocked: true,
+      retentionNotice: 'Financial-history erasure is blocked; counts are inventory only, not a deletion preview.',
     });
   } catch (err) {
     console.error('[CLIENT DATA] preview error:', err.message);
@@ -216,7 +218,7 @@ router.get('/preview', async (req, res) => {
 });
 
 // ---------- PERMANENT DELETION OF ONE CLIENT ----------
-router.delete('/clients/:userId', async (req, res) => {
+router.delete('/clients/:userId', require('../middleware/financialRetention').protectFinancialHistory, async (req, res) => {
   try {
     if (!(await isMainAdminCaller(req))) {
       return res.status(403).json({ error: 'MAIN ADMIN only' });
@@ -286,7 +288,7 @@ router.delete('/clients/:userId', async (req, res) => {
 });
 
 // ---------- ONE-TIME FRESH START (all clients captured at execution) ----------
-router.post('/fresh-start', async (req, res) => {
+router.post('/fresh-start', require('../middleware/financialRetention').protectFinancialHistory, async (req, res) => {
   try {
     if (!(await isMainAdminCaller(req))) {
       return res.status(403).json({ error: 'MAIN ADMIN only' });

@@ -1030,7 +1030,7 @@ router.delete('/subscription-requests/:id', async (req, res) => {
 
 // ================== RESET TEST CLIENT DATA ==================
 // POST /admin/clients/:clientId/reset-data - Permanently delete all business data for a test client
-router.post('/clients/:clientId/reset-data', async (req, res) => {
+router.post('/clients/:clientId/reset-data', require('../middleware/financialRetention').protectFinancialHistory, async (req, res) => {
   try {
     const { clientId } = req.params;
     const { confirmPhrase } = req.body;
