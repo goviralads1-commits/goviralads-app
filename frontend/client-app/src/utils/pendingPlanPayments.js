@@ -1,9 +1,7 @@
 // Pure derivations for the Office "Pending Payment" reminder.
 //
-// Everything here reads the client-scoped /client/orders payload the Office page
-// already loads. Nothing is persisted and nothing writes: an order is listed only
-// while the server still reports it as an unpaid UPI plan order awaiting Admin
-// verification, so the reminder disappears by itself once Admin decides.
+// Office and the app-level popup read the same server-backed order source.
+// These pure selectors never create payments or alter order history.
 
 const formatMoney = (value) =>
   `\u20b9${Number(value || 0).toLocaleString('en-IN', {
@@ -19,10 +17,21 @@ export const isResumableUpiPlanOrder = (order) =>
   order.paymentStatus === 'PENDING' &&
   order.orderStatus === 'PENDING_APPROVAL';
 
-// All eligible orders, in the server's order (newest first). The caller must
-// render every entry: no cap, no carousel and no "show more" hiding.
+// Dismissal suppresses alerts, never the underlying order history.
 export const selectPendingUpiPlanOrders = (orders) =>
-  (Array.isArray(orders) ? orders : []).filter(isResumableUpiPlanOrder);
+  (Array.isArray(orders) ? orders : []).filter(order =>
+    isResumableUpiPlanOrder(order) && !order.clientOrderAlertDismissedAt);
+
+export const canPayOrder = (order, now = Date.now()) =>
+  isResumableUpiPlanOrder(order) && !order.paymentClaimed
+  && order.paymentEligibility?.canPay === true
+  && new Date(order.paymentEligibility.expiresAt).getTime() > now;
+
+export const paymentUnavailableMessage = (reason) => {
+  if (reason === 'AWAITING_VERIFICATION') return 'Your payment confirmation is awaiting Admin verification. Do not pay again.';
+  if (reason === 'WINDOW_EXPIRED') return 'The payment window has expired. View your order or contact support; do not make another payment.';
+  return 'This order cannot currently be paid. View your order or contact support.';
+};
 
 export const describeOrderPlans = (order) => {
   const titles = (Array.isArray(order?.items) ? order.items : [])
@@ -41,7 +50,7 @@ export const RECENT_OUTCOME_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
 export const selectRecentUpiOutcomes = (orders, now = Date.now()) =>
   (Array.isArray(orders) ? orders : []).filter((order) => {
-    if (!order || order.paymentMethod !== 'UPI') return false;
+    if (!order || order.paymentMethod !== 'UPI' || order.clientOrderAlertDismissedAt) return false;
     if (order.orderStatus === 'APPROVED' && order.paymentStatus === 'PAID') {
       const approvedAt = order.approvedAt ? new Date(order.approvedAt).getTime() : 0;
       return approvedAt > 0 && now - approvedAt <= RECENT_OUTCOME_WINDOW_MS;

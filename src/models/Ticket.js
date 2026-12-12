@@ -62,12 +62,15 @@ ticketSchema.index({ status: 1, priority: 1 });
 ticketSchema.index({ createdAt: -1 });
 
 // Generate ticket number
-ticketSchema.pre('save', async function(next) {
+// Mongoose 9 (Kareem) drives async middleware by awaiting the returned promise and
+// does NOT pass a `next` callback to async functions. Declaring `async function(next)`
+// and calling `next()` therefore throws `TypeError: next is not a function` on every
+// save. Async hooks must omit `next` entirely.
+ticketSchema.pre('save', async function() {
   if (!this.ticketNumber) {
     const count = await mongoose.model('Ticket').countDocuments();
     this.ticketNumber = `TKT-${String(count + 1).padStart(6, '0')}`;
   }
-  next();
 });
 
 // Virtual for unread count (for client)

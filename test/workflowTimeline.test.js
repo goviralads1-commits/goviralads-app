@@ -465,7 +465,7 @@ test('admin client timeline preserves authorized client scoping and handles deni
   assert.equal(f.queries.length, count);
 });
 
-// Final-scope selectors use actual handlers with offline models.
+// Final-scope selectors and recipient checks use actual handlers with offline models.
 test('multi-client resolver batches validation and rejects any unauthorized client', async () => {
   const source = read('src/routes/adminAnalytics.js');
   const body = source.slice(source.indexOf('async function resolveAuthorizedClient('), source.indexOf('// ---------- GET /admin/analytics/client ----------'));
@@ -490,4 +490,61 @@ test('multi-client resolver batches validation and rejects any unauthorized clie
   assert.equal((await resolve(request(['one']))).status, 400);
   caller = { _id: 'main', role: 'ADMIN', customRole: null };
   assert.equal(String((await resolve({ query: { clientId: 'foreign' }, user: { id: 'main' } })).clientId), 'foreign');
+});
+
+test('task reminders go only to main admin and assigned users, with recipient-specific delivery keys', async () => {
+  const task = { _id: 'task', clientId: 'buyer', title: 'Work', createdAt: day,
+    deadline: new Date(Date.now() + 23 * 3600000), assignedTo: 'staff', assignedUsers: [{ userId: 'buyer' }, { userId: 'worker' }] };
+  const users = [
+    { _id: 'admin', role: 'ADMIN', customRole: null, status: 'ACTIVE', identifier: 'admin@example.test' },
+    { _id: 'staff', role: 'ADMIN', customRole: 'manager', status: 'ACTIVE', identifier: 'staff@example.test' },
+    { _id: 'worker', role: 'CLIENT', status: 'ACTIVE', identifier: 'worker@example.test' },
+    { _id: 'buyer', role: 'CLIENT', status: 'ACTIVE', identifier: 'buyer@example.test' },
+    { _id: 'unassigned', role: 'CLIENT', status: 'ACTIVE', identifier: 'other@example.test' },
+  ];
+  const deliveries = [], lookups = [], checks = [];
+  const query = value => ({ select() { return this; }, lean() { return this; }, exec: async () => value });
+  const module = { exports: {} };
+  const User = { find: filter => { lookups.push(filter); return query(users); }, findById: id => query(users.find(u => u._id === id)) };
+  vm.runInNewContext(read('src/services/reminderService.js'), { module, process: { env: {} }, console: { error() {} }, require(name) {
+    if (name === '../models/Task') return { Task: { exists: async filter => { checks.push(filter); return true; } } };
+    if (name === '../models/User') return User;
+    if (name === './emailService') return { buildTaskReminder: (to, data) => ({ to, ...data }) };
+    if (name === './notificationService') return { NOTIFICATION_TYPES: { TASK_REMINDER: 'TASK_REMINDER' }, ENTITY_TYPES: { TASK: 'TASK' } };
+    if (name === './reminderDeliveryService') return { deliverReminder: async delivery => { deliveries.push(delivery); assert.equal(await delivery.eligible(delivery.recipientId), true); return { complete: true }; } };
+    throw new Error(name);
+  } });
+  const service = module.exports;
+  const recipients = await service.getTaskReminderRecipients([task, task]);
+  assert.equal(lookups.length, 1);
+  assert.equal(lookups[0].status, 'ACTIVE');
+  const settings = { reminderDays: [1] };
+  await service.processTaskReminder(task, settings, 'https://client.example.test', recipients);
+  await service.processTaskReminder(task, settings, 'https://client.example.test', recipients);
+  assert.deepEqual(deliveries.map(d => d.recipientId), ['admin', 'staff', 'worker']);
+  assert.equal(new Set(deliveries.map(d => d.key)).size, 3);
+  assert.ok(checks.every(filter => filter.clientId.$ne !== 'buyer'));
+  assert.ok(checks.slice(1).every(filter => filter.$or.length === 2));
+  users.find(u => u._id === 'worker').status = 'SUSPENDED';
+  assert.equal(await deliveries[2].eligible('worker'), false);
+});
+
+test('daily deadline scheduler reuses the same staff-recipient delivery; plan expiry stays separate', async () => {
+  const module = { exports: {} }, calls = [];
+  const tasks = [{ _id: 't', clientId: 'buyer', deadline: new Date(Date.now() + 86400000) }];
+  vm.runInNewContext(read('src/services/reminderScheduler.js'), { module, process: { env: {} }, console: { log() {}, error() {} }, require(name) {
+    if (name === '../models/Task') return { Task: { find: async filter => { calls.push(['find', filter]); return tasks; } } };
+    if (name === './reminderService') return {
+      getTaskReminderRecipients: async received => { assert.equal(received, tasks); calls.push(['recipients']); return ['staff']; },
+      processTaskReminder: async (task, settings, url, recipients) => calls.push(['deliver', task, settings, recipients]),
+    };
+    if (name === './notificationService') return { ENTITY_TYPES: {} };
+    if (name === './reminderDeliveryService') return { deliverReminder() { throw new Error('Buyer deadline delivery forbidden'); } };
+    return {};
+  } });
+  await module.exports.triggerNow('deadline');
+  assert.deepEqual(calls.map(c => c[0]), ['find', 'recipients', 'deliver']);
+  assert.deepEqual(plain(calls[2][3]), ['staff']);
+  assert.match(read('src/services/reminderScheduler.js'), /deliverTaskEmail\(task, now, daysLeft, true\)/);
+  assert.doesNotMatch(read('src/services/reminderScheduler.js'), /deliverTaskEmail\(task, now, daysLeft, false\)/);
 });

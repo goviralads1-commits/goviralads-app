@@ -81,6 +81,15 @@ const orderItemSchema = new mongoose.Schema({
   },
   // Store plan snapshot for reference (in case plan is modified later)
   planSnapshot: {
+    upiPrice: { type: Number, default: null },
+    estimatedResults: { type: String, default: '' },
+    campaignDurationDays: { type: Number, default: null },
+    allInclusive: { type: Boolean, default: null },
+    serviceConditions: { type: String, default: '' },
+    shortfallPolicy: { type: String, default: '' },
+    planIncluded: { type: [String], default: [] },
+    planExcluded: { type: [String], default: [] },
+    planRevisions: { type: Number, default: null },
     description: { type: String, default: '' },
     creditCost: { type: Number, default: 0 },
     // WORKING-DAY DEADLINE SYSTEM: plan delivery duration snapshot (null for legacy plans)
@@ -101,7 +110,7 @@ const orderItemSchema = new mongoose.Schema({
       tax: { type: Number, default: 0 },
       other: { type: Number, default: 0 },
     },
-    // Plan default commission (for order→task inheritance)
+    // Plan default commission setup (for order→task inheritance)
     defaultAssignedUsers: { type: Array, default: [] },
     defaultCommissionRoles: { type: Array, default: [] },
     defaultCostBreakdown: {
@@ -109,6 +118,8 @@ const orderItemSchema = new mongoose.Schema({
       tax: { type: Number, default: 0 },
       other: { type: Number, default: 0 },
     },
+    // INTERNAL: Commission basis in ₹ (admin-only, never exposed to client)
+    commissionBaseAmount: { type: Number, default: null },
   },
   inputs: [
     {
@@ -150,6 +161,18 @@ const orderSchema = new mongoose.Schema(
       },
     },
     
+    // Actual operational expenditure, separate from estimated task commission costs.
+    internalFinancials: {
+      type: new mongoose.Schema({
+        adSpend: { type: Number, min: 0, required: true },
+        serviceCosts: { type: Number, min: 0, required: true },
+        reason: { type: String, required: true, maxlength: 2000 },
+        recordedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+        recordedAt: { type: Date, required: true },
+      }, { _id: false }),
+      default: undefined,
+      select: false,
+    },
     // Pricing
     subtotal: {
       type: Number,
@@ -208,6 +231,12 @@ const orderSchema = new mongoose.Schema(
     // an unverified CLAIM only: it never changes paymentStatus/orderStatus and
     // Admin bank-receipt verification stays mandatory. Null until claimed.
     clientPaymentClaimedAt: {
+      type: Date,
+      default: null,
+    },
+    // Client-owned suppression of this order's Office/global alerts only.
+    // Never changes order history, inbox read state, payment or Admin decisions.
+    clientOrderAlertDismissedAt: {
       type: Date,
       default: null,
     },

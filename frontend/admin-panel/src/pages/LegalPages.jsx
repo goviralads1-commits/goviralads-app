@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import api from '../services/api';
 import Header from '../components/Header';
+import PublicationPanel from '../components/PublicationPanel';
 
 const LegalPages = () => {
   const [pages, setPages] = useState([]);
@@ -21,6 +22,7 @@ const LegalPages = () => {
     responseTime: '',
   });
   const [saving, setSaving] = useState(false);
+  const [contactVersions, setContactVersions] = useState({});
   const [toast, setToast] = useState({ show: false, message: '', type: 'success' });
 
   useEffect(() => {
@@ -58,23 +60,27 @@ const LegalPages = () => {
     // Also fetch agency info for defaults
     try {
       const settingsRes = await api.get('/admin/settings');
-      const settings = settingsRes.data || {};
+      const [identityReview, legalReview] = await Promise.all([
+        api.get('/admin/publication/identity/global'), api.get('/admin/publication/legal/contact-us'),
+      ]);
+      const settings = { ...settingsRes.data.settings, ...(identityReview.data.draft?.values || {}) };
+      setContactVersions({ identity: identityReview.data.version, legal: legalReview.data.version });
       
       // Parse content to extract existing values (basic extraction)
-      const content = page.content || '';
+      const content = legalReview.data.draft?.values?.content ?? page.content ?? '';
       
       setContactData({
         agencyName: settings.agencyName || 'Go Viral Ads',
-        supportEmail: settings.supportEmail || 'support@goviralads.com',
-        businessEmail: extractEmail(content, 'business') || 'business@goviralads.com',
-        officeAddress: extractBetween(content, '<strong>', '</strong>') || '',
-        city: extractBetween(content, 'City', ',') || '',
-        state: extractBetween(content, ',', 'ZIP') || '',
-        zip: extractBetween(content, 'State,', '</strong>') || '',
-        country: extractAfter(content, 'Country') || 'India',
+        supportEmail: settings.supportEmail || '',
+        businessEmail: extractEmail(content, 'info') || '',
+        officeAddress: settings.agencyAddress || '',
+        city: '',
+        state: '',
+        zip: '',
+        country: '',
         phone: settings.phoneNumber || '',
-        businessHours: extractSection(content, 'Business Hours') || 'Monday - Friday: 10:00 AM - 7:00 PM (IST)',
-        responseTime: extractSection(content, 'Response Time') || 'We aim to respond to all inquiries within 24-48 business hours.',
+        businessHours: extractSection(content, 'Business Hours') || '',
+        responseTime: extractSection(content, 'Response Time') || '',
       });
     } catch (err) {
       console.error('Failed to load contact data', err);
@@ -108,36 +114,38 @@ const LegalPages = () => {
   };
 
   const generateContactContent = () => {
+    const escape = value => String(value || '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
+    const safe = Object.fromEntries(Object.entries(contactData).map(([key, value]) => [key, escape(value)]));
     return `<h2>Contact Us</h2>
-<p><strong>${contactData.agencyName}</strong> (goviralads.com)</p>
+<p><strong>${safe.agencyName}</strong> (goviralads.com)</p>
 
 <h3>Get in Touch</h3>
 <p>We are here to help. If you have any questions, concerns, or feedback, please reach out to us using the information below.</p>
 
 <h3>Technical Support</h3>
 <p>For technical support, account issues, or service-related inquiries:</p>
-<p>Email: ${contactData.supportEmail}</p>
+<p>Email: ${safe.supportEmail}</p>
 
 <h3>Business Inquiries</h3>
 <p>For partnerships, collaborations, or business opportunities:</p>
-<p>Email: ${contactData.businessEmail}</p>
+<p>Email: ${safe.businessEmail}</p>
 
-<h3>Registered Office</h3>
-<p>${contactData.officeAddress}</p>
-<p>${contactData.city}, ${contactData.state} ${contactData.zip}</p>
-<p>${contactData.country}</p>
+<h3>Business Contact Address</h3>
+<p>${safe.officeAddress}</p>
+<p>${safe.city}, ${safe.state} ${safe.zip}</p>
+<p>${safe.country}</p>
 
-${contactData.phone ? `<h3>Phone</h3>
-<p>${contactData.phone}</p>` : ''}
+${safe.phone ? `<h3>Phone</h3>
+<p>${safe.phone}</p>` : ''}
 
 <h3>Business Hours</h3>
-<p>${contactData.businessHours}</p>
+<p>${safe.businessHours}</p>
 
 <h3>Response Time</h3>
-<p>${contactData.responseTime}</p>
+<p>${safe.responseTime}</p>
 
 <h3>Support Through Platform</h3>
-<p>Logged-in users can also raise support tickets directly through the ${contactData.agencyName} platform for faster resolution.</p>`;
+<p>Logged-in users can also raise support tickets directly through the ${safe.agencyName} platform for faster resolution.</p>`;
   };
 
   const handleSaveContact = async () => {
@@ -147,6 +155,7 @@ ${contactData.phone ? `<h3>Phone</h3>
       // Update the legal page content
       const content = generateContactContent();
       await api.put('/admin/legal-pages/contact-us', {
+        _contentVersion: contactVersions.legal,
         title: 'Contact Us',
         content,
         metaDescription: `Contact ${contactData.agencyName} - Get in touch with our support team for help and inquiries.`,
@@ -154,17 +163,20 @@ ${contactData.phone ? `<h3>Phone</h3>
 
       // Also update settings with key fields
       await api.patch('/admin/settings', {
+        _contentVersion: contactVersions.identity,
         agencyName: contactData.agencyName,
         supportEmail: contactData.supportEmail,
         phoneNumber: contactData.phone,
-        agencyAddress: `${contactData.officeAddress}, ${contactData.city}, ${contactData.state} ${contactData.zip}, ${contactData.country}`,
+        agencyAddress: [contactData.officeAddress, contactData.city, contactData.state, contactData.zip, contactData.country].filter(Boolean).join(', '),
       });
 
-      showToast('Contact page updated successfully');
+      window.dispatchEvent(new Event('content-draft-saved'));
+      showToast('Contact drafts saved. Review both the policy and identity in Settings before publishing.');
       setEditMode(false);
+      await loadContactData(selectedPage);
       fetchPages();
     } catch (err) {
-      showToast(err.response?.data?.error || 'Failed to save', 'error');
+      showToast(err.response?.data?.error || 'Failed to save; reselect the page to review any saved draft.', 'error');
     } finally {
       setSaving(false);
     }
@@ -184,6 +196,7 @@ ${contactData.phone ? `<h3>Phone</h3>
   return (
     <>
       <Header />
+      {selectedPage && <PublicationPanel key={selectedPage.slug} kind="legal" id={selectedPage.slug} />}
       <div style={{ maxWidth: '1200px', margin: '0 auto', padding: '24px' }}>
         {/* Header */}
         <div style={{ marginBottom: '24px' }}>
@@ -471,8 +484,8 @@ ${contactData.phone ? `<h3>Phone</h3>
                     <h2 style={{ fontSize: '20px', fontWeight: '700', color: '#0f172a', margin: 0 }}>{selectedPage.title}</h2>
                   </div>
                   <div style={{ padding: '20px', backgroundColor: '#f8fafc', borderRadius: '12px', fontSize: '14px', color: '#64748b' }}>
-                    <p>Content editing for {selectedPage.title} is available via the API.</p>
-                    <p>Use <code style={{ backgroundColor: '#e2e8f0', padding: '2px 6px', borderRadius: '4px' }}>PUT /admin/legal-pages/{selectedPage.slug}</code> to update.</p>
+                    <p>Edit, review and publish {selectedPage.title} in the panel above.</p>
+                    <p>Use <code style={{ backgroundColor: '#e2e8f0', padding: '2px 6px', borderRadius: '4px' }}>PUT /admin/legal-pages/{selectedPage.slug}</code> to save a draft only.</p>
                   </div>
                 </div>
               )}

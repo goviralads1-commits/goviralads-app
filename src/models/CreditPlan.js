@@ -12,6 +12,9 @@ const mongoose = require('mongoose');
  * recharge request with plan.price as the amount.
  */
 const creditPlanSchema = new mongoose.Schema({
+  contentDraft: { type: mongoose.Schema.Types.Mixed, default: null, select: false },
+  contentPublishedAt: { type: Date, default: null },
+  contentPublishedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
   // Plan display name (e.g., "Starter Pack", "Pro Plan")
   name: {
     type: String,

@@ -1525,3 +1525,18 @@ test('admin APIs label legacy splits without changing any numeric value', () => 
   assert.match(tasks, /!t\.\$isDefault\('subscriptionCreditsUsed'\) && !t\.\$isDefault\('walletCreditsUsed'\)/);
   assert.match(tasks, /t\.subscriptionCreditsUsed !== undefined && t\.subscriptionCreditsUsed !== null\s+&& t\.walletCreditsUsed !== undefined && t\.walletCreditsUsed !== null/);
 });
+
+test('client balance displays use the computed pools, never the legacy mirror', () => {
+  const dashboard = read('frontend/client-app/src/pages/Dashboard.jsx');
+  assert.match(dashboard, /walletData\.totalCredits \?\? \(\(walletData\.walletCredits \|\| 0\) \+ \(walletData\.subscriptionCredits \|\| 0\)\)/);
+  assert.doesNotMatch(dashboard, /walletData\.balance/);
+
+  const profile = read('frontend/client-app/src/pages/Profile.jsx');
+  assert.match(profile, /walletData\.totalCredits \?\?/);
+  assert.doesNotMatch(profile, /walletData\.balance/);
+  assert.doesNotMatch(profile, /stats\?\.walletBalance/);
+
+  // The API keeps returning balance for old consumers, but as the computed
+  // total, and totalCredits stays the explicit field.
+  assert.match(read('src/routes/client.js'), /balance: totalCredits/);
+});

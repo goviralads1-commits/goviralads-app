@@ -159,12 +159,12 @@ const BrandedPreloader = ({ children }) => {
     }
   }, [branding.isLoaded, branding.logoUrl, imageLoaded, imageError]);
 
-  // Safety net: force hide after 4s regardless (prevents stuck preloader)
+  // Safety net: force hide after 2s regardless (prevents stuck preloader)
   useEffect(() => {
     const safety = setTimeout(() => {
       setFadeOut(true);
       setTimeout(() => setHidden(true), 300);
-    }, 4000);
+    }, 2000);
     return () => clearTimeout(safety);
   }, []);
 
@@ -299,8 +299,8 @@ const AuthProvider = ({ children }) => {
       console.log('[Auth] ================================');
     };
 
-    // Add small delay for localStorage hydration on new tabs
-    const timer = setTimeout(initAuth, 50);
+    // Run immediately — localStorage is synchronous so no delay needed
+    initAuth();
     
     const handleStorageChange = (e) => {
       if (e.key === 'token' || e.key === 'user') {
@@ -311,7 +311,6 @@ const AuthProvider = ({ children }) => {
     
     window.addEventListener('storage', handleStorageChange);
     return () => {
-      clearTimeout(timer);
       window.removeEventListener('storage', handleStorageChange);
     };
   }, []);

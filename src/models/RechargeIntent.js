@@ -25,6 +25,7 @@ const PAYMENT_INTENT_PURPOSE = Object.freeze({
 // if an admin edits the plan while the client is paying.
 const subscriptionSnapshotSchema = new mongoose.Schema(
   {
+    creditPool: { type: String, enum: ['WALLET', 'SUBSCRIPTION'] },
     planName: { type: String, default: null },
     planPrice: { type: Number, default: 0 },
     planCredits: { type: Number, default: 0 },

@@ -1,6 +1,19 @@
 import React, { useState, useEffect } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
+import DOMPurify from 'dompurify';
 import { colors, radius, shadows, spacing, typography } from '../styles';
+
+// Bracketed markers left in seeded legal content by the business owner.
+// Matches [CONFIRM: ...], [CONFIRM REQUIRED: ...], [Your ...], [Placeholder ...],
+// [Address], [Phone ...] and [WhatsApp ...].
+const LEGAL_PLACEHOLDER = /\[(?:CONFIRM(?:\s+REQUIRED)?|Your|Placeholder|Address|Phone|WhatsApp)[^[\]]*\]/gi;
+// Block elements that must be dropped once placeholder removal leaves them empty.
+const LEGAL_EMPTY_ELEMENT =
+  /<(p|li|h1|h2|h3|h4|h5|h6|div|span|strong|em|b|i|ol|ul)\b[^>]*>(?:\s|&nbsp;|<br\s*\/?>)*<\/\1\s*>/gi;
+
+const ADDRESS_HINT = /address|city|state|pin\s*code|postal|country|registered office/i;
+const PHONE_HINT = /phone|mobile|call/i;
+const WHATSAPP_HINT = /whatsapp/i;
 
 const LegalPage = () => {
   const { slug } = useParams();
@@ -81,48 +94,46 @@ const LegalPage = () => {
     );
   }
 
-  // Replace TaskFlowPro placeholder content with dynamic agency info values
+  // Clean legal content before rendering:
+  //  - replace every legacy "TaskFlow Pro" brand / domain / email reference
+  //  - substitute agency values into bracketed placeholders
+  //  - remove any placeholder with no known value, plus the element it empties
+  //  - sanitize, because the content is rendered with dangerouslySetInnerHTML
   const processedContent = (() => {
     let content = page?.content || '';
-    if (agencyInfo && content) {
-      if (agencyInfo.agencyName) {
-        content = content.replace(/TaskFlowPro/gi, agencyInfo.agencyName);
-      }
-      if (agencyInfo.supportEmail) {
-        content = content.replace(/[a-zA-Z0-9._%+-]+@taskflowpro\.com/gi, agencyInfo.supportEmail);
-      }
-      if (agencyInfo.agencyAddress) {
-        content = content.replace(/\[Your Business Address\]/gi, agencyInfo.agencyAddress);
-        content = content.replace(/\[Your Address\]/gi, agencyInfo.agencyAddress);
-        content = content.replace(/\[Address\]/gi, agencyInfo.agencyAddress);
-      }
-      if (agencyInfo.phoneNumber) {
-        content = content.replace(/\[Your Phone[^\]]*\]/gi, agencyInfo.phoneNumber);
-        content = content.replace(/\[Phone[^\]]*\]/gi, agencyInfo.phoneNumber);
-      }
-      if (agencyInfo.whatsappNumber) {
-        content = content.replace(/\[Your WhatsApp[^\]]*\]/gi, agencyInfo.whatsappNumber);
-        content = content.replace(/\[WhatsApp[^\]]*\]/gi, agencyInfo.whatsappNumber);
-      }
-      if (agencyInfo.websiteUrl) {
-        content = content.replace(/https?:\/\/[^\s"'<]*taskflowpro\.com[^\s"'<]*/gi, agencyInfo.websiteUrl);
-      }
-      // Clean up any remaining bracket placeholders
-      content = content.replace(/\[Your [^\]]*\]/gi, '');
-      content = content.replace(/\[Placeholder[^\]]*\]/gi, '');
-      // Replace [CONFIRM: ...] placeholders from seeded legal page content
-      if (agencyInfo.agencyAddress) {
-        content = content.replace(/\[CONFIRM:\s*Registered Business Address\]/gi, agencyInfo.agencyAddress);
-        content = content.replace(/\[CONFIRM:\s*City,\s*State,\s*PIN Code\]/gi, '');
-        content = content.replace(/\[CONFIRM:\s*Country\]/gi, '');
-      }
-      if (agencyInfo.phoneNumber) {
-        content = content.replace(/\[CONFIRM:\s*Contact Phone Number\]/gi, agencyInfo.phoneNumber);
-      }
-      // Remove any remaining [CONFIRM: ...] placeholders that have no value
-      content = content.replace(/\[CONFIRM:[^\]]*\]/gi, '');
+    if (!content) return '';
+
+    const info = agencyInfo || {};
+    const websiteUrl = info.websiteUrl || 'https://goviralads.com';
+    const siteHost = websiteUrl.replace(/^https?:\/\//, '').replace(/\/+$/, '');
+
+    // Legacy domain cleanup MUST run before the bare brand-name replacement,
+    // otherwise "help@taskflowpro.com" would become "help@<Agency Name>.com".
+    content = content.replace(
+      /[a-z0-9._%+-]+@taskflowpro\.com/gi,
+      info.supportEmail || 'support@goviralads.com'
+    );
+    content = content.replace(
+      /https?:\/\/[^\s"'<>()]*taskflowpro\.com[^\s"'<>()]*/gi,
+      websiteUrl
+    );
+    content = content.replace(/(?:[a-z0-9-]+\.)*taskflowpro\.com/gi, siteHost);
+    content = content.replace(/TaskFlow\s*[-_]?\s*Pro/gi, info.agencyName || 'Go Viral Ads');
+
+    content = content.replace(LEGAL_PLACEHOLDER, (marker) => {
+      if (WHATSAPP_HINT.test(marker)) return info.whatsappNumber || '';
+      if (PHONE_HINT.test(marker)) return info.phoneNumber || '';
+      if (ADDRESS_HINT.test(marker)) return info.agencyAddress || '';
+      return '';
+    });
+
+    for (let i = 0; i < 6; i += 1) {
+      const next = content.replace(LEGAL_EMPTY_ELEMENT, '');
+      if (next === content) break;
+      content = next;
     }
-    return content;
+
+    return DOMPurify.sanitize(content);
   })();
 
   return (

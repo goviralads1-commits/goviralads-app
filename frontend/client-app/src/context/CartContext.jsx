@@ -60,7 +60,8 @@ export const CartProvider = ({ children }) => {
       return [...prev, {
         id: plan.id || plan._id,
         title: plan.title,
-        price: plan.offerPrice || plan.creditCost || 0,
+        price: plan.offerPrice ?? plan.creditCost ?? 0,
+        upiPrice: plan.upiPrice ?? null,
         originalPrice: plan.originalPrice,
         icon: plan.icon,
         featureImage: plan.featureImage,
@@ -118,6 +119,10 @@ export const CartProvider = ({ children }) => {
       clearCart,
       isInCart,
       updateCartItemQuantity,
+      refreshCartPlans: (plans) => setCartItems(previous => previous.map(item => {
+        const plan = plans.find(p => (p.id || p._id) === item.id);
+        return plan ? { ...item, price: plan.offerPrice ?? plan.creditCost ?? 0, upiPrice: plan.upiPrice ?? null, title: plan.title } : item;
+      })),
       getCartItemQuantity,
     }}>
       {children}

@@ -15,6 +15,9 @@ const settingsSchema = new mongoose.Schema(
       unique: true,
       immutable: true,
     },
+    contentDraft: { type: mongoose.Schema.Types.Mixed, default: null, select: false },
+    contentPublishedAt: { type: Date, default: null },
+    contentPublishedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
     // Agency branding
     agencyName: {
       type: String,

@@ -30,6 +30,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const { FIELDS: PUBLIC_CONTENT_FIELDS, pickContent, stageContent, publishContent } = require('../src/services/contentPublicationService');
 
 const root = path.resolve(__dirname, '..');
 const readSource = (file) => fs.readFileSync(path.join(root, file), 'utf8');
@@ -129,18 +130,29 @@ function setPath(target, dottedPath, value) {
 function makeSettingsStore(initial) {
   const state = JSON.parse(JSON.stringify(initial));
   const writes = [];
-  return {
-    state,
-    writes,
-    Settings: {
-      getSettings: async () => JSON.parse(JSON.stringify(state)),
-      updateSettings: async (updates) => {
-        writes.push(JSON.parse(JSON.stringify(updates)));
-        for (const [key, value] of Object.entries(updates)) setPath(state, key, value);
-        return JSON.parse(JSON.stringify(state));
-      },
-    },
-  };
+  state.updatedAt = new Date(state.updatedAt);
+  class Settings {
+    constructor(value) { Object.assign(this, value); }
+    toObject() { return { ...this }; }
+    validateSync() { return null; }
+    static findOne() { return { select: async () => new Settings(state) }; }
+    static findOneAndUpdate(filter, update) {
+      assert.equal(+filter.updatedAt, +state.updatedAt);
+      if (filter['contentDraft.revision']) assert.equal(filter['contentDraft.revision'], state.contentDraft.revision);
+      writes.push(update);
+      Object.assign(state, update.$set, { updatedAt: new Date(+state.updatedAt + 1) });
+      const result = Promise.resolve(new Settings(state));
+      result.select = () => result;
+      return result;
+    }
+    static async getSettings() { return JSON.parse(JSON.stringify(state)); }
+    static async updateSettings(updates) {
+      writes.push(JSON.parse(JSON.stringify(updates)));
+      for (const [key, value] of Object.entries(updates)) setPath(state, key, value);
+      return JSON.parse(JSON.stringify(state));
+    }
+  }
+  return { state, writes, Settings, publish: () => publishContent(Settings, { key: 'global' }, 'identity', state.contentDraft?.revision, 'admin-1') };
 }
 
 const BASE_SETTINGS = {
@@ -195,7 +207,7 @@ function makeAdminApi({ store = makeSettingsStore(BASE_SETTINGS), caller = { _id
   const User = { findById: () => ({ populate: async () => caller }) };
   const api = evaluate(
     `${helperSource}\n${toFunction(getHandler, GET_CALL, 'getSettings', 'req, res', 'GET')}\n${toFunction(patchHandler, PATCH_CALL, 'patchSettings', 'req, res', 'PATCH')}\nmodule.exports.normalizeDownloadAppUrl = normalizeDownloadAppUrl;\nmodule.exports.serializeDownloadApp = serializeDownloadApp;\nmodule.exports.DOWNLOAD_APP_URL_MAX_LENGTH = DOWNLOAD_APP_URL_MAX_LENGTH;`,
-    { User, Settings: store.Settings }
+    { User, Settings: store.Settings, PUBLIC_CONTENT_FIELDS, pickContent, stageContent }
   );
   return { api, store, User };
 }
@@ -230,7 +242,7 @@ const adminPageGuard = evaluate(
 // Scenario 1 + 4 — admin enables Download App and saves / changes a URL
 // ===========================================================================
 
-test('PATCH /admin/settings persists an enabled Download App URL', async () => {
+test('PATCH stages Download App without publishing; reviewed revision enables it', async () => {
   const { api, store } = makeAdminApi();
   const res = mockRes();
 
@@ -241,10 +253,9 @@ test('PATCH /admin/settings persists an enabled Download App URL', async () => {
 
   assert.equal(res.statusCode, 200);
   assert.equal(res.body.success, true);
-  same(res.body.settings.downloadApp, {
-    enabled: true,
-    url: 'https://play.google.com/store/apps/details?id=com.goviralads.app',
-  }, 'the admin response must echo back exactly what was persisted');
+  same(res.body.settings.downloadApp, BASE_SETTINGS.downloadApp, 'published response stays unchanged');
+  same(store.state.downloadApp, BASE_SETTINGS.downloadApp, 'draft cannot silently publish');
+  await store.publish();
   same(store.state.downloadApp, {
     enabled: true,
     url: 'https://play.google.com/store/apps/details?id=com.goviralads.app',
@@ -261,10 +272,10 @@ test('PATCH /admin/settings trims surrounding whitespace from the URL', async ()
   );
 
   assert.equal(res.statusCode, 200);
-  assert.equal(store.state.downloadApp.url, 'https://goviralads.test/app');
+  assert.equal(store.state.contentDraft.values.downloadApp.url, 'https://goviralads.test/app');
 });
 
-test('changing the URL overwrites the previous one, so the website always serves the latest', async () => {
+test('the website serves a changed URL only after reviewed publication', async () => {
   const { api, store } = makeAdminApi();
 
   const first = mockRes();
@@ -272,6 +283,8 @@ test('changing the URL overwrites the previous one, so the website always serves
     { user: { id: 'admin-1' }, body: { downloadApp: { enabled: true, url: 'https://goviralads.test/v1' } } },
     first
   );
+  assert.equal(store.state.downloadApp.url, '');
+  await store.publish();
   assert.equal(store.state.downloadApp.url, 'https://goviralads.test/v1');
 
   const second = mockRes();
@@ -280,7 +293,9 @@ test('changing the URL overwrites the previous one, so the website always serves
     second
   );
   assert.equal(second.statusCode, 200);
-  assert.equal(store.state.downloadApp.url, 'https://goviralads.test/v2', 'the newer URL must win');
+  assert.equal(store.state.downloadApp.url, 'https://goviralads.test/v1');
+  await store.publish();
+  assert.equal(store.state.downloadApp.url, 'https://goviralads.test/v2', 'the reviewed newer URL must win');
 
   // The public endpoint must serve the newest value on the very next request.
   const publicRes = mockRes();
@@ -298,7 +313,7 @@ test('a partial payload (toggle only) cannot wipe the saved URL, and vice versa'
 
   // Toggle off without sending the URL.
   await api.patchSettings({ user: { id: 'admin-1' }, body: { downloadApp: { enabled: false } } }, mockRes());
-  same(store.state.downloadApp, { enabled: false, url: 'https://goviralads.test/app' },
+  same(store.state.contentDraft.values.downloadApp, { enabled: false, url: 'https://goviralads.test/app' },
     'disabling must not erase the configured destination');
 
   // Change only the URL without sending the toggle.
@@ -306,7 +321,7 @@ test('a partial payload (toggle only) cannot wipe the saved URL, and vice versa'
     { user: { id: 'admin-1' }, body: { downloadApp: { url: 'https://goviralads.test/app-v2' } } },
     mockRes()
   );
-  same(store.state.downloadApp, { enabled: false, url: 'https://goviralads.test/app-v2' },
+  same(store.state.contentDraft.values.downloadApp, { enabled: false, url: 'https://goviralads.test/app-v2' },
     'a URL-only write must not flip the enabled flag');
 });
 
@@ -625,7 +640,9 @@ test('social links and Download App can be saved together in one request', async
   }, res);
 
   assert.equal(res.statusCode, 200);
-  assert.equal(store.state.socialLinks.facebook, 'https://facebook.com/new');
+  assert.equal(store.state.socialLinks.facebook, BASE_SETTINGS.socialLinks.facebook);
+  assert.equal(store.state.contentDraft.values.socialLinks.facebook, 'https://facebook.com/new');
+  await store.publish();
   same(store.state.downloadApp, { enabled: true, url: 'https://goviralads.test/app' });
 });
 
@@ -653,13 +670,14 @@ test('the footer row keeps its responsive flex layout', () => {
 // Scenario 5 — disabling removes the link end to end
 // ===========================================================================
 
-test('disabling Download App removes the link from the public endpoint immediately', async () => {
+test('publishing a Download App deactivation removes the public link', async () => {
   const { api, store } = makeAdminApi();
 
   await api.patchSettings(
     { user: { id: 'admin-1' }, body: { downloadApp: { enabled: true, url: 'https://goviralads.test/app' } } },
     mockRes()
   );
+  await store.publish();
   const enabledRes = mockRes();
   await makePublicApi(store.state).agencyInfo({}, enabledRes);
   same(enabledRes.body.downloadApp, { enabled: true, url: 'https://goviralads.test/app' });
@@ -667,7 +685,8 @@ test('disabling Download App removes the link from the public endpoint immediate
   const disableRes = mockRes();
   await api.patchSettings({ user: { id: 'admin-1' }, body: { downloadApp: { enabled: false } } }, disableRes);
   assert.equal(disableRes.statusCode, 200);
-  assert.equal(disableRes.body.settings.downloadApp.enabled, false);
+  assert.equal(disableRes.body.settings.downloadApp.enabled, true);
+  await store.publish();
 
   const afterRes = mockRes();
   await makePublicApi(store.state).agencyInfo({}, afterRes);

@@ -2,6 +2,8 @@ import React, { useState, useEffect, createContext, useContext, Suspense } from 
 import { BrowserRouter as Router, Routes, Route, Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { isAuthenticated, getUserRole } from './services/authService';
 import { CartProvider } from './context/CartContext';
+import { OrderNotificationsProvider } from './context/OrderNotificationsContext';
+import OrderNotificationPopup from './components/OrderNotificationPopup';
 // Critical startup components stay eager (no lazy) so login/auth shell loads instantly
 import ErrorBoundary from './components/ErrorBoundary';
 import LoginForm from './components/LoginForm';
@@ -9,6 +11,7 @@ import Header from './components/Header';
 import CookieConsent from './components/CookieConsent';
 // Pages are code-split: each route chunk loads only when navigated to
 const Dashboard = React.lazy(() => import('./pages/Dashboard'));
+const Home = React.lazy(() => import('./pages/Home'));
 const Wallet = React.lazy(() => import('./pages/Wallet'));
 const Tasks = React.lazy(() => import('./pages/Tasks'));
 const Plans = React.lazy(() => import('./pages/Plans'));
@@ -45,6 +48,28 @@ const RouteLoadingFallback = () => (
   </div>
 );
 
+// Shown when a signed-in session holds a role this app cannot serve (e.g. an
+// ADMIN token opened in the Client App). Deliberately eager: it must render
+// even if every lazy chunk fails, and it never leaks which role was rejected.
+const Unauthorized = () => (
+  <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: '#f8fafc', fontFamily: "'Inter', -apple-system, BlinkMacSystemFont, sans-serif", padding: '20px' }}>
+    <div style={{ maxWidth: '420px', width: '100%', background: '#fff', border: '1px solid #e2e8f0', borderRadius: '16px', padding: '28px', textAlign: 'center' }}>
+      <div style={{ width: '52px', height: '52px', borderRadius: '14px', background: 'linear-gradient(135deg, #6366f1, #4f46e5)', display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto 16px' }}>
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#fff" strokeWidth="2.2" strokeLinecap="round"><circle cx="7" cy="17" r="2.2" fill="#fff" stroke="none" /><path d="M7 11.5a5.5 5.5 0 0 1 5.5 5.5" /><path d="M7 6.5a10.5 10.5 0 0 1 10.5 10.5" /></svg>
+      </div>
+      <h1 style={{ fontSize: '18px', fontWeight: 800, color: '#0f172a', margin: '0 0 8px 0' }}>This area is for client accounts</h1>
+      <p style={{ fontSize: '13.5px', lineHeight: 1.6, color: '#64748b', margin: '0 0 20px 0' }}>
+        You are signed in, but this session is not a Go Viral Ads client account.
+        Sign in with your client credentials, or open the admin panel at admin.goviralads.com.
+      </p>
+      <div style={{ display: 'flex', gap: '10px', justifyContent: 'center' }}>
+        <a href="/login" style={{ padding: '10px 18px', borderRadius: '10px', background: 'linear-gradient(135deg, #6366f1, #4f46e5)', color: '#fff', fontSize: '13px', fontWeight: 700, textDecoration: 'none' }}>Switch account</a>
+        <a href="/plans" style={{ padding: '10px 18px', borderRadius: '10px', border: '1px solid #e2e8f0', color: '#64748b', fontSize: '13px', fontWeight: 600, textDecoration: 'none' }}>Browse plans</a>
+      </div>
+    </div>
+  </div>
+);
+
 // Auth Context for managing auth state
 const AuthContext = createContext({
   isReady: false,
@@ -68,9 +93,7 @@ const AuthProvider = ({ children }) => {
         const token = localStorage.getItem('token');
         const loggedIn = !!token;
         const role = getUserRole();
-        
-        console.log('[Auth] Initializing auth state:', { hasToken: loggedIn, role });
-        
+
         setAuthState({
           isReady: true,
           isLoggedIn: loggedIn,
@@ -94,15 +117,16 @@ const AuthProvider = ({ children }) => {
     // Also listen for storage changes (when another tab logs in/out)
     const handleStorageChange = (e) => {
       if (e.key === 'token' || e.key === 'user') {
-        console.log('[Auth] Storage changed, reinitializing');
         initAuth();
       }
     };
     
     window.addEventListener('storage', handleStorageChange);
+    window.addEventListener('gva-auth-changed', initAuth);
     return () => {
       clearTimeout(safety);
       window.removeEventListener('storage', handleStorageChange);
+      window.removeEventListener('gva-auth-changed', initAuth);
     };
   }, []);
 
@@ -120,7 +144,6 @@ const ProtectedRoute = ({ children, allowedRoles }) => {
 
   // Show loading while auth is initializing
   if (!isReady) {
-    console.log('[ProtectedRoute] Waiting for auth initialization...');
     return (
       <div style={{ 
         minHeight: '100vh', 
@@ -160,17 +183,11 @@ const ProtectedRoute = ({ children, allowedRoles }) => {
   if (!actuallyLoggedIn) {
     // Store intended URL for redirect after login
     const intendedUrl = location.pathname + location.search;
-    console.log('[ProtectedRoute] ========== NOT LOGGED IN ==========');
-    console.log('[ProtectedRoute] Current URL:', intendedUrl);
-    console.log('[ProtectedRoute] Storing in sessionStorage as intendedUrl');
     sessionStorage.setItem('intendedUrl', intendedUrl);
-    console.log('[ProtectedRoute] Redirecting to /login');
-    console.log('[ProtectedRoute] =====================================');
     return <Navigate to="/login" replace />;
   }
 
   if (allowedRoles && !allowedRoles.includes(userRole || storedRole)) {
-    console.log('[ProtectedRoute] Role mismatch:', userRole || storedRole, 'not in', allowedRoles);
     return <Navigate to="/unauthorized" replace />;
   }
 
@@ -312,7 +329,7 @@ const NotificationPermissionPrompt = () => {
   if (!visible || !isLoggedIn) return null;
 
   return (
-    <div style={{
+    <div data-order-alert-blocker style={{
       position: 'fixed', bottom: '20px', right: '20px', zIndex: 1200,
       maxWidth: '340px', backgroundColor: '#fff', borderRadius: '16px',
       boxShadow: '0 12px 32px rgba(15, 23, 42, 0.18)', border: '1px solid #e2e8f0',
@@ -420,7 +437,7 @@ const EnableNotificationsReminder = () => {
   try { if (sessionStorage.getItem('gvaEnableReminderDismissed') === 'true') return null; } catch (e) {}
 
   return (
-    <div style={{
+    <div data-order-alert-blocker style={{
       position: 'fixed', bottom: '20px', right: '20px', zIndex: 1201,
       maxWidth: '340px', backgroundColor: '#fff', borderRadius: '16px',
       boxShadow: '0 12px 32px rgba(15, 23, 42, 0.18)', border: '1px solid #fde68a',
@@ -474,11 +491,32 @@ const EnableNotificationsReminder = () => {
   );
 };
 
+const HomeEntry = () => {
+  const { isReady, isLoggedIn, userRole } = useAuth();
+  if (!isReady) return <RouteLoadingFallback />;
+  return isLoggedIn && userRole === 'CLIENT' ? <Navigate to="/dashboard" replace /> : <Home />;
+};
+const DashboardEntry = () => {
+  const { isReady, isLoggedIn } = useAuth();
+  if (!isReady) return <RouteLoadingFallback />;
+  return isLoggedIn ? <ProtectedRoute allowedRoles={['CLIENT']}><Dashboard /></ProtectedRoute> : <Navigate to="/" replace />;
+};
+const PublicLegalFooter = () => {
+  const { pathname } = useLocation();
+  if (!['/', '/plans', '/cart', '/register', '/login', '/support'].includes(pathname) && !pathname.startsWith('/plans/')) return null;
+  return <footer style={{ padding: '24px 20px 150px', textAlign: 'center', background: '#f8fafc' }}>
+    <nav aria-label="Legal and contact" style={{ display: 'flex', justifyContent: 'center', flexWrap: 'wrap', gap: 20 }}>
+      <a href="/legal/privacy-policy">Privacy Policy</a><a href="/legal/terms-of-service">Terms</a><a href="/legal/refund-policy">Cancellation &amp; refunds</a><a href="/legal/contact-us">Contact Us</a><a href="/legal/account-deletion">Delete account</a>
+    </nav>
+  </footer>;
+};
+
 // App shell — renders Router immediately so public routes (login) are never blocked
 const AppShell = () => {
   return (
     <CartProvider>
       <Router>
+        <OrderNotificationsProvider>
         <NotificationClickHandler />
         <PushNotificationManager />
         <div className="App">
@@ -488,9 +526,10 @@ const AppShell = () => {
             <Route path="/login" element={<LoginForm />} />
             <Route path="/register" element={<Register />} />
             <Route path="/legal/:slug" element={<LegalPage />} />
+            <Route path="/unauthorized" element={<Unauthorized />} />
             
             {/* Public Browsing Routes (no auth required) */}
-            <Route path="/dashboard" element={<Dashboard />} />
+            <Route path="/dashboard" element={<DashboardEntry />} />
             <Route path="/plans" element={<Plans />} />
             <Route path="/plans/:planId" element={<PlanDetail />} />
             <Route path="/tasks" element={<Tasks />} />
@@ -549,14 +588,17 @@ const AppShell = () => {
             </ProtectedRoute>
           } />
           
-          <Route path="/" element={<Navigate to="/dashboard" replace />} />
+          <Route path="/" element={<HomeEntry />} />
             <Route path="*" element={<NotFound />} />
           </Routes>
           </Suspense>
+          <PublicLegalFooter />
+          <OrderNotificationPopup />
           <CookieConsent />
           <NotificationPermissionPrompt />
           <EnableNotificationsReminder />
         </div>
+        </OrderNotificationsProvider>
       </Router>
     </CartProvider>
   );

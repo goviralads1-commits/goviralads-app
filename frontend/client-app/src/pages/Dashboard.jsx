@@ -4,6 +4,7 @@ import api from '../services/api';
 import Header from '../components/Header';
 import WorkflowTimeline from '../components/WorkflowTimeline';
 import PendingPaymentReminder from '../components/PendingPaymentReminder';
+import { useOrderNotifications } from '../context/OrderNotificationsContext';
 import { getCurrentUser, isAuthenticated } from '../services/authService';
 import { readCache, cachedFetch } from '../services/smartCache';
 
@@ -63,8 +64,9 @@ const Dashboard = () => {
   const [commissionData, setCommissionData] = useState({ overallTotal: 0, overallTaskCount: 0, logs: [] });
   const [walletData, setWalletData] = useState(null);
   const [walletError, setWalletError] = useState(false); // distinguishes a FAILED wallet fetch from a genuine zero balance
-  const [orders, setOrders] = useState([]);
-  const [ordersError, setOrdersError] = useState(false); // failed orders fetch must never render as fake zeros
+  const { orders, error: orderLoadError, ready: ordersReady, identity: orderIdentity,
+    refreshOrders, pausePopups } = useOrderNotifications();
+  const ordersError = Boolean(orderIdentity && (!ordersReady || orderLoadError));
   const [dashStats, setDashStats] = useState(null);
   const [dashStatsError, setDashStatsError] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -74,13 +76,18 @@ const Dashboard = () => {
   const [responseValue, setResponseValue] = useState('');
   const [toast, setToast] = useState(null);
 
+  useEffect(() => {
+    pausePopups('office-notice', Boolean(selectedNotice || noticeLoading || attentionNotices.length));
+    return () => pausePopups('office-notice', false);
+  }, [selectedNotice, noticeLoading, attentionNotices.length, pausePopups]);
+
   // Assemble the dashboard payload from the existing endpoints. Guest vs signed-in
   // branching and per-section ok/error tracking are preserved EXACTLY as before;
   // the result is a plain, JSON-serializable object so it can be cached.
   const buildDashboardPayload = async () => {
     const signedIn = isAuthenticated();
     const guestEmpty = (value) => Promise.resolve({ data: value });
-    const [configRes, noticesRes, tasksRes, commRes, walletRes, ordersRes, dashRes] = await Promise.all([
+    const [configRes, noticesRes, tasksRes, commRes, walletRes, dashRes] = await Promise.all([
       api.get(signedIn ? '/client/office-config' : '/public/office-config').catch(() => ({ data: { config: null, featuredPlans: [] } })),
       signedIn
         ? api.get('/client/notices', { params: { includeAttention: true } }).catch(() => ({ data: { notices: [] } }))
@@ -96,10 +103,7 @@ const Dashboard = () => {
       signedIn
         ? api.get('/client/wallet?limit=1').then((res) => ({ ok: true, data: res.data })).catch(() => ({ ok: false }))
         : Promise.resolve({ ok: false }),
-      // Client-owned analytics (existing endpoints, auth-scoped by req.user.id on the server).
-      signedIn
-        ? api.get('/client/orders').then((res) => ({ ok: true, data: res.data })).catch(() => ({ ok: false }))
-        : Promise.resolve({ ok: true, data: { orders: [] } }),
+      // Orders are owned by the app-level source; never duplicate its request.
       signedIn
         ? api.get('/client/dashboard').then((res) => ({ ok: true, data: res.data })).catch(() => ({ ok: false }))
         : Promise.resolve({ ok: true, data: null })
@@ -116,7 +120,6 @@ const Dashboard = () => {
         logs: (commRes.data?.logs || []).slice(0, 5)
       },
       wallet: walletRes.ok ? { ok: true, data: walletRes.data || null } : { ok: false },
-      orders: ordersRes.ok ? { ok: true, list: ordersRes.data?.orders || [] } : { ok: false },
       dashStats: dashRes.ok ? { ok: true, data: dashRes.data || null } : { ok: false },
     };
   };
@@ -133,8 +136,6 @@ const Dashboard = () => {
     setCommissionData(p.commissionData || { overallTotal: 0, overallTaskCount: 0, logs: [] });
     if (p.wallet?.ok) { setWalletData(p.wallet.data || null); setWalletError(false); }
     else { setWalletData(null); setWalletError(true); }
-    if (p.orders?.ok) { setOrders(p.orders.list || []); setOrdersError(false); }
-    else { setOrders([]); setOrdersError(true); }
     if (p.dashStats?.ok) { setDashStats(p.dashStats.data || null); setDashStatsError(false); }
     else { setDashStats(null); setDashStatsError(true); }
   };
@@ -207,28 +208,13 @@ const Dashboard = () => {
   // Retry ONLY the analytics endpoints (orders + dashboard summary) — user-triggered;
   // never re-fetches banners/notices/plans/tasks.
   const retryAnalytics = async () => {
-    const [ordersRes, dashRes] = await Promise.all([
-      api.get('/client/orders').then((res) => ({ ok: true, data: res.data })).catch(() => ({ ok: false })),
+    const [, dashRes] = await Promise.all([
+      refreshOrders({ force: true }).catch(() => {}),
       api.get('/client/dashboard').then((res) => ({ ok: true, data: res.data })).catch(() => ({ ok: false }))
     ]);
-    if (ordersRes.ok) { setOrders(ordersRes.data?.orders || []); setOrdersError(false); }
-    else { setOrders([]); setOrdersError(true); }
     if (dashRes.ok) { setDashStats(dashRes.data || null); setDashStatsError(false); }
     else { setDashStats(null); setDashStatsError(true); }
   };
-
-  // Refresh ONLY the order list. The Pending Payment reminder uses it to drop a
-  // row as soon as Admin verifies or rejects it — no other endpoint is re-hit.
-  const refreshOrders = useCallback(async () => {
-    if (!isAuthenticated()) return;
-    try {
-      const res = await api.get('/client/orders');
-      setOrders(res.data?.orders || []);
-      setOrdersError(false);
-    } catch {
-      // Keep the last known list: a failed refresh must never look like "no orders".
-    }
-  }, []);
 
   const handleViewNotice = useCallback(async (notice) => {
     const request = ++noticeRequest.current;
@@ -431,7 +417,8 @@ const Dashboard = () => {
                 <p style={{ fontSize: '13px', fontWeight: '600', color: '#b91c1c', margin: 0 }}>Couldn't load your credits</p>
               ) : (
                 <p style={{ fontSize: '18px', fontWeight: '800', color: '#0f172a', margin: 0, letterSpacing: '-0.3px', lineHeight: 1.2 }}>
-                  {walletData ? (walletData.balance ?? ((walletData.walletCredits || 0) + (walletData.subscriptionCredits || 0))).toLocaleString() : '…'} <span style={{ fontSize: '11px', fontWeight: '600', color: '#64748b' }}>credits</span>
+                  {/* Authoritative computed pools; the legacy balance mirror is never shown. */}
+                  {walletData ? (walletData.totalCredits ?? ((walletData.walletCredits || 0) + (walletData.subscriptionCredits || 0))).toLocaleString() : '…'} <span style={{ fontSize: '11px', fontWeight: '600', color: '#64748b' }}>credits</span>
                 </p>
               )}
               {!walletError && walletData && (walletData.subscriptionCredits > 0 || walletData.walletCredits > 0) && (
@@ -459,11 +446,9 @@ const Dashboard = () => {
           )}
         </div>
 
-        {/* PENDING PAYMENT — compact, non-blocking reminder for unpaid UPI plan
-            orders. Derived from the same /client/orders payload above; it never
-            opens a popup and never creates an order or payment request. */}
+        {/* Office and the global popup share database-backed per-order dismissals. */}
         {isAuthenticated() && (
-          <PendingPaymentReminder orders={orders} onOrdersChanged={refreshOrders} />
+          <PendingPaymentReminder />
         )}
 
         {/* COMMISSION GENERATED — the existing Earnings strip, repositioned to its place in the

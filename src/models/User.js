@@ -137,6 +137,11 @@ const userSchema = new mongoose.Schema(
     isDeleted: { type: Boolean, default: false },
     deletedAt: { type: Date, default: null },
     originalIdentifier: { type: String },  // Store original identifier for deleted users to allow email re-use,
+    // Marks the dedicated Google Play reviewer account created by
+    // src/models/seedDemoClient.js. Purely informational: it is never used to
+    // grant or deny access, and it lets the demo seeder find its own account
+    // even if the identifier is changed later.
+    isDemoAccount: { type: Boolean, default: false },
   },
   {
     timestamps: true,

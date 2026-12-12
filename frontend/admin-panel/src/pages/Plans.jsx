@@ -261,7 +261,7 @@ const Plans = () => {
       const response = await api.post('/admin/tasks/assign', payload);
       
       if (response.data.mode === 'PLAN') {
-        setToast({ type: 'success', message: 'Plan created!' });
+        setToast({ type: 'success', message: 'Inactive plan created. Open it to review and publish.' });
         setTimeout(() => setToast(null), 3000);
         setShowCreatePanel(false);
         resetForm();
@@ -278,7 +278,7 @@ const Plans = () => {
   const handleToggleStatus = async (planId, currentStatus) => {
     try {
       await api.patch(`/admin/tasks/${planId}`, { isActivePlan: !currentStatus });
-      setToast({ type: 'success', message: currentStatus ? 'Plan hidden' : 'Plan published' });
+      setToast({ type: 'success', message: 'Visibility change saved as draft. Open the plan to review and publish.' });
       setTimeout(() => setToast(null), 3000);
       fetchData();
     } catch (err) {

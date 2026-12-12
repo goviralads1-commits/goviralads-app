@@ -29,8 +29,10 @@ const Profile = () => {
   const [newTicket, setNewTicket] = useState({ subject: '', category: 'GENERAL', priority: 'NORMAL', message: '' });
   const [ticketReply, setTicketReply] = useState('');
   const [submitting, setSubmitting] = useState(false);
-  // Wallet state for real-time data
-  const [walletData, setWalletData] = useState({ balance: null, transactions: [] });
+  // Wallet state for real-time data. totalCredits is the authoritative value
+  // computed from walletCredits + active subscriptionCredits; the legacy
+  // balance mirror is deliberately not carried into the UI.
+  const [walletData, setWalletData] = useState({ totalCredits: null, transactions: [] });
   const [walletLoading, setWalletLoading] = useState(false);
   // Activity fetch flag
   const [activityFetched, setActivityFetched] = useState(false);
@@ -46,9 +48,21 @@ const Profile = () => {
   // so clients with notifications already ON are never nagged.
   const location = useLocation();
   const [enablePushPrompt, setEnablePushPrompt] = useState(false);
+  // Account deletion state (Google Play account-deletion requirement).
+  // The flow is: open modal -> load a server-side preview of exactly what will be
+  // erased/retained -> require an acknowledgement checkbox, the current password
+  // and a typed confirmation phrase -> DELETE /client/account -> sign out locally.
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [deletePreview, setDeletePreview] = useState(null);
+  const [deletePreviewError, setDeletePreviewError] = useState('');
+  const [deleteLoading, setDeleteLoading] = useState(false);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState('');
+  const [deletePassword, setDeletePassword] = useState('');
+  const [deletePhrase, setDeletePhrase] = useState('');
+  const [deleteAck, setDeleteAck] = useState(false);
 
   useEffect(() => {
-    console.log('[SETTINGS TAB] Component mounted');
     fetchProfile();
     // Check push notification status
     setPushEnabled(isPushEnabled());
@@ -73,10 +87,11 @@ const Profile = () => {
 
   const fetchProfile = async () => {
     try {
-      console.log('[PROFILE] Fetching profile...');
       setLoading(true);
+      // Never log res.data: the profile response carries name, email, phone,
+      // company, billing address and GSTIN, and the console is readable from
+      // logcat inside the Android WebView wrapper.
       const res = await api.get('/client/profile');
-      console.log('[PROFILE] Response:', res.data);
       setProfile(res.data.profile);
       setStats(res.data.stats);
       setFormData({
@@ -91,9 +106,8 @@ const Profile = () => {
       });
       // Set billing data
       setBillingData(res.data.billing || {});
-      console.log('[PROFILE] Profile loaded successfully');
     } catch (err) {
-      console.error('[PROFILE] FAILED:', err);
+      console.error('[PROFILE] Failed to load profile:', err.message);
       // Silent fail - show empty state
     } finally {
       setLoading(false);
@@ -118,7 +132,9 @@ const Profile = () => {
       setWalletLoading(true);
       const res = await api.get('/client/wallet');
       setWalletData({ 
-        balance: res.data.balance, 
+        totalCredits: res.data.totalCredits,
+        walletCredits: res.data.walletCredits,
+        subscriptionCredits: res.data.subscriptionCredits,
         transactions: res.data.transactions || [] 
       });
     } catch (err) {
@@ -208,6 +224,63 @@ const Profile = () => {
   const handleLogout = () => {
     logout();
     navigate('/login');
+  };
+
+  // ---- Account deletion ----------------------------------------------------
+  // The confirmation phrase is enforced by the backend too; keeping a copy here
+  // only drives the button's disabled state and the on-screen hint.
+  const DELETION_PHRASE = 'DELETE MY ACCOUNT';
+
+  const openDeleteAccount = async () => {
+    setDeleteOpen(true);
+    setDeleteError('');
+    setDeletePreviewError('');
+    setDeletePassword('');
+    setDeletePhrase('');
+    setDeleteAck(false);
+    if (deletePreview) return;
+    setDeleteLoading(true);
+    try {
+      const res = await api.get('/client/account/deletion-preview');
+      setDeletePreview(res.data?.preview || null);
+    } catch (err) {
+      setDeletePreviewError(err.response?.data?.error || 'Could not load the deletion summary');
+    } finally {
+      setDeleteLoading(false);
+    }
+  };
+
+  const closeDeleteAccount = () => {
+    if (deleteBusy) return; // never abandon an in-flight irreversible request
+    setDeleteOpen(false);
+    setDeleteError('');
+    setDeletePassword('');
+    setDeletePhrase('');
+    setDeleteAck(false);
+  };
+
+  const handleDeleteAccount = async () => {
+    if (deleteBusy) return;
+    if (!deleteAck) return setDeleteError('Please confirm you understand deletion is permanent.');
+    if (!deletePassword) return setDeleteError('Your current password is required.');
+    if (deletePhrase !== DELETION_PHRASE) {
+      return setDeleteError(`Type ${DELETION_PHRASE} exactly to continue.`);
+    }
+    setDeleteError('');
+    setDeleteBusy(true);
+    try {
+      await api.delete('/client/account', {
+        data: { confirmPhrase: deletePhrase, currentPassword: deletePassword },
+      });
+      // The account no longer exists server-side, so every stored credential is dead.
+      localStorage.removeItem('token');
+      localStorage.removeItem('user');
+      localStorage.removeItem('permissions');
+      window.location.href = '/login?deleted=1';
+    } catch (err) {
+      setDeleteBusy(false);
+      setDeleteError(err.response?.data?.error || 'Account deletion failed. Please try again.');
+    }
   };
 
   const handleSaveProfile = async () => {
@@ -588,7 +661,7 @@ const Profile = () => {
                 <div style={{ width: '150px', height: '40px', backgroundColor: 'rgba(255,255,255,0.2)', borderRadius: '8px', animation: 'pulse 1.5s infinite' }} />
               ) : (
                 <h2 style={{ fontSize: '36px', fontWeight: '800', margin: '0 0 20px 0' }}>
-                  {(walletData.balance ?? stats?.walletBalance ?? 0).toLocaleString()} <span style={{ fontSize: '18px', fontWeight: '500' }}>credits</span>
+                  {(walletData.totalCredits ?? ((walletData.walletCredits || 0) + (walletData.subscriptionCredits || 0))).toLocaleString()} <span style={{ fontSize: '18px', fontWeight: '500' }}>credits</span>
                 </h2>
               )}
               <button onClick={() => navigate('/wallet')} style={{ padding: '12px 24px', borderRadius: '12px', border: 'none', backgroundColor: 'rgba(255,255,255,0.2)', color: '#fff', fontWeight: '600', fontSize: '14px', cursor: 'pointer', backdropFilter: 'blur(10px)' }}>
@@ -1088,6 +1161,22 @@ const Profile = () => {
               </svg>
               Sign Out
             </button>
+
+            {/* Delete Account — Google Play requires an in-app account deletion path.
+                Deliberately placed below Sign Out and styled as a destructive action. */}
+            <div style={{ marginTop: '16px', backgroundColor: '#fff', borderRadius: '20px', padding: '22px', border: '1px solid #fecaca' }}>
+              <h3 style={{ fontSize: '15px', fontWeight: '700', color: '#991b1b', margin: '0 0 6px 0' }}>Delete Account</h3>
+              <p style={{ fontSize: '12.5px', color: '#64748b', margin: '0 0 14px 0', lineHeight: 1.55 }}>
+                Permanently removes account access and the listed nonfinancial records. Protected financial
+                and audit records remain and may contain identifying information. Review the deletion summary before confirming.
+              </p>
+              <button
+                onClick={openDeleteAccount}
+                style={{ padding: '11px 20px', borderRadius: '12px', border: '2px solid #dc2626', backgroundColor: '#fff', color: '#dc2626', fontWeight: '700', fontSize: '13.5px', cursor: 'pointer' }}
+              >
+                Delete My Account
+              </button>
+            </div>
           </div>
         )}
 
@@ -1095,6 +1184,135 @@ const Profile = () => {
           Client Portal v1.0.0
         </p>
       </div>
+
+      {/* Account Deletion Confirmation Modal */}
+      {deleteOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-account-title"
+          onClick={closeDeleteAccount}
+          style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(15,23,42,0.6)', zIndex: 1200, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px' }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{ backgroundColor: '#fff', borderRadius: '20px', width: '100%', maxWidth: '520px', maxHeight: '88vh', overflowY: 'auto', padding: '24px', boxShadow: '0 20px 50px rgba(0,0,0,0.25)' }}
+          >
+            <h2 id="delete-account-title" style={{ fontSize: '18px', fontWeight: '800', color: '#991b1b', margin: '0 0 6px 0' }}>
+              Delete your account
+            </h2>
+            <p style={{ fontSize: '13px', color: '#64748b', margin: '0 0 18px 0', lineHeight: 1.55 }}>
+              This is permanent and cannot be undone. You will be signed out on every device immediately.
+            </p>
+
+            {deleteLoading && <p style={{ fontSize: '13px', color: '#64748b' }}>Loading summary...</p>}
+            {deletePreviewError && (
+              <p style={{ fontSize: '13px', color: '#dc2626', marginBottom: '12px' }}>{deletePreviewError}</p>
+            )}
+
+            {deletePreview && (
+              <div style={{ marginBottom: '18px' }}>
+                {deletePreview.remainingWalletCredits > 0 && (
+                  <div style={{ padding: '12px 14px', backgroundColor: '#fffbeb', border: '1px solid #fcd34d', borderRadius: '12px', marginBottom: '12px' }}>
+                    <p style={{ fontSize: '12.5px', fontWeight: '700', color: '#92400e', margin: 0, lineHeight: 1.5 }}>
+                      You still hold {deletePreview.remainingWalletCredits} wallet credit(s). Deleting your account
+                      permanently removes access to this balance. Request a review under the Refund Policy first if you
+                      want it considered.
+                    </p>
+                  </div>
+                )}
+
+                <p style={{ fontSize: '12.5px', fontWeight: '700', color: '#0f172a', margin: '0 0 6px 0' }}>Will be erased</p>
+                <ul style={{ margin: '0 0 14px 0', paddingLeft: '18px', fontSize: '12.5px', color: '#475569', lineHeight: 1.7 }}>
+                  <li>Your account, sign-in and every active session</li>
+                  <li>Notifications and device registrations ({deletePreview.willErase?.notifications || 0} / {deletePreview.willErase?.deviceTokens || 0})</li>
+                  <li>Support tickets ({deletePreview.willErase?.tickets || 0})</li>
+                  <li>Team assignments ({deletePreview.willErase?.assignments || 0})</li>
+                  <li>Reminder history ({deletePreview.willErase?.reminderLogs || 0})</li>
+                </ul>
+
+                <p style={{ fontSize: '12.5px', fontWeight: '700', color: '#0f172a', margin: '0 0 6px 0' }}>
+                  Protected financial and audit records retained
+                </p>
+                <ul style={{ margin: 0, paddingLeft: '18px', fontSize: '12.5px', color: '#475569', lineHeight: 1.7 }}>
+                  {(deletePreview.retentionRules || []).map((rule) => (
+                    <li key={rule.record}>
+                      <strong>{rule.record}</strong> &mdash; {rule.reason}
+                    </li>
+                  ))}
+                </ul>
+                <p style={{ fontSize: '12px', color: '#94a3b8', margin: '10px 0 0 0', lineHeight: 1.5 }}>
+                  Purchase requests, subscription history, tasks and invoice billing snapshots remain unchanged and
+                  may contain identifying information. This does not erase external media or backups. Retention
+                  duration and legal holds require review; complete data erasure is not promised.
+                </p>
+              </div>
+            )}
+
+            <label style={{ display: 'flex', gap: '10px', alignItems: 'flex-start', padding: '12px 14px', backgroundColor: '#fef2f2', borderRadius: '12px', marginBottom: '14px', cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={deleteAck}
+                onChange={(e) => setDeleteAck(e.target.checked)}
+                style={{ marginTop: '2px', width: '16px', height: '16px' }}
+              />
+              <span style={{ fontSize: '12.5px', color: '#991b1b', fontWeight: '600', lineHeight: 1.5 }}>
+                I understand that my account access and the nonfinancial records listed above will be deleted,
+                protected financial and audit records will remain, and access to any remaining balance will end.
+                Account deletion cannot be reversed.
+              </span>
+            </label>
+
+            <div style={{ marginBottom: '12px' }}>
+              <label style={{ display: 'block', fontSize: '12.5px', fontWeight: '600', color: '#64748b', marginBottom: '6px' }}>
+                Current password
+              </label>
+              <input
+                type="password"
+                autoComplete="current-password"
+                value={deletePassword}
+                onChange={(e) => setDeletePassword(e.target.value)}
+                style={{ width: '100%', padding: '12px 14px', borderRadius: '12px', border: '1px solid #e2e8f0', fontSize: '14px', outline: 'none', boxSizing: 'border-box' }}
+              />
+            </div>
+
+            <div style={{ marginBottom: '14px' }}>
+              <label style={{ display: 'block', fontSize: '12.5px', fontWeight: '600', color: '#64748b', marginBottom: '6px' }}>
+                Type <code style={{ backgroundColor: '#f1f5f9', padding: '2px 6px', borderRadius: '6px' }}>{DELETION_PHRASE}</code> to confirm
+              </label>
+              <input
+                type="text"
+                autoComplete="off"
+                value={deletePhrase}
+                onChange={(e) => setDeletePhrase(e.target.value)}
+                placeholder={DELETION_PHRASE}
+                style={{ width: '100%', padding: '12px 14px', borderRadius: '12px', border: deletePhrase && deletePhrase !== DELETION_PHRASE ? '1px solid #f59e0b' : '1px solid #e2e8f0', fontSize: '14px', outline: 'none', boxSizing: 'border-box' }}
+              />
+            </div>
+
+            {deleteError && (
+              <p style={{ fontSize: '12.5px', color: '#dc2626', fontWeight: '600', margin: '0 0 12px 0' }}>{deleteError}</p>
+            )}
+
+            <div style={{ display: 'flex', gap: '10px', justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+              <button
+                onClick={closeDeleteAccount}
+                disabled={deleteBusy}
+                style={{ padding: '12px 20px', borderRadius: '12px', border: '1px solid #e2e8f0', backgroundColor: '#fff', color: '#475569', fontWeight: '600', fontSize: '13.5px', cursor: deleteBusy ? 'not-allowed' : 'pointer', opacity: deleteBusy ? 0.6 : 1 }}
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleDeleteAccount}
+                disabled={deleteBusy || !deleteAck || !deletePassword || deletePhrase !== DELETION_PHRASE}
+                style={{ padding: '12px 20px', borderRadius: '12px', border: 'none', backgroundColor: '#dc2626', color: '#fff', fontWeight: '700', fontSize: '13.5px', cursor: deleteBusy ? 'wait' : 'pointer', opacity: (deleteBusy || !deleteAck || !deletePassword || deletePhrase !== DELETION_PHRASE) ? 0.5 : 1 }}
+              >
+                {deleteBusy ? 'Deleting...' : 'Permanently Delete'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Toast Notification */}
       {toast && (

@@ -1,161 +1,24 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import api from '../services/api';
-import UpiRechargePanel from './UpiRechargePanel';
+import { useOrderNotifications } from '../context/OrderNotificationsContext';
 import {
   describeOrderPlans,
   formatPendingAmount,
+  canPayOrder,
   selectPendingUpiPlanOrders,
   selectRecentUpiOutcomes,
 } from '../utils/pendingPlanPayments';
 
-// Only Admin decisions are remembered locally, and only so a resolved
-// confirmation does not repeat. Nothing here can hide an unresolved payment:
-// the pending card is always derived from the server's order list.
-const OUTCOME_ACK_KEY = 'gva::office::paymentOutcomes::v1';
-
-const readOutcomeAcks = () => {
-  try {
-    const parsed = JSON.parse(localStorage.getItem(OUTCOME_ACK_KEY) || '{}');
-    return parsed && typeof parsed === 'object' ? parsed : {};
-  } catch {
-    return {};
-  }
-};
-
-const writeOutcomeAck = (orderId) => {
-  try {
-    const next = { ...readOutcomeAcks(), [orderId]: true };
-    const entries = Object.entries(next).slice(-50);
-    localStorage.setItem(OUTCOME_ACK_KEY, JSON.stringify(Object.fromEntries(entries)));
-  } catch {
-    // Storage unavailable: the confirmation simply shows again next visit.
-  }
-};
-
-// The payment attempt already exists for these orders, so the panel never needs
-// to record another one. Kept as a guard in case a future render path asks.
-const noopPay = () => false;
-
-const PendingPaymentReminder = ({ orders, onOrdersChanged }) => {
+// Office is a presentation of the SAME server-backed state as the global popup.
+// It does not own a fetch, an acknowledgment cache or a second payment modal.
+const PendingPaymentReminder = () => {
   const navigate = useNavigate();
+  const { orders, ready, dismiss, busyId, openingId: loadingOrderId, notice, openPaymentWindow } = useOrderNotifications();
   const pending = useMemo(() => selectPendingUpiPlanOrders(orders), [orders]);
-  const [acks, setAcks] = useState(() => readOutcomeAcks());
-  // Collapsing is deliberately in-memory only, so the reminder comes back
-  // expanded on the next Office visit instead of being dismissed forever.
+  const outcomes = useMemo(() => selectRecentUpiOutcomes(orders), [orders]);
   const [collapsed, setCollapsed] = useState(false);
-  const [windowData, setWindowData] = useState(null);
-  const [loadingOrderId, setLoadingOrderId] = useState('');
-  const [notice, setNotice] = useState('');
-  const [claimBusy, setClaimBusy] = useState(false);
-  const lastRefreshRef = useRef(0);
 
-  const outcomes = useMemo(
-    () => selectRecentUpiOutcomes(orders).filter((order) => !acks[order.id]),
-    [orders, acks]
-  );
-
-  // Admin decisions happen elsewhere, so an unresolved reminder re-checks the
-  // existing order list once when the tab becomes visible again. No polling and
-  // no extra request while nothing is pending.
-  useEffect(() => {
-    if (pending.length === 0) return undefined;
-    const handleVisibility = () => {
-      if (document.visibilityState !== 'visible') return;
-      const now = Date.now();
-      if (now - lastRefreshRef.current < 10000) return;
-      lastRefreshRef.current = now;
-      onOrdersChanged?.();
-    };
-    document.addEventListener('visibilitychange', handleVisibility);
-    return () => document.removeEventListener('visibilitychange', handleVisibility);
-  }, [pending.length, onOrdersChanged]);
-
-  const closeWindow = useCallback(() => {
-    setWindowData(null);
-    setNotice('');
-    setClaimBusy(false);
-  }, []);
-
-  useEffect(() => {
-    if (!windowData) return undefined;
-    const handleKey = (event) => {
-      if (event.key === 'Escape') closeWindow();
-    };
-    window.addEventListener('keydown', handleKey);
-    return () => window.removeEventListener('keydown', handleKey);
-  }, [windowData, closeWindow]);
-
-  // If Admin decides while this panel is open, close it instead of leaving a
-  // stale payment screen behind. The resolved confirmation then takes over.
-  useEffect(() => {
-    if (!windowData) return;
-    const current = (Array.isArray(orders) ? orders : []).find((order) => order.id === windowData.order.id);
-    if (current && (current.paymentStatus !== 'PENDING' || current.orderStatus !== 'PENDING_APPROVAL')) {
-      closeWindow();
-    }
-  }, [orders, windowData, closeWindow]);
-
-  const openPaymentWindow = async (order) => {
-    if (loadingOrderId) return;
-    setNotice('');
-    setLoadingOrderId(order.id);
-    try {
-      const response = await api.get(`/client/orders/${order.id}/payment-window`);
-      if (!response.data?.intent?.upiUri) throw new Error('Payment window unavailable');
-      setWindowData(response.data);
-    } catch (err) {
-      setNotice(err.response?.data?.error || 'This payment could not be reopened. Please check your Orders page.');
-      // The order may have just been approved or rejected: one re-read drops the
-      // stale row instead of leaving a dead "Complete Payment" action.
-      onOrdersChanged?.();
-    } finally {
-      setLoadingOrderId('');
-    }
-  };
-
-  const claimPaid = async () => {
-    if (!windowData || claimBusy) return false;
-    setClaimBusy(true);
-    try {
-      const response = await api.post(`/client/orders/${windowData.order.id}/payment-claim`);
-      const freshOrder = response.data?.order;
-      // Admin may have decided at the same moment: never show a stale payment
-      // screen for an order that is no longer awaiting payment.
-      if (freshOrder && (freshOrder.paymentStatus !== 'PENDING' || freshOrder.status !== 'PENDING_APPROVAL')) {
-        setWindowData(null);
-        await onOrdersChanged?.();
-        return true;
-      }
-      if (freshOrder) {
-        setWindowData((prev) => (prev ? { ...prev, order: { ...prev.order, ...freshOrder } } : prev));
-      }
-      await onOrdersChanged?.();
-      return true;
-    } catch (err) {
-      onOrdersChanged?.();
-      if (err.response?.status === 409) {
-        // The order was just approved or rejected, so the claim no longer applies.
-        setWindowData(null);
-        return true;
-      }
-      throw new Error(err.response?.data?.error || 'Could not save your confirmation. Please try again.');
-    } finally {
-      setClaimBusy(false);
-    }
-  };
-
-  const handleDone = () => {
-    closeWindow();
-    onOrdersChanged?.();
-  };
-
-  const acknowledgeOutcome = (order) => {
-    writeOutcomeAck(order.id);
-    setAcks((prev) => ({ ...prev, [order.id]: true }));
-  };
-
-  if (pending.length === 0 && outcomes.length === 0) return null;
+  if (!ready || (pending.length === 0 && outcomes.length === 0)) return null;
 
   const collapsedTotal = pending.reduce((sum, order) => sum + Number(order.totalAmount || 0), 0);
 
@@ -188,12 +51,13 @@ const PendingPaymentReminder = ({ orders, onOrdersChanged }) => {
               <p style={{ fontSize: '11.5px', color: approved ? '#15803d' : '#b91c1c', margin: 0, lineHeight: 1.5 }}>
                 {approved
                   ? 'Admin verified your payment and your order is approved.'
-                  : `Payment was not completed for this order.${order.rejectionReason ? ` Reason: ${order.rejectionReason}` : ''}`}
+                  : `This order was rejected.${order.rejectionReason ? ` Reason: ${order.rejectionReason}` : ''}`}
               </p>
             </div>
             <button
               type="button"
-              onClick={() => acknowledgeOutcome(order)}
+              onClick={() => dismiss(order.id)}
+              disabled={Boolean(busyId)}
               style={{
                 flexShrink: 0, padding: '6px 10px', borderRadius: '8px', fontSize: '11.5px',
                 fontWeight: '700', cursor: 'pointer', whiteSpace: 'nowrap',
@@ -201,7 +65,7 @@ const PendingPaymentReminder = ({ orders, onOrdersChanged }) => {
                 background: '#fff', color: approved ? '#166534' : '#991b1b'
               }}
             >
-              Dismiss
+              {busyId === order.id ? 'Saving…' : 'Dismiss'}
             </button>
           </div>
         );
@@ -295,7 +159,7 @@ const PendingPaymentReminder = ({ orders, onOrdersChanged }) => {
                   color: order.paymentClaimed ? '#4338ca' : '#b45309'
                 }}>
                   {order.paymentClaimed
-                    ? 'Payment Received – Awaiting Verification'
+                    ? 'Payment Reported – Awaiting Verification'
                     : 'Payment In Progress · Awaiting Verification'}
                 </span>
                 <div style={{ flex: 1 }} />
@@ -313,7 +177,7 @@ const PendingPaymentReminder = ({ orders, onOrdersChanged }) => {
                 <button
                   type="button"
                   onClick={() => openPaymentWindow(order)}
-                  disabled={loadingOrderId === order.id}
+                  disabled={Boolean(loadingOrderId) || Boolean(busyId)}
                   style={{
                     padding: '7px 12px', borderRadius: '9px', border: '1px solid #c7d2fe',
                     background: '#eef2ff', color: '#3730a3', fontSize: '11.5px', fontWeight: '700',
@@ -322,7 +186,11 @@ const PendingPaymentReminder = ({ orders, onOrdersChanged }) => {
                 >
                   {loadingOrderId === order.id
                     ? 'Opening…'
-                    : (order.paymentClaimed ? 'View details' : 'Complete Payment')}
+                    : (canPayOrder(order) ? 'Pay Now' : 'View details')}
+                </button>
+                <button type="button" onClick={() => dismiss(order.id)} disabled={Boolean(busyId)}
+                  style={{ padding: '7px 10px', borderRadius: '9px', border: '1px solid #e2e8f0', background: '#fff', color: '#64748b', fontSize: '11.5px', cursor: 'pointer' }}>
+                  {busyId === order.id ? 'Saving…' : 'Dismiss'}
                 </button>
               </div>
             </div>
@@ -333,67 +201,11 @@ const PendingPaymentReminder = ({ orders, onOrdersChanged }) => {
             open the payment and choose “I’ve paid” — no second payment is needed.
           </p>
 
-          {notice && (
-            <p style={{ fontSize: '12px', color: '#dc2626', margin: '8px 0 0 0' }}>{notice}</p>
-          )}
+
         </div>
       ))}
 
-      {windowData && (
-        <div
-          role="presentation"
-          onClick={closeWindow}
-          style={{
-            position: 'fixed', inset: 0, backgroundColor: 'rgba(15,23,42,0.55)',
-            display: 'flex', alignItems: 'center', justifyContent: 'center',
-            padding: '16px', zIndex: 1200
-          }}
-        >
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label={windowData.order.paymentClaimed ? 'Payment details' : 'Complete payment'}
-            onClick={(event) => event.stopPropagation()}
-            style={{
-              backgroundColor: '#fff', borderRadius: '18px', width: '100%', maxWidth: '430px',
-              maxHeight: '90vh', overflowY: 'auto', padding: '18px',
-              boxShadow: '0 24px 60px rgba(15,23,42,0.28)'
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', marginBottom: '10px' }}>
-              <h3 style={{ fontSize: '15px', fontWeight: '800', color: '#0f172a', margin: 0 }}>
-                {windowData.order.paymentClaimed ? 'Payment Details' : 'Complete Payment'}
-              </h3>
-              <button
-                type="button"
-                onClick={closeWindow}
-                aria-label="Close"
-                style={{
-                  width: '28px', height: '28px', borderRadius: '8px', border: '1px solid #e2e8f0',
-                  background: '#f8fafc', color: '#64748b', fontSize: '16px', lineHeight: 1,
-                  cursor: 'pointer', flexShrink: 0
-                }}
-              >
-                {'\u00d7'}
-              </button>
-            </div>
-
-            <UpiRechargePanel
-              purpose="PLAN_PURCHASE"
-              intent={windowData.intent}
-              paidRequest={windowData.order}
-              submitting={false}
-              error={notice}
-              initialMethod="UPI"
-              onPay={noopPay}
-              onBack={closeWindow}
-              onDone={handleDone}
-              onPaymentClaimed={claimPaid}
-              paymentClaimed={Boolean(windowData.order.paymentClaimed)}
-            />
-          </div>
-        </div>
-      )}
+      {notice && <p role="alert" style={{ fontSize: '12px', color: '#dc2626', margin: '8px 0 0' }}>{notice}</p>}
     </div>
   );
 };

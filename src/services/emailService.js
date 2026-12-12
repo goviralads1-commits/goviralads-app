@@ -19,6 +19,14 @@ const isValidEmail = (email) => {
   return EMAIL_REGEX.test(email.trim());
 };
 
+// Registration details are customer-supplied, so they are escaped before being
+// placed into HTML templates. Subjects are flattened to one line so a value can
+// never inject additional mail headers.
+const escapeHtmlText = (value) => String(value == null ? '' : value)
+  .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  .replace(/"/g, '&quot;').replace(/'/g, '&#x27;');
+const singleLine = (value) => String(value == null ? '' : value).replace(/[\r\n]+/g, ' ').trim();
+
 // Check if email is configured
 const isEmailConfigured = () => {
   const configured = !!process.env.RESEND_API_KEY;
@@ -158,10 +166,10 @@ const templates = {
           <div style="padding: 32px;">
             <p style="color: #1e293b; font-size: 16px; margin: 0 0 16px;">Hi ${data.name || 'there'},</p>
             <p style="color: #475569; font-size: 14px; line-height: 1.6; margin: 0 0 24px;">
-              Your account has been created successfully. You can now access all features and start managing your tasks.
+              Your account has been created and is awaiting administrator approval. We will email you as soon as you can sign in.
             </p>
             <a href="${data.loginUrl || '#'}" style="display: inline-block; padding: 14px 32px; background: #6366f1; color: #fff; text-decoration: none; border-radius: 12px; font-weight: 600; font-size: 14px;">
-              Login to Your Account
+              Go to Login
             </a>
           </div>
           <div style="padding: 16px 32px; background: #f8fafc; text-align: center;">
@@ -377,6 +385,105 @@ const templates = {
       </body>
       </html>
     `
+  }),
+
+  // New client registration awaiting manual approval (sent to the main admin).
+  // No account access exists yet: this is a request for review, not a welcome.
+  registrationPendingAdmin: (data) => ({
+    subject: `Action required: new client registration – ${singleLine(data.customerName) || singleLine(data.customerEmail) || 'client'}`,
+    html: `
+      <!DOCTYPE html>
+      <html>
+      <head><meta charset="utf-8"><meta name="viewport" content="width=device-width"></head>
+      <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f8fafc; padding: 20px;">
+        <div style="max-width: 520px; margin: 0 auto; background: #fff; border-radius: 16px; overflow: hidden; box-shadow: 0 4px 20px rgba(0,0,0,0.08);">
+          <div style="background: linear-gradient(135deg, #f59e0b 0%, #d97706 100%); padding: 28px 32px; text-align: center;">
+            <h1 style="color: #fff; margin: 0; font-size: 22px;">New Registration – Approval Required</h1>
+          </div>
+          <div style="padding: 28px 32px;">
+            <p style="color: #1e293b; font-size: 15px; line-height: 1.6; margin: 0 0 20px;">
+              A new client registered on ${escapeHtmlText(data.appName || 'Go Viral Ads')} and is waiting for review. No access has been enabled.
+            </p>
+            <table style="width: 100%; border-collapse: collapse; background: #f8fafc; border-radius: 12px;">
+              <tr><td style="padding: 12px 16px; color: #64748b; font-size: 13px;">Name</td><td style="padding: 12px 16px; color: #0f172a; font-size: 14px; font-weight: 600;">${escapeHtmlText(data.customerName) || '—'}</td></tr>
+              <tr><td style="padding: 12px 16px; color: #64748b; font-size: 13px;">Email</td><td style="padding: 12px 16px; color: #0f172a; font-size: 14px; font-weight: 600;">${escapeHtmlText(data.customerEmail)}</td></tr>
+              <tr><td style="padding: 12px 16px; color: #64748b; font-size: 13px;">Phone</td><td style="padding: 12px 16px; color: #0f172a; font-size: 14px;">${escapeHtmlText(data.customerPhone) || 'Not provided'}</td></tr>
+              <tr><td style="padding: 12px 16px; color: #64748b; font-size: 13px;">Company</td><td style="padding: 12px 16px; color: #0f172a; font-size: 14px;">${escapeHtmlText(data.customerCompany) || 'Not provided'}</td></tr>
+              <tr><td style="padding: 12px 16px; color: #64748b; font-size: 13px;">Registered</td><td style="padding: 12px 16px; color: #0f172a; font-size: 14px;">${escapeHtmlText(data.registeredAt) || '—'}</td></tr>
+            </table>
+            <p style="color: #92400e; background: #fffbeb; border: 1px solid #fde68a; border-radius: 12px; padding: 14px 16px; font-size: 13px; line-height: 1.6; margin: 20px 0;">
+              The account stays <strong>PENDING_APPROVAL</strong> and the customer cannot sign in until you approve it from Admin → Pending Clients.
+            </p>
+            <a href="${data.adminUrl || '#'}" style="display: inline-block; padding: 14px 32px; background: #d97706; color: #fff; text-decoration: none; border-radius: 12px; font-weight: 600; font-size: 14px;">
+              Review in Admin Panel
+            </a>
+          </div>
+        </div>
+      </body>
+      </html>
+    `
+  }),
+
+  // Registration approved: access is now enabled.
+  accountApproved: (data) => ({
+    subject: 'Your Go Viral Ads account is active',
+    html: `
+      <!DOCTYPE html>
+      <html>
+      <head><meta charset="utf-8"><meta name="viewport" content="width=device-width"></head>
+      <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f8fafc; padding: 20px;">
+        <div style="max-width: 520px; margin: 0 auto; background: #fff; border-radius: 16px; overflow: hidden; box-shadow: 0 4px 20px rgba(0,0,0,0.08);">
+          <div style="background: linear-gradient(135deg, #22c55e 0%, #16a34a 100%); padding: 28px 32px; text-align: center;">
+            <h1 style="color: #fff; margin: 0; font-size: 22px;">Account Approved</h1>
+          </div>
+          <div style="padding: 28px 32px;">
+            <p style="color: #1e293b; font-size: 15px; line-height: 1.6; margin: 0 0 16px;">Hi ${escapeHtmlText(data.customerName) || 'there'},</p>
+            <p style="color: #475569; font-size: 14px; line-height: 1.7; margin: 0 0 20px;">
+              Your registration has been reviewed and approved. Your account is now active and you can sign in to browse plans and place an order.
+            </p>
+            <div style="background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 12px; padding: 14px 16px; margin: 0 0 20px;">
+              <p style="color: #15803d; font-size: 14px; margin: 0;"><strong>Sign-in email:</strong> ${escapeHtmlText(data.customerEmail)}</p>
+            </div>
+            <a href="${data.loginUrl || '#'}" style="display: inline-block; padding: 14px 32px; background: #16a34a; color: #fff; text-decoration: none; border-radius: 12px; font-weight: 600; font-size: 14px;">
+              Sign In
+            </a>
+            <p style="color: #64748b; font-size: 12px; line-height: 1.6; margin: 20px 0 0;">
+              Work on an order starts only after that order is approved. Plan results are estimates, not guarantees.
+            </p>
+          </div>
+        </div>
+      </body>
+      </html>
+    `
+  }),
+
+  // Registration rejected. Deliberately generic: no internal review notes, no
+  // admin identity and no reason beyond the decision itself.
+  accountRejected: (data) => ({
+    subject: 'Update on your Go Viral Ads registration',
+    html: `
+      <!DOCTYPE html>
+      <html>
+      <head><meta charset="utf-8"><meta name="viewport" content="width=device-width"></head>
+      <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f8fafc; padding: 20px;">
+        <div style="max-width: 520px; margin: 0 auto; background: #fff; border-radius: 16px; overflow: hidden; box-shadow: 0 4px 20px rgba(0,0,0,0.08);">
+          <div style="background: linear-gradient(135deg, #475569 0%, #334155 100%); padding: 28px 32px; text-align: center;">
+            <h1 style="color: #fff; margin: 0; font-size: 22px;">Registration Update</h1>
+          </div>
+          <div style="padding: 28px 32px;">
+            <p style="color: #1e293b; font-size: 15px; line-height: 1.6; margin: 0 0 16px;">Hi ${escapeHtmlText(data.customerName) || 'there'},</p>
+            <p style="color: #475569; font-size: 14px; line-height: 1.7; margin: 0 0 20px;">
+              We reviewed your registration and are unable to approve it at this time, so account access has not been enabled and no sign-in is possible.
+            </p>
+            <p style="color: #475569; font-size: 14px; line-height: 1.7; margin: 0 0 20px;">
+              If you believe this is a mistake, or you would like to provide additional details, contact us at
+              <a href="mailto:${escapeHtmlText(data.supportEmail)}" style="color: #4f46e5;">${escapeHtmlText(data.supportEmail)}</a>.
+            </p>
+          </div>
+        </div>
+      </body>
+      </html>
+    `
   })
 };
 
@@ -434,6 +541,30 @@ const buildSubscriptionReminder = (to, notifData) => {
   });
 };
 
+// Account emails are sent AFTER the account operation has already committed.
+// A provider outage or a slow API must never fail registration or an approval
+// decision, so every outcome is logged and nothing is rethrown. The recipient
+// address itself is not logged here: it is customer PII.
+const notifyAccount = async (label, to, send) => {
+  try {
+    if (!isValidEmail(to)) {
+      console.warn(`[ACCOUNT EMAIL] ${label} skipped: no valid recipient address`);
+      return { success: false, reason: 'invalid_recipient_email' };
+    }
+    const result = await send();
+    if (result && result.success) {
+      console.log(`[ACCOUNT EMAIL] ${label} accepted by provider (message ${result.messageId || 'n/a'})`);
+    } else {
+      console.warn(`[ACCOUNT EMAIL] ${label} NOT delivered: ${(result && (result.reason || result.error)) || 'unknown'}`);
+    }
+    return result || { success: false, reason: 'unknown' };
+  } catch (err) {
+    // Never propagate: the account change is already persisted.
+    console.error(`[ACCOUNT EMAIL] ${label} failed: ${err.message}`);
+    return { success: false, error: err.message };
+  }
+};
+
 const emailService = {
   buildTaskReminder: (to, data) => freezeEmail({ to, ...templates.taskReminder(data) }),
   buildSubscriptionReminder,
@@ -489,7 +620,27 @@ const emailService = {
     const template = templates.overdueAlert(data);
     return sendEmail({ to, ...template });
   },
-  
+
+  // Registration lifecycle emails. Each helper returns the provider result and
+  // accepts an idempotencyKey so a retried approval cannot send twice.
+  sendRegistrationPendingAdmin: async (to, data, options = {}) => {
+    console.log('[EMAIL] sendRegistrationPendingAdmin called');
+    return sendEmail({ to, ...templates.registrationPendingAdmin(data) }, options);
+  },
+
+  sendAccountApproved: async (to, data, options = {}) => {
+    console.log('[EMAIL] sendAccountApproved called');
+    return sendEmail({ to, ...templates.accountApproved(data) }, options);
+  },
+
+  sendAccountRejected: async (to, data, options = {}) => {
+    console.log('[EMAIL] sendAccountRejected called');
+    return sendEmail({ to, ...templates.accountRejected(data) }, options);
+  },
+
+  // Wrapper that guarantees an email problem can never surface to the caller.
+  notifyAccount,
+
   // Generic send
   send: sendEmail
 };

@@ -102,6 +102,10 @@ async function reverseCommissionForTask(taskId, reason) {
 
 router.use(authenticateJWT);
 router.use(requireAdmin);
+const { FIELDS: PUBLIC_CONTENT_FIELDS, pickContent, validateContent, stageContent } = require('../services/contentPublicationService');
+const { publicCommerce } = require('../utils/planCommerce');
+router.use(require('./adminPublication').router);
+router.use(require('./adminOrderFinance'));
 
 router.get('/wallets', async (req, res) => {
   try {
@@ -393,8 +397,8 @@ router.get('/recharge-requests', async (req, res) => {
     return res.status(200).json({
       requests: requests.map((r) => ({
         id: r._id.toString(),
-        clientId: r.clientId._id.toString(),
-        clientIdentifier: r.clientId.identifier,
+        clientId: (r.clientId?._id || r.populated?.('clientId'))?.toString() || null,
+        clientIdentifier: r.clientId?.identifier || 'Deleted or unavailable account',
         clientName: r.clientId?.profile?.name || r.clientId?.identifier || '',
         amount: r.amount,
         paymentReference: r.paymentReference,
@@ -697,8 +701,8 @@ router.get('/subscription-requests', async (req, res) => {
     return res.status(200).json({
       requests: requests.map((r) => ({
         id: r._id.toString(),
-        clientId: r.clientId?._id?.toString() || null,
-        clientIdentifier: r.clientId?.identifier || 'Unknown',
+        clientId: (r.clientId?._id || r.populated?.('clientId'))?.toString() || null,
+        clientIdentifier: r.clientId?.identifier || 'Deleted or unavailable account',
         planId: r.planId?.toString() || null,
         planName: r.planName,
         planPrice: r.planPrice,
@@ -846,7 +850,13 @@ router.post('/subscription-requests/:id/approve', async (req, res) => {
           referenceId: updatedRequest._id,
         }], { session });
         transaction = transaction[0];
-        await creditLots.issuePurchase({ walletId: wallet._id, request: updatedRequest, ledger: transaction, sourceModel: 'SubscriptionRequest', session });
+        const issuedLot = await creditLots.issuePurchase({ walletId: wallet._id, request: updatedRequest, ledger: transaction, sourceModel: 'SubscriptionRequest', session });
+        // A request that declares its credit pool must produce acquisition evidence.
+        // issuePurchase returns null when it cannot reconcile the purchase snapshot.
+        // Legacy requests without a pool snapshot keep their original grant-only behavior.
+        if (updatedRequest.creditPool && issuedLot === null) {
+          throw new Error('Credit acquisition lot was not created for a pool-tagged purchase');
+        }
         invoice = await billingService.createInvoiceForSubscription(updatedRequest, transaction, adminId, session);
         if (!invoice) throw new Error('Required subscription invoice was not created');
       });
@@ -886,7 +896,7 @@ router.post('/subscription-requests/:id/approve', async (req, res) => {
     // which prevents the reminder job from matching old dates. This is supplementary cleanup.
     try {
       const { ReminderLog, REMINDER_STATUS } = require('../models/ReminderLog');
-      const cancelled = await ReminderLog.updateMany(
+      const cancelled = updatedRequest.creditPool === 'WALLET' ? { modifiedCount: 0 } : await ReminderLog.updateMany(
         { recipientId: updatedRequest.clientId, status: REMINDER_STATUS.SENT },
         { $set: { status: REMINDER_STATUS.CANCELLED } }
       );
@@ -903,8 +913,8 @@ router.post('/subscription-requests/:id/approve', async (req, res) => {
       await createNotification({
         recipientId: updatedRequest.clientId,
         type: 'SUBSCRIPTION_REQUEST_APPROVED',
-        title: 'Subscription Approved',
-        message: `Your subscription request for ${updatedRequest.planName} has been approved. ${transaction.credits} credits added!`,
+        title: updatedRequest.creditPool === 'WALLET' ? 'Wallet Pack Approved' : 'Subscription Approved',
+        message: `Your request for ${updatedRequest.planName} has been approved. ${transaction.credits} ${updatedRequest.creditPool === 'WALLET' ? 'non-expiring wallet' : 'subscription'} credits added!`,
         relatedEntity: { entityType: 'SUBSCRIPTION_REQUEST', entityId: updatedRequest._id },
         notifyByEmail: true,
         notifyByPush: true,
@@ -922,7 +932,9 @@ router.post('/subscription-requests/:id/approve', async (req, res) => {
       status: updatedRequest.status,
       walletBalance: (Number(updatedWallet.walletCredits) || 0) + (Number(updatedWallet.subscriptionCredits) || 0),
       subscriptionCredits: updatedWallet.subscriptionCredits,
-      expiresAt: updatedWallet.subscriptionExpiresAt,
+      walletCredits: updatedWallet.walletCredits,
+      creditPool: updatedRequest.creditPool || 'SUBSCRIPTION',
+      expiresAt: updatedRequest.creditPool === 'WALLET' ? null : updatedWallet.subscriptionExpiresAt,
       transactionId: transaction._id.toString(),
       invoiceId: invoice?._id?.toString() || null,
       invoiceNumber: invoice?.invoiceNumber || null,
@@ -1378,6 +1390,7 @@ router.get('/tasks/:taskId', async (req, res) => {
         clientId: task.clientId ? task.clientId._id.toString() : null,
         clientIdentifier: task.clientId ? task.clientId.identifier : 'Marketplace',
         title: task.title,
+        ...publicCommerce(task),
         description: task.description,
         creditCost: task.creditCost,
         creditsUsed: task.creditsUsed || 0,
@@ -1671,7 +1684,7 @@ router.patch('/tasks/:taskId', async (req, res) => {
 
     // Safety: block financial/assignment field edits on completed tasks
     if (task.status === 'COMPLETED') {
-      const blockedFields = ['assignedUsers', 'assignedTo', 'commissionValue', 'commissionType', 'defaultCommissionRoles', 'costBreakdown'];
+      const blockedFields = ['assignedUsers', 'assignedTo', 'commissionValue', 'commissionType', 'commissionBaseAmount', 'defaultCommissionRoles', 'costBreakdown'];
       const attempted = blockedFields.filter(f => updates[f] !== undefined);
       if (attempted.length > 0) {
         return res.status(400).json({ error: `Cannot modify ${attempted.join(', ')} on completed tasks.` });
@@ -1830,12 +1843,18 @@ router.patch('/tasks/:taskId', async (req, res) => {
 
             if (validAssignedUsers.length > 0) {
               // CASE 1: Multi-assignment commission split
-              const taskValue = task.creditsUsed || task.creditCost || 0;
-              const costs = task.costBreakdown || { expenses: 0, tax: 0, other: 0 };
-              const totalCosts = (Number(costs.expenses) || 0) + (Number(costs.tax) || 0) + (Number(costs.other) || 0);
-              const netValue = Math.max(0, taskValue - totalCosts);
+              // Use commissionBaseAmount (₹) if set, otherwise fall back to credit-based value
+              let netValue;
+              if (task.commissionBaseAmount && task.commissionBaseAmount > 0) {
+                netValue = task.commissionBaseAmount;
+              } else {
+                const taskValue = task.creditsUsed || task.creditCost || 0;
+                const costs = task.costBreakdown || { expenses: 0, tax: 0, other: 0 };
+                const totalCosts = (Number(costs.expenses) || 0) + (Number(costs.tax) || 0) + (Number(costs.other) || 0);
+                netValue = Math.max(0, taskValue - totalCosts);
+              }
               let totalDistributed = 0;
-
+            
               for (const member of validAssignedUsers) {
                 const memberAmount = Math.round((member.percentage / 100) * netValue);
                 totalDistributed += memberAmount;
@@ -1848,25 +1867,26 @@ router.patch('/tasks/:taskId', async (req, res) => {
                     commissionType: 'percentage',
                     commissionValue: member.percentage,
                   });
-                  console.log(`[COMMISSION-SPLIT] Auto: User ${member.userId} earned \u20b9${memberAmount} (${member.percentage}%)`);
+                  console.log(`[COMMISSION-SPLIT] Auto: User ${member.userId} earned ₹${memberAmount} (${member.percentage}%)`);
                 } catch (logErr) {
                   console.error(`[COMMISSION-SPLIT] Failed to create log:`, logErr.message);
                 }
               }
-
+            
               task.commissionEarned = totalDistributed;
               task.companyEarning = Math.max(0, netValue - totalDistributed);
-              console.log(`[COMMISSION-SPLIT] Auto: Company earning \u20b9${task.companyEarning}, Total distributed \u20b9${totalDistributed}`);
-
+              console.log(`[COMMISSION-SPLIT] Auto: Company earning ₹${task.companyEarning}, Total distributed ₹${totalDistributed}`);
+            
             } else if (task.commissionValue > 0 && task.assignedTo) {
               // CASE 2: Fallback — existing single-assign logic
-              const taskValue = task.creditsUsed || task.creditCost || 0;
+              // Use commissionBaseAmount (₹) if set, otherwise fall back to credit-based value
+              const taskValue = (task.commissionBaseAmount && task.commissionBaseAmount > 0) ? task.commissionBaseAmount : (task.creditsUsed || task.creditCost || 0);
               if (task.commissionType === 'percentage') {
                 task.commissionEarned = Math.round((taskValue * task.commissionValue) / 100);
               } else {
                 task.commissionEarned = task.commissionValue;
               }
-              console.log(`[COMMISSION] Auto-completion earned: \u20b9${task.commissionEarned}`);
+              console.log(`[COMMISSION] Auto-completion earned: ₹${task.commissionEarned}`);
               try {
                 await createCommissionWithLedger({
                   userId: task.assignedTo,
@@ -2028,8 +2048,8 @@ router.post('/tasks/:taskId/message', async (req, res) => {
     }
 
     // Validate attachments (max 5)
-    // - legacy strings: image URLs ΓÇö behavior unchanged
-    // - objects: R2 chat media metadata ΓÇö fully server-validated
+    // - legacy strings: image URLs — behavior unchanged
+    // - objects: R2 chat media metadata — fully server-validated
     if (attachments && attachments.length > 0) {
       if (attachments.length > 5) {
         return res.status(400).json({ error: 'Maximum 5 attachments allowed' });
@@ -2044,7 +2064,7 @@ router.post('/tasks/:taskId/message', async (req, res) => {
           // CHAT MEDIA (Phase 1): validate shape/kind/MIME/size/key format,
           // confirm the key belongs to this task, HEAD the R2 object and
           // verify ContentLength === declared size. Store ONLY the
-          // server-built metadata ΓÇö never the client object as-is.
+          // server-built metadata — never the client object as-is.
           try {
             attachments[i] = await mediaStorage.validateStoredAttachment(taskId, att);
           } catch (mediaErr) {
@@ -2141,12 +2161,12 @@ router.post('/tasks/:taskId/message', async (req, res) => {
 });
 
 // =======================================================================
-// CHAT MEDIA (Phase 1) ΓÇö R2 direct-upload foundation (admin)
+// CHAT MEDIA (Phase 1) — R2 direct-upload foundation (admin)
 // Media bytes NEVER pass through this server: browsers PUT directly to
 // R2 using the short-lived presigned URLs issued below.
 // =======================================================================
 
-// POST /admin/tasks/:taskId/media/upload-url ΓÇö issue a presigned PUT URL
+// POST /admin/tasks/:taskId/media/upload-url — issue a presigned PUT URL
 router.post('/tasks/:taskId/media/upload-url', async (req, res) => {
   try {
     if (!mediaStorage.isEnabled()) {
@@ -2170,7 +2190,7 @@ router.post('/tasks/:taskId/media/upload-url', async (req, res) => {
   }
 });
 
-// GET /admin/tasks/:taskId/media-url?key=... ΓÇö short-lived presigned GET.
+// GET /admin/tasks/:taskId/media-url?key=... — short-lived presigned GET.
 // Only keys already stored in this task's message attachments are allowed.
 router.get('/tasks/:taskId/media-url', async (req, res) => {
   try {
@@ -2449,10 +2469,16 @@ router.patch('/tasks/:taskId/status', async (req, res) => {
       if (validAssignedUsers.length > 0) {
         // CASE 1: Multi-assignment commission split
         console.log(`[COMMISSION-SPLIT] Calculating split for task ${taskId}`);
-        const taskValue = task.creditsUsed || task.creditCost || 0;
-        const costs = task.costBreakdown || { expenses: 0, tax: 0, other: 0 };
-        const totalCosts = (Number(costs.expenses) || 0) + (Number(costs.tax) || 0) + (Number(costs.other) || 0);
-        const netValue = Math.max(0, taskValue - totalCosts);
+        // Use commissionBaseAmount (₹) if set, otherwise fall back to credit-based value
+        let netValue;
+        if (task.commissionBaseAmount && task.commissionBaseAmount > 0) {
+          netValue = task.commissionBaseAmount;
+        } else {
+          const taskValue = task.creditsUsed || task.creditCost || 0;
+          const costs = task.costBreakdown || { expenses: 0, tax: 0, other: 0 };
+          const totalCosts = (Number(costs.expenses) || 0) + (Number(costs.tax) || 0) + (Number(costs.other) || 0);
+          netValue = Math.max(0, taskValue - totalCosts);
+        }
         let totalDistributed = 0;
 
         for (const member of validAssignedUsers) {
@@ -2481,7 +2507,8 @@ router.patch('/tasks/:taskId/status', async (req, res) => {
       } else if (task.commissionValue > 0 && task.assignedTo) {
         // CASE 2: Fallback — existing single-assign logic
         console.log(`[COMMISSION] Calculating commission for task ${taskId}`);
-        const taskValue = task.creditsUsed || task.creditCost || 0;
+        // Use commissionBaseAmount (₹) if set, otherwise fall back to credit-based value
+        const taskValue = (task.commissionBaseAmount && task.commissionBaseAmount > 0) ? task.commissionBaseAmount : (task.creditsUsed || task.creditCost || 0);
         if (task.commissionType === 'percentage') {
           task.commissionEarned = Math.round((taskValue * task.commissionValue) / 100);
         } else {
@@ -2733,7 +2760,7 @@ router.post('/tasks/assign', async (req, res) => {
         showQuantityToClient: showQuantityToClient !== undefined ? showQuantityToClient : true,
         showCreditsToClient: showCreditsToClient !== undefined ? showCreditsToClient : true,
         isListedInPlans: true,
-        isActivePlan: isActivePlan !== undefined ? isActivePlan : true,
+        isActivePlan: false,
         targetClients: (Array.isArray(targetClients) && targetClients.length > 0) ? targetClients : null,
         featureImage: featureImage || undefined,
         planMedia: planMedia || undefined,
@@ -4005,26 +4032,46 @@ router.delete('/task-templates/:id', async (req, res) => {
 
 router.get('/reports/overview', async (req, res) => {
   try {
-    // Get counts directly for reliability
-    const totalClients = await User.countDocuments({ role: ROLES.CLIENT, isDeleted: { $ne: true } }).exec();
-    const activeTasks = await Task.countDocuments({ status: { $in: ['ACTIVE', 'IN_PROGRESS'] }, isListedInPlans: { $ne: true } }).exec();
-    const pendingRecharges = await RechargeRequest.countDocuments({ status: 'PENDING' }).exec();
-    // Use dual-pool calculation instead of legacy balance
     const nowForCredits = new Date();
-    const allWallets = await Wallet.find({}).exec();
-    const totalCredits = allWallets.reduce((sum, w) => {
-      const subNotExpired = w.subscriptionExpiresAt && new Date(w.subscriptionExpiresAt) > nowForCredits;
-      return sum + (w.walletCredits || 0) + (subNotExpired ? (w.subscriptionCredits || 0) : 0);
-    }, 0);
-    
-    // Additional meaningful stats
-    const pendingApprovals = await Task.countDocuments({ status: 'PENDING_APPROVAL', isListedInPlans: { $ne: true } }).exec();
-    const totalNotices = await Notice.countDocuments({ isActive: true }).exec();
-    const unreadResponses = await Notice.aggregate([
-      { $match: { isActive: true, responseRequired: true } },
-      { $project: { responsesCount: { $size: { $ifNull: ['$responses', []] } } } },
-      { $group: { _id: null, total: { $sum: '$responsesCount' } } }
+
+    // Run all count queries + wallet aggregation in parallel
+    const [
+      totalClients, activeTasks, pendingRecharges,
+      walletCreditsAgg,
+      pendingApprovals, totalNotices, unreadResponses
+    ] = await Promise.all([
+      User.countDocuments({ role: ROLES.CLIENT, isDeleted: { $ne: true } }).exec(),
+      Task.countDocuments({ status: { $in: ['ACTIVE', 'IN_PROGRESS'] }, isListedInPlans: { $ne: true } }).exec(),
+      RechargeRequest.countDocuments({ status: 'PENDING' }).exec(),
+      // Aggregation replaces Wallet.find({}) + JS reduce — no full collection transfer
+      Wallet.aggregate([
+        {
+          $project: {
+            walletCredits: { $ifNull: ['$walletCredits', 0] },
+            subCredits: {
+              $cond: [
+                { $and: [
+                  { $ne: ['$subscriptionExpiresAt', null] },
+                  { $gt: ['$subscriptionExpiresAt', nowForCredits] }
+                ]},
+                { $ifNull: ['$subscriptionCredits', 0] },
+                0
+              ]
+            }
+          }
+        },
+        { $group: { _id: null, total: { $sum: { $add: ['$walletCredits', '$subCredits'] } } } }
+      ]),
+      Task.countDocuments({ status: 'PENDING_APPROVAL', isListedInPlans: { $ne: true } }).exec(),
+      Notice.countDocuments({ isActive: true }).exec(),
+      Notice.aggregate([
+        { $match: { isActive: true, responseRequired: true } },
+        { $project: { responsesCount: { $size: { $ifNull: ['$responses', []] } } } },
+        { $group: { _id: null, total: { $sum: '$responsesCount' } } }
+      ])
     ]);
+
+    const totalCredits = walletCreditsAgg[0]?.total || 0;
 
     return res.status(200).json({
       totalClients,
@@ -4078,22 +4125,30 @@ router.get('/reports/tasks', async (req, res) => {
 
 router.get('/reports/clients', async (req, res) => {
   try {
+    // Wallets and their ledger survive account deletion, so the client user may no
+    // longer exist. Resolve identifiers separately instead of populating, which
+    // would null the reference and break this report for every retained wallet.
     const wallets = await Wallet.find()
-      .populate('clientId', 'identifier')
       .sort({ balance: -1 })
       .exec();
+    const walletClientIds = wallets.map((wallet) => wallet.clientId).filter(Boolean);
+    const clientUsers = walletClientIds.length
+      ? await User.find({ _id: { $in: walletClientIds } }, 'identifier').lean().exec()
+      : [];
+    const identifierByClientId = new Map(clientUsers.map((user) => [String(user._id), user.identifier]));
 
     const clientSummaries = await Promise.all(
       wallets.map(async (wallet) => {
-        const taskCount = await Task.countDocuments({ clientId: wallet.clientId._id }).exec();
+        const clientId = wallet.clientId;
+        const taskCount = clientId ? await Task.countDocuments({ clientId }).exec() : 0;
 
-        const recentTask = await Task.findOne({ clientId: wallet.clientId._id })
-          .sort({ createdAt: -1 })
-          .exec();
+        const recentTask = clientId
+          ? await Task.findOne({ clientId }).sort({ createdAt: -1 }).exec()
+          : null;
 
         return {
-          clientId: wallet.clientId._id.toString(),
-          clientIdentifier: wallet.clientId.identifier,
+          clientId: clientId ? clientId.toString() : null,
+          clientIdentifier: (clientId && identifierByClientId.get(String(clientId))) || 'Deleted or unavailable account',
           balance: (wallet.walletCredits || 0) + (wallet.subscriptionCredits || 0),
           taskCount,
           lastActivity: recentTask ? recentTask.createdAt : wallet.updatedAt,
@@ -6965,6 +7020,7 @@ router.post('/tickets/:ticketId/reply', async (req, res) => {
           entityType: 'TICKET',
           entityId: ticket._id,
         },
+        notifyByPush: true,
       });
     } catch (err) {
       // Silent fail for notification
@@ -7029,6 +7085,7 @@ router.patch('/tickets/:ticketId/status', async (req, res) => {
             entityType: 'TICKET',
             entityId: ticket._id,
           },
+          notifyByPush: true,
         });
         console.log('[NOTIFICATION] Ticket status change notification sent to client');
       } catch (notifErr) {
@@ -7391,23 +7448,15 @@ function formatAdminPlanInquiry(inquiry) {
 router.put('/legal-pages/:slug', async (req, res) => {
   try {
     const { slug } = req.params;
-    const { title, content, isPublished, metaDescription } = req.body;
-    const adminId = req.user.id;
-    
-    const page = await LegalPage.findOne({ slug });
+    const caller = await User.findById(req.user.id).select('role customRole');
+    if (!caller || caller.role !== 'ADMIN' || caller.customRole) return res.status(403).json({ error: 'Main Admin access required.' });
+    const page = await stageContent(LegalPage, { slug }, 'legal', req.body || {}, req.user.id);
     
     if (!page) {
       return res.status(404).json({ error: 'Page not found' });
     }
     
-    if (title !== undefined) page.title = title;
-    if (content !== undefined) page.content = content;
-    if (isPublished !== undefined) page.isPublished = isPublished;
-    if (metaDescription !== undefined) page.metaDescription = metaDescription;
-    page.lastUpdated = new Date();
-    page.updatedBy = adminId;
-    
-    await page.save();
+    // Published values remain unchanged until a separately reviewed revision is published.
     
     return res.status(200).json({
       success: true,
@@ -7422,7 +7471,7 @@ router.put('/legal-pages/:slug', async (req, res) => {
       },
     });
   } catch (err) {
-    return res.status(500).json({ error: 'Failed to update legal page' });
+    return res.status(err.status || 400).json({ error: err.message || 'Failed to save legal draft' });
   }
 });
 
@@ -8015,7 +8064,7 @@ router.patch('/office-config', async (req, res) => {
       }
     });
 
-    // Public header navigation items ΓÇö validated separately (max 4, bounded sizes)
+    // Public header navigation items — validated separately (max 4, bounded sizes)
     if (updates.headerNavItems !== undefined) {
       if (!Array.isArray(updates.headerNavItems)) {
         return res.status(400).json({ error: 'headerNavItems must be an array' });
@@ -8576,7 +8625,7 @@ router.post('/credit-plans', async (req, res) => {
     }
     
     const { validityDays, visibility, visibleToUsers } = req.body || {};
-    const plan = await CreditPlan.create({
+    const planValues = {
       name: name.trim(),
       price,
       credits,
@@ -8587,8 +8636,11 @@ router.post('/credit-plans', async (req, res) => {
       validityDays: (validityDays && validityDays > 0) ? validityDays : 30,
       visibility: ['public', 'private', 'selected'].includes(visibility) ? visibility : 'public',
       visibleToUsers: Array.isArray(visibleToUsers) ? visibleToUsers : [],
-      isActive: isActive !== false
-    });
+      isActive: false
+    };
+    validateContent('creditPlan', planValues);
+    const plan = await CreditPlan.create(planValues);
+    await stageContent(CreditPlan, { _id: plan._id }, 'creditPlan', { isActive: isActive !== false }, req.user.id);
     
     console.log(`[CREDIT_PLANS] Created: ${plan.name} (${plan.type}) - ₹${plan.price}`);
     
@@ -8609,7 +8661,7 @@ router.post('/credit-plans', async (req, res) => {
     });
   } catch (err) {
     console.error('[CREDIT_PLANS] Create error:', err.message);
-    return res.status(500).json({ error: 'Failed to create credit plan' });
+    return res.status(err.status || 400).json({ error: err.message || 'Failed to create credit plan' });
   }
 });
 
@@ -8621,61 +8673,7 @@ router.patch('/credit-plans/:id', async (req, res) => {
     if (!_caller || _caller.customRole) return res.status(403).json({ error: 'Forbidden' });
 
     const { id } = req.params;
-    const { name, price, credits, bonusCredits, type, description, displayOrder, isActive, validityDays, visibility, visibleToUsers } = req.body || {};
-    
-    const plan = await CreditPlan.findById(id);
-    if (!plan) {
-      return res.status(404).json({ error: 'Credit plan not found' });
-    }
-    
-    // Update only provided fields
-    if (name !== undefined) {
-      if (typeof name !== 'string' || name.trim().length === 0) {
-        return res.status(400).json({ error: 'Plan name cannot be empty' });
-      }
-      plan.name = name.trim();
-    }
-    if (price !== undefined) {
-      if (typeof price !== 'number' || price < 1) {
-        return res.status(400).json({ error: 'Price must be a positive number' });
-      }
-      plan.price = price;
-    }
-    if (credits !== undefined) {
-      if (typeof credits !== 'number' || credits < 0) {
-        return res.status(400).json({ error: 'Credits must be a non-negative number' });
-      }
-      plan.credits = credits;
-    }
-    if (bonusCredits !== undefined) {
-      if (typeof bonusCredits !== 'number' || bonusCredits < 0) {
-        return res.status(400).json({ error: 'Bonus credits must be a non-negative number' });
-      }
-      plan.bonusCredits = bonusCredits;
-    }
-    if (type !== undefined) {
-      plan.type = type === 'PACK' ? 'PACK' : 'PLAN';
-    }
-    if (description !== undefined) {
-      plan.description = description ? description.trim() : '';
-    }
-    if (displayOrder !== undefined) {
-      plan.displayOrder = displayOrder || 0;
-    }
-    if (isActive !== undefined) {
-      plan.isActive = Boolean(isActive);
-    }
-    if (validityDays !== undefined && validityDays > 0) {
-      plan.validityDays = validityDays;
-    }
-    if (visibility !== undefined && ['public', 'private', 'selected'].includes(visibility)) {
-      plan.visibility = visibility;
-    }
-    if (visibleToUsers !== undefined) {
-      plan.visibleToUsers = Array.isArray(visibleToUsers) ? visibleToUsers : [];
-    }
-    
-    await plan.save();
+    const plan = await stageContent(CreditPlan, { _id: id }, 'creditPlan', req.body || {}, req.user.id);
     
     console.log(`[CREDIT_PLANS] Updated: ${plan.name} (${plan._id})`);
     
@@ -8696,7 +8694,7 @@ router.patch('/credit-plans/:id', async (req, res) => {
     });
   } catch (err) {
     console.error('[CREDIT_PLANS] Update error:', err.message);
-    return res.status(500).json({ error: 'Failed to update credit plan' });
+    return res.status(err.status || 400).json({ error: err.message || 'Failed to save credit plan draft' });
   }
 });
 
@@ -9046,7 +9044,18 @@ router.patch('/settings', async (req, res) => {
       }
     }
     
-    const settings = await Settings.updateSettings(updates);
+    const identity = pickContent('identity', updates);
+    if (updates['downloadApp.enabled'] !== undefined || updates['downloadApp.url'] !== undefined) {
+      const current = await Settings.findOne({ key: 'global' }).select('+contentDraft');
+      identity.downloadApp = { ...(current?.downloadApp?.toObject?.() || current?.downloadApp || {}), ...(current?.contentDraft?.values?.downloadApp || {}),
+        ...(updates['downloadApp.enabled'] !== undefined ? { enabled: updates['downloadApp.enabled'] } : {}),
+        ...(updates['downloadApp.url'] !== undefined ? { url: updates['downloadApp.url'] } : {}) };
+      delete updates['downloadApp.enabled'];
+      delete updates['downloadApp.url'];
+    }
+    for (const key of PUBLIC_CONTENT_FIELDS.identity) delete updates[key];
+    if (Object.keys(identity).length) await stageContent(Settings, { key: 'global' }, 'identity', { ...identity, _contentVersion: req.body?._contentVersion }, req.user.id);
+    const settings = Object.keys(updates).length ? await Settings.updateSettings(updates) : await Settings.getSettings();
     
     console.log(`[SETTINGS] Updated by admin ${req.user.id}`);
     
@@ -9080,7 +9089,7 @@ router.patch('/settings', async (req, res) => {
     });
   } catch (err) {
     console.error('[SETTINGS] Update error:', err.message);
-    return res.status(500).json({ error: 'Failed to update settings' });
+    return res.status(err.status || 400).json({ error: err.message || 'Failed to update settings' });
   }
 });
 
@@ -9194,8 +9203,11 @@ router.get('/analytics', async (req, res) => {
       Order.aggregate([
         { $match: { orderStatus: { $ne: 'REJECTED' }, ...createdAtFilter } },
         { $unwind: '$items' },
-        { $group: { _id: '$items.planId', serviceName: { $first: '$items.planTitle' }, totalOrders: { $sum: '$items.quantity' }, totalRevenue: { $sum: '$items.totalPrice' } }},
-        { $sort: { totalRevenue: -1 } },
+        { $group: { _id: '$items.planId', serviceName: { $first: '$items.planTitle' }, totalOrders: { $sum: '$items.quantity' },
+          upiReceived: { $sum: { $cond: [{ $and: [{ $eq: ['$paymentMethod', 'UPI'] }, { $eq: ['$paymentStatus', 'PAID'] }, { $ne: [{ $ifNull: ['$approvedAt', null] }, null] }] }, '$items.totalPrice', 0] } },
+          creditsConsumed: { $sum: { $cond: [{ $ne: ['$paymentMethod', 'UPI'] }, '$items.totalPrice', 0] } }
+        }},
+        { $sort: { totalOrders: -1 } },
         { $limit: 5 }
       ])
     ]);
@@ -9282,7 +9294,7 @@ router.get('/analytics', async (req, res) => {
       const id = c.clientId?.toString();
       return { clientId: c.clientId, identifier: c.identifier || 'Unknown', totalRecharge: c.totalRecharge, totalSpend: spendMap[id] || 0, totalCommission: commMap[id] || 0 };
     });
-    const serviceTop5 = serviceAgg.map(s => ({ planId: s._id, serviceName: s.serviceName || 'Unknown', totalOrders: s.totalOrders, totalRevenue: s.totalRevenue }));
+    const serviceTop5 = serviceAgg.map(s => ({ planId: s._id, serviceName: s.serviceName || 'Unknown', totalOrders: s.totalOrders, upiReceived: s.upiReceived, creditsConsumed: s.creditsConsumed, totalRevenue: null }));
 
     res.json({
       metrics: {
@@ -10294,6 +10306,17 @@ router.post('/pending-clients/:clientId/approve', async (req, res) => {
     client.status = 'ACTIVE';
     await client.save();
 
+    // The account is already active: the confirmation email is fire-and-forget
+    // so a provider failure can never roll back or block the decision. The
+    // idempotency key keeps a retried approval from sending a second email.
+    void emailService.notifyAccount('account-approved', client.email || client.identifier, () =>
+      emailService.sendAccountApproved(client.email || client.identifier, {
+        customerName: client.profile?.name || '',
+        customerEmail: client.identifier,
+        loginUrl: `${process.env.CLIENT_URL || 'https://goviralads.com'}/login`,
+      }, { idempotencyKey: `account-approved-${client._id}` })
+    );
+
     console.log(`[PENDING] Approved client: ${client.identifier} by admin ${req.user.id}`);
     return res.json({ success: true, message: 'Client approved successfully' });
   } catch (err) {
@@ -10322,6 +10345,15 @@ router.post('/pending-clients/:clientId/reject', async (req, res) => {
     client.deletedAt = new Date();
     client.originalIdentifier = client.identifier;
     await client.save();
+
+    // Rejection notice: fire-and-forget, and deliberately free of any internal
+    // review note, admin identity or reason beyond the decision itself.
+    void emailService.notifyAccount('account-rejected', client.email || client.identifier, () =>
+      emailService.sendAccountRejected(client.email || client.identifier, {
+        customerName: client.profile?.name || '',
+        supportEmail: process.env.SUPPORT_EMAIL || process.env.ADMIN_EMAIL || 'admin@goviralads.com',
+      }, { idempotencyKey: `account-rejected-${client._id}` })
+    );
 
     console.log(`[PENDING] Rejected client: ${client.identifier} by admin ${req.user.id}`);
     return res.json({ success: true, message: 'Client rejected successfully' });

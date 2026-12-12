@@ -2,6 +2,8 @@ const express = require('express');
 const User = require('../models/User');
 const { verifyPassword, hashPassword } = require('../services/passwordService');
 const { signAuthToken } = require('../services/jwtService');
+const { mainAdminIdentifier } = require('../config');
+const emailService = require('../services/emailService');
 
 const router = express.Router();
 
@@ -26,7 +28,11 @@ router.post('/register', async (req, res) => {
       return res.status(409).json({ error: 'An account with this email already exists' });
     }
 
-    // Create user with PENDING_APPROVAL status
+    // Business decision: self-registration stays gated. Every new client is
+    // created PENDING_APPROVAL and cannot sign in until an admin reviews the
+    // submitted details and approves the account from the Admin panel
+    // (POST /admin/pending-clients/:clientId/approve sets ACTIVE). Do not flip
+    // this to ACTIVE: login rejects PENDING_APPROVAL by design.
     const passwordHash = await hashPassword(password);
     const user = await User.create({
       identifier: cleanEmail,
@@ -42,9 +48,36 @@ router.post('/register', async (req, res) => {
 
     console.log(`[REGISTER] New client registration: ${cleanEmail} (ID: ${user._id})`);
 
+    // Tell the main admin that a registration is waiting for review. This runs
+    // AFTER the account is persisted as PENDING_APPROVAL and is fire-and-forget:
+    // a mail outage must never turn a successful registration into an error.
+    try {
+      const adminUser = await User.findOne({ identifier: mainAdminIdentifier, role: 'ADMIN' })
+        .select('identifier email')
+        .lean();
+      const adminEmail = adminUser?.email || adminUser?.identifier;
+      if (adminEmail) {
+        void emailService.notifyAccount('registration-admin', adminEmail, () =>
+          emailService.sendRegistrationPendingAdmin(adminEmail, {
+            appName: process.env.EMAIL_FROM_NAME || 'Go Viral Ads',
+            customerName: user.profile?.name || name.trim(),
+            customerEmail: cleanEmail,
+            customerPhone: user.profile?.phone || '',
+            customerCompany: user.profile?.company || '',
+            registeredAt: new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }),
+            adminUrl: `${process.env.ADMIN_URL || 'https://admin.goviralads.com'}/dashboard`,
+          }, { idempotencyKey: `admin-new-registration-${user._id}` })
+        );
+      } else {
+        console.warn('[ACCOUNT EMAIL] registration-admin skipped: main admin account not found');
+      }
+    } catch (err) {
+      console.error('[ACCOUNT EMAIL] registration-admin lookup failed:', err.message);
+    }
+
     res.status(201).json({
       success: true,
-      message: 'Registration successful. Your account is awaiting admin approval.',
+      message: 'Registration received. Your account is pending admin approval; you will be able to sign in once it is approved.',
       userId: user._id,
     });
   } catch (err) {

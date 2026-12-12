@@ -6,7 +6,7 @@
   "display": "standalone",
   "orientation": "portrait",
   "background_color": "#ffffff",
-  "theme_color": "#5B5BFF",
+  "theme_color": "#6366F1",
   "categories": ["productivity", "business", "utilities"],
   "icons": [
     {

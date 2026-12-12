@@ -1,4 +1,5 @@
 const express = require('express');
+const { creditPrice, upiPrice, publicCommerce, serviceSnapshot, clientOrderItems } = require('../utils/planCommerce');
 const mongoose = require('mongoose');
 const crypto = require('crypto');
 const Wallet = require('../models/Wallet');
@@ -40,6 +41,7 @@ const EarningsRedeemRequest = require('../models/EarningsRedeemRequest');
 const { computeCreditDelta } = require('../utils/transactionHelpers');
 const mediaStorage = require('../services/mediaStorageService');
 const { orderContentFiles } = require('../utils/orderContent');
+const { getOrderPaymentEligibility } = require('../utils/orderPaymentEligibility');
 // COMMISSION SETTLEMENT: shared completion settlement — the SAME calculation
 // and ledger writer as the admin completion paths. projectUserCommission is
 // the read-only pre-completion preview of that SAME calculation (display-only).
@@ -89,6 +91,8 @@ function serializeRechargeIntent(intent) {
     purpose,
     planId: intent.planId?.toString() || null,
     planName: intent.subscriptionSnapshot?.planName || intent.planLabel || null,
+    creditPool: intent.subscriptionSnapshot?.creditPool || null,
+    validityDays: intent.subscriptionSnapshot?.creditPool === 'WALLET' ? null : intent.subscriptionSnapshot?.planValidityDays ?? null,
     // Credits agreed at checkout (base + plan bonus + any bonus-coupon credits).
     // Admin approval grants exactly this number from the same snapshot.
     totalCredits: intent.subscriptionSnapshot?.totalCredits ?? null,
@@ -191,6 +195,7 @@ async function buildSubscriptionOrder(plan, couponCode) {
   }
 
   return {
+    creditPool: plan.type === 'PACK' ? 'WALLET' : 'SUBSCRIPTION',
     planCredits,
     planBonusCredits,
     planValidityDays: Number(plan.validityDays) || 30,
@@ -284,6 +289,7 @@ async function buildPlanPurchaseDraft(rawItems, clientId) {
     if (!plan.isListedInPlans) return { error: `${plan.title} is not a purchasable plan`, status: 400 };
     if (plan.clientId !== null) return { error: `${plan.title} is no longer available`, status: 400 };
     if (!plan.isActivePlan) return { error: `${plan.title} is not active`, status: 400 };
+    if (upiPrice(plan) === null) return { error: `Direct UPI pricing for ${plan.title} is awaiting Admin configuration. Credit purchase remains available.`, status: 400 };
 
     const visibility = plan.visibility || 'PUBLIC';
     if (visibility === 'HIDDEN') return { error: `${plan.title} is not available`, status: 400 };
@@ -303,9 +309,9 @@ async function buildPlanPurchaseDraft(rawItems, clientId) {
   rawItems.forEach((item, index) => {
     const plan = planMap[String(item.planId)];
     const quantity = Math.max(1, parseInt(item.quantity) || 1);
-    const unitPrice = plan.offerPrice || plan.creditCost || 0;
-    const itemTotalPrice = unitPrice * quantity;
-    totalPrice += itemTotalPrice;
+    const unitPrice = upiPrice(plan);
+    const itemTotalPrice = Math.round(unitPrice * quantity * 100) / 100;
+    totalPrice = Math.round((totalPrice + itemTotalPrice) * 100) / 100;
 
     orderItems.push({
       planId: plan._id,
@@ -316,9 +322,10 @@ async function buildPlanPurchaseDraft(rawItems, clientId) {
       categoryName: plan.categoryId?.name || null,
       quantity,
       unitPrice,
-      originalPrice: plan.originalPrice || plan.creditCost || null,
+      originalPrice: null,
       totalPrice: itemTotalPrice,
       planSnapshot: {
+        ...serviceSnapshot(plan),
         description: plan.description || '',
         creditCost: plan.creditCost || 0,
         publicNotes: plan.publicNotes || '',
@@ -354,6 +361,7 @@ function serializeSubscriptionRequest(request) {
     id: request._id.toString(),
     planId: request.planId?.toString() || null,
     planName: request.planName,
+    creditPool: request.creditPool || 'SUBSCRIPTION',
     amount: request.finalPrice,
     finalPrice: request.finalPrice,
     totalCredits: request.totalCredits,
@@ -423,14 +431,7 @@ router.get('/wallet', async (req, res) => {
     const now = new Date();
     const subNotExpired = wallet.subscriptionExpiresAt && new Date(wallet.subscriptionExpiresAt) > now;
     const activeSubCredits = subNotExpired ? (wallet.subscriptionCredits || 0) : 0;
-    
-    // DEBUG: Log all wallet fields
-    console.log('[WALLET_DEBUG]', {
-      walletCredits: wallet.walletCredits,
-      balance: wallet.balance,
-      subscriptionCredits: wallet.subscriptionCredits
-    });
-    
+
     // SINGLE SOURCE OF TRUTH: walletCredits only (ignore legacy balance)
     const walletCredits = wallet.walletCredits || 0;
     const totalCredits = activeSubCredits + walletCredits;
@@ -521,8 +522,6 @@ router.post('/wallet/recharge', async (req, res) => {
       status: RECHARGE_STATUS.PENDING,
     }).exec();
 
-    console.log('[RECHARGE_DEBUG] Pending recharge count:', pendingCount);
-
     if (pendingCount >= 3) {
       return res.status(400).json({ error: 'Maximum 3 pending recharge requests allowed' });
     }
@@ -533,8 +532,6 @@ router.post('/wallet/recharge', async (req, res) => {
       paymentReference: paymentReference.trim(),
       status: RECHARGE_STATUS.PENDING,
     });
-
-    console.log(`[RECHARGE_DEBUG] Created recharge request ${rechargeRequest._id} with status: "${rechargeRequest.status}"`);
 
     // --- Notification Hook (Phase 5) ---
     try {
@@ -887,6 +884,7 @@ const recordPaymentAttempt = async (req, res) => {
         subRequest = await SubscriptionRequest.create({
           clientId,
           planId: consumed.planId,
+          creditPool: snapshot.creditPool,
           planName: snapshot.planName || 'Subscription Plan',
           planPrice: snapshot.planPrice || consumed.amount,
           planCredits: snapshot.planCredits || 0,
@@ -1064,31 +1062,21 @@ router.post('/credit-plans/:id/purchase', async (req, res) => {
     const clientId = req.user.id;
     const { couponCode, transactionId } = req.body || {};
 
-    console.log("SUBSCRIPTION API HIT");
-    console.log('=== SUBSCRIPTION REQUEST SUBMIT ===');
-    console.log('Client:', clientId, '| Plan:', id, '| Coupon:', couponCode || 'none');
-
     // 1. Load plan first
-    console.log('[DIAGNOSTIC] Step 1: Loading plan...');
     const plan = await CreditPlan.findById(id).exec();
     if (!plan || !plan.isActive) {
-      console.log('[DIAGNOSTIC] FAILED: Plan not found or inactive');
       return res.status(404).json({ error: 'Subscription plan not found or inactive' });
     }
-    console.log('[DIAGNOSTIC] Step 1: SUCCESS - Plan loaded:', plan.name);
 
     // 2. Check for existing pending request FOR SAME PLAN (duplicate prevention)
-    console.log('[DIAGNOSTIC] Step 2: Checking for duplicate pending request...');
     const existingPendingSamePlan = await SubscriptionRequest.findOne({
       clientId,
       planId: plan._id,
       status: SUBSCRIPTION_REQUEST_STATUS.PENDING
     }).exec();
     if (existingPendingSamePlan) {
-      console.log('[DIAGNOSTIC] FAILED: Duplicate request blocked');
       return res.status(400).json({ error: 'Request already pending for this plan' });
     }
-    console.log('[DIAGNOSTIC] Step 2: SUCCESS - No duplicate found');
 
     // 3. Calculate credits: plan.credits + plan.bonusCredits
     const planCredits = Number(plan.credits) || 0;
@@ -1113,21 +1101,17 @@ router.post('/credit-plans/:id/purchase', async (req, res) => {
         couponDiscount = coupon.value;
         finalPrice = Math.max(0, finalPrice * (1 - coupon.value / 100));
         finalPrice = Math.round(finalPrice * 100) / 100;
-        console.log(`[COUPON] discount ${coupon.value}% → finalPrice: ${finalPrice}`);
       } else if (coupon.type === 'bonus') {
         totalCredits += coupon.value;
-        console.log(`[COUPON] bonus +${coupon.value} credits → totalCredits: ${totalCredits}`);
       }
     }
 
     // 4. Create subscription request - use calculated plan values
-    console.log("Creating subscription request...");
-    console.log('[DIAGNOSTIC] Step 4: Attempting to create request in database...');
-    console.log('[SUB_REQ] Saving to request:', { planCredits, planBonusCredits, totalCredits });
     
     const subRequest = await SubscriptionRequest.create({
       clientId,
       planId: plan._id,
+      creditPool: plan.type === 'PACK' ? 'WALLET' : 'SUBSCRIPTION',
       planName: plan.name,
       planPrice: plan.price,
       planCredits: planCredits,
@@ -1140,12 +1124,6 @@ router.post('/credit-plans/:id/purchase', async (req, res) => {
       transactionId: transactionId || null,
       status: SUBSCRIPTION_REQUEST_STATUS.PENDING,
     });
-
-    console.log("Request created successfully");
-    console.log('[DIAGNOSTIC] Step 4: SUCCESS - Request created in database');
-    console.log(`[SUB_REQ_DEBUG] Created request ${subRequest._id} with status: "${subRequest.status}"`);
-    console.log(`[SUB_REQ] Created request ${subRequest._id} for plan ${plan.name}`);
-    console.log('=== SUBSCRIPTION REQUEST SUBMIT COMPLETE ===');
 
     // 5. Notify admin (async, don't wait)
     try {
@@ -1191,9 +1169,7 @@ router.post('/credit-plans/:id/purchase', async (req, res) => {
       },
     });
   } catch (err) {
-    console.log('[DIAGNOSTIC] ERROR CAUGHT IN SUBSCRIPTION API');
     console.error('[SUB_REQ] Submit error:', err.message);
-    console.error('[DIAGNOSTIC] Full error:', err);
     return res.status(500).json({ error: 'Failed to submit subscription request' });
   }
 });
@@ -1256,6 +1232,8 @@ router.post('/credit-plans/:id/payment-intent', async (req, res) => {
       const sameOrder =
         String(openIntent.planId) === String(plan._id) &&
         openIntent.amount === order.finalPrice &&
+        openIntent.subscriptionSnapshot?.creditPool === order.creditPool &&
+        Number(openIntent.subscriptionSnapshot?.planValidityDays) === Number(order.planValidityDays) &&
         Number(openIntent.subscriptionSnapshot?.totalCredits) === Number(order.totalCredits) &&
         (openIntent.subscriptionSnapshot?.couponCode || null) === (order.appliedCouponCode || null);
       if (sameOrder) {
@@ -1280,6 +1258,7 @@ router.post('/credit-plans/:id/payment-intent', async (req, res) => {
 
     const expiresAt = new Date(now.getTime() + 60 * 60 * 1000);
     const snapshot = {
+      creditPool: order.creditPool,
       planName: plan.name,
       planPrice: Number(plan.price) || 0,
       planCredits: order.planCredits,
@@ -2824,6 +2803,7 @@ router.get('/plans', async (req, res) => {
         title: p.title,
         description: p.description,
         creditCost: p.creditCost,
+        ...publicCommerce(p),
         featureImage: p.featureImage,
         planMedia: p.planMedia,
         offerPrice: p.offerPrice,
@@ -2837,6 +2817,13 @@ router.get('/plans', async (req, res) => {
         categoryIcon: p.categoryId ? p.categoryId.icon : null,
         categoryColor: p.categoryId ? p.categoryId.color : null,
         publicNotes: p.publicNotes,
+        // Checkout re-reads this list to merge live plan data into the cart, so
+        // the scope block shown before payment needs the same admin-configured
+        // delivery/inclusion values the detail endpoint already returns.
+        deliveryDuration: p.deliveryDuration ?? null,
+        planIncluded: p.planIncluded || [],
+        planExcluded: p.planExcluded || [],
+        planRevisions: p.planRevisions ?? null,
         createdAt: p.createdAt,
         requireLink: p.requireLink || false,
         requireCustomInput: p.requireCustomInput || false,
@@ -2958,6 +2945,7 @@ router.get('/plans/:planId', async (req, res) => {
         title: plan.title,
         description: plan.description,
         creditCost: plan.creditCost,
+        ...publicCommerce(plan),
         featureImage: plan.featureImage,
         planMedia: plan.planMedia,
         offerPrice: plan.offerPrice,
@@ -3013,8 +3001,6 @@ router.post('/plans/:planId/purchase', async (req, res) => {
 router.get('/subscriptions', async (req, res) => {
   try {
     const clientId = req.user.id;
-    console.log('=== CLIENT SUBSCRIPTIONS FETCH ===');
-    console.log('Client ID from token:', clientId);
 
     // Fetch active subscriptions
     const allSubscriptions = await Subscription.find({ isActive: true })
@@ -3147,6 +3133,7 @@ router.post('/subscriptions/:id/purchase', async (req, res) => {
         originalPrice: task.originalPrice || task.creditCost || null,
         totalPrice: unitPrice,
         planSnapshot: {
+          ...serviceSnapshot(task),
           description: task.description || '',
           creditCost: unitPrice,
           publicNotes: task.publicNotes || '',
@@ -3292,10 +3279,6 @@ router.post('/subscriptions/:id/purchase', async (req, res) => {
 router.get('/tasks', async (req, res) => {
   try {
     const clientId = req.user.id;
-    console.log('=== CLIENT TASKS FETCH ===' );
-    console.log('Client ID from token:', clientId);
-    console.log('MODE: TASK');
-    console.log('VISIBILITY TARGET: ClientTasks + AssignedTasks');
 
     // STRICT VISIBILITY: Return tasks where user is owner OR assigned operational user
     // This allows assigned team members (project managers/editors) to see their tasks
@@ -4063,7 +4046,7 @@ router.get('/notices', async (req, res) => {
     const total = await Notice.countDocuments(effectiveFilter).exec();
 
     // Check which notices the client has responded to
-    const noticesWithResponseStatus = notices.map(n => {
+    const serializeNotice = n => {
       const hasResponded = n.responses?.some(r => r.clientId?.toString() === clientId);
       const myResponse = n.responses?.find(r => r.clientId?.toString() === clientId);
       return {
@@ -4087,10 +4070,17 @@ router.get('/notices', async (req, res) => {
         expiresAt: n.expiresAt,
         createdAt: n.createdAt,
       };
-    });
+    };
+    const attentionNotices = req.query.includeAttention === 'true'
+      ? await Notice.find({ $and: [effectiveFilter, { $or: [
+        { responseRequired: true, 'responses.clientId': { $ne: clientId } },
+        { responseRequired: { $ne: true }, priority: { $in: ['HIGH', 'URGENT'] }, viewedBy: { $ne: clientId } },
+      ] }] }).sort({ isPinned: -1, priority: -1, createdAt: -1 }).limit(50).exec()
+      : [];
 
     return res.status(200).json({
-      notices: noticesWithResponseStatus,
+      notices: notices.map(serializeNotice),
+      ...(req.query.includeAttention === 'true' ? { attentionNotices: attentionNotices.map(serializeNotice) } : {}),
       pagination: viewAll === 'true' ? {
         page: parseInt(page),
         limit: parseInt(limit),
@@ -4447,7 +4437,13 @@ router.post('/profile/change-password', async (req, res) => {
     // Verify current password
     const isValid = await verifyPassword(currentPassword, user.passwordHash);
     if (!isValid) {
-      return res.status(401).json({ error: 'Current password is incorrect' });
+      // 403, not 401: a 401 makes the client axios interceptor treat the token as
+      // expired, clear the session and bounce the user to /login. The token here is
+      // perfectly valid — the re-authentication password was simply wrong.
+      return res.status(403).json({
+        error: 'Current password is incorrect',
+        code: 'CURRENT_PASSWORD_INCORRECT',
+      });
     }
 
     // Hash and save new password
@@ -4531,32 +4527,10 @@ const Ticket = require('../models/Ticket');
 
 // Create new ticket
 router.post('/tickets', async (req, res) => {
-  // IMMEDIATE LOG - confirms route was hit
-  console.log('\n[TICKET ROUTE] ==========================================');
-  console.log('[TICKET ROUTE] POST /client/tickets HIT');
-  console.log('[TICKET ROUTE] Original URL:', req.originalUrl);
-  console.log('[TICKET ROUTE] Method:', req.method);
-  console.log('[TICKET ROUTE] Headers Content-Type:', req.headers['content-type']);
-  console.log('[TICKET ROUTE] User from token:', req.user ? req.user.id : 'NO USER');
-  console.log('[TICKET ROUTE] Body keys:', Object.keys(req.body || {}));
-  console.log('[TICKET ROUTE] Raw body:', JSON.stringify(req.body));
-  console.log('[TICKET ROUTE] ==========================================\n');
-  
-  console.log('[TICKET] ========== CREATE TICKET START ==========');
-  console.log('[TICKET] Timestamp:', new Date().toISOString());
-  
+  // Ticket subjects/messages are personal content: never log request bodies.
   try {
     const clientId = req.user.id;
-    console.log('[TICKET] Step 1: Client ID from token:', clientId);
-    
-    // Log incoming request body (with safe type handling)
-    console.log('[TICKET] Step 2: Request body received:');
-    console.log('[TICKET]   - subject:', req.body.subject, '(type:', typeof req.body.subject, ')');
-    console.log('[TICKET]   - category:', req.body.category || '(default: GENERAL)');
-    console.log('[TICKET]   - priority:', req.body.priority || '(default: NORMAL)');
-    console.log('[TICKET]   - message:', req.body.message, '(type:', typeof req.body.message, ')');
-    console.log('[TICKET]   - relatedTaskId:', req.body.relatedTaskId || '(none)');
-    
+
     // Extract and type-check values
     let { subject, category, priority, message, relatedTaskId } = req.body;
     
@@ -4571,21 +4545,14 @@ router.post('/tickets', async (req, res) => {
     }
 
     // Validation
-    console.log('[TICKET] Step 3: Validation...');
     subject = subject.trim();
     message = message.trim();
     
     if (!subject || !message) {
-      console.error('[TICKET] ❌ VALIDATION FAILED: Subject or message is empty after trim');
-      console.log('[TICKET]   - subject length:', subject.length);
-      console.log('[TICKET]   - message length:', message.length);
-      console.log('[TICKET] ========== CREATE TICKET END (400) ==========');
       return res.status(400).json({ error: 'Subject and message are required' });
     }
-    console.log('[TICKET] ✅ Validation passed');
 
     // Create ticket
-    console.log('[TICKET] Step 4: Creating ticket in database...');
     const ticket = await Ticket.create({
       clientId,
       subject: subject,
@@ -4599,17 +4566,10 @@ router.post('/tickets', async (req, res) => {
       }],
     });
     
-    console.log('[TICKET] ✅ Ticket created successfully!');
-    console.log('[TICKET]   - Ticket ID:', ticket._id.toString());
-    console.log('[TICKET]   - Ticket Number:', ticket.ticketNumber);
-    console.log('[TICKET]   - Status:', ticket.status);
-
     // --- Notification Hook (HIGH PRIORITY FIX) ---
     // Notify admin(s) of new ticket
-    console.log('[TICKET] Step 5: Notifying admins...');
     try {
       const admins = await User.find({ role: 'ADMIN', status: 'ACTIVE' }).select('_id').exec();
-      console.log('[TICKET]   - Found', admins.length, 'active admin(s)');
       
       for (const admin of admins) {
         await createNotification({
@@ -4623,15 +4583,11 @@ router.post('/tickets', async (req, res) => {
           },
         });
       }
-      console.log('[TICKET] ✅ Admin(s) notified of new ticket:', ticket.ticketNumber);
     } catch (notifErr) {
       console.error('[TICKET] ⚠️ Notification failed (non-blocking):', notifErr.message);
     }
     // ------------------------------------
 
-    console.log('[TICKET] Step 6: Sending success response (201)...');
-    console.log('[TICKET] ========== CREATE TICKET END (201) ==========');
-    
     return res.status(201).json({
       success: true,
       ticket: {
@@ -5203,6 +5159,7 @@ router.get('/office-config', async (req, res) => {
         offerPrice: p.offerPrice,
         originalPrice: p.originalPrice,
         creditCost: p.creditCost,
+        ...publicCommerce(p),
         planMedia: p.planMedia,
         featureImage: p.featureImage,
         isFeatured: p.isFeatured
@@ -5253,6 +5210,52 @@ router.get('/orders/:orderId/content', async (req, res) => {
   }
 });
 
+// Import only the old, locally acknowledged UPI outcomes owned by this client.
+// A bounded batch avoids one request per card. Foreign/unknown IDs are ignored.
+router.post('/orders/notification-dismissals/import', async (req, res) => {
+  try {
+    const ids = req.body?.orderIds;
+    if (!Array.isArray(ids) || ids.length > 50 || ids.some(id => typeof id !== 'string' || !mongoose.Types.ObjectId.isValid(id))) {
+      return res.status(400).json({ error: 'Provide at most 50 valid order IDs' });
+    }
+    const query = {
+      _id: { $in: [...new Set(ids)] }, clientId: req.user.id,
+      paymentMethod: 'UPI', orderStatus: { $in: [ORDER_STATUS.APPROVED, ORDER_STATUS.REJECTED] },
+    };
+    await Order.updateMany(
+      { ...query, clientOrderAlertDismissedAt: null },
+      { $set: { clientOrderAlertDismissedAt: new Date() } }
+    ).exec();
+    const orders = await Order.find(query).select('_id clientOrderAlertDismissedAt').lean().exec();
+    return res.status(200).json({ dismissals: orders.map(order => ({
+      id: order._id.toString(), dismissedAt: order.clientOrderAlertDismissedAt,
+    })) });
+  } catch (err) {
+    return res.status(500).json({ error: 'Failed to import order dismissals' });
+  }
+});
+
+// Idempotent, owner-scoped alert suppression. Financial fields are never accepted.
+router.patch('/orders/:orderId/notification-dismissal', async (req, res) => {
+  try {
+    const { orderId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(orderId)) {
+      return res.status(404).json({ error: 'Order not found' });
+    }
+    const query = { _id: orderId, clientId: req.user.id };
+    const updated = await Order.findOneAndUpdate(
+      { ...query, clientOrderAlertDismissedAt: null },
+      { $set: { clientOrderAlertDismissedAt: new Date() } },
+      { new: true, projection: '_id clientOrderAlertDismissedAt' }
+    ).lean().exec();
+    const order = updated || await Order.findOne(query).select('_id clientOrderAlertDismissedAt').lean().exec();
+    if (!order) return res.status(404).json({ error: 'Order not found' });
+    return res.status(200).json({ id: order._id.toString(), dismissedAt: order.clientOrderAlertDismissedAt });
+  } catch (err) {
+    return res.status(500).json({ error: 'Failed to dismiss order notification' });
+  }
+});
+
 // GET /client/orders - Fetch client's own orders
 router.get('/orders', async (req, res) => {
   try {
@@ -5268,12 +5271,24 @@ router.get('/orders', async (req, res) => {
       .select('-items.inputs.attachment')
       .sort({ createdAt: -1 })
       .lean();
-    
+
+    // One batch lookup, never a query per order. History is NOT filtered by dismissal.
+    const intentIds = orders.filter(order => order.paymentMethod === 'UPI'
+      && order.paymentStatus === PAYMENT_STATUS.PENDING
+      && order.orderStatus === ORDER_STATUS.PENDING_APPROVAL && order.intentId)
+      .map(order => order.intentId);
+    const intents = intentIds.length ? await RechargeIntent.find({
+      _id: { $in: intentIds }, clientId, purpose: PAYMENT_INTENT_PURPOSE.PLAN_PURCHASE,
+    }).select('_id clientId purpose status amount reference upiUri upiIdSnapshot expiresAt').lean().exec() : [];
+    const intentMap = new Map(intents.map(intent => [String(intent._id), intent]));
+
     return res.status(200).json({
       orders: orders.map(order => ({
+        clientOrderAlertDismissedAt: order.clientOrderAlertDismissedAt || null,
+        paymentEligibility: getOrderPaymentEligibility(order, intentMap.get(String(order.intentId))),
         id: order._id.toString(),
         orderId: order.orderId,
-        items: order.items,
+        items: clientOrderItems(order.items),
         subtotal: order.subtotal,
         discount: order.discount,
         totalAmount: order.totalAmount,
@@ -5321,9 +5336,10 @@ router.get('/orders/:orderId', async (req, res) => {
     
     return res.status(200).json({
       order: {
+        clientOrderAlertDismissedAt: order.clientOrderAlertDismissedAt || null,
         id: order._id.toString(),
         orderId: order.orderId,
-        items: order.items,
+        items: clientOrderItems(order.items),
         subtotal: order.subtotal,
         discount: order.discount,
         totalAmount: order.totalAmount,
@@ -5413,9 +5429,12 @@ router.get('/orders/:orderId/payment-window', async (req, res) => {
       return res.status(409).json({ error: 'The payment window for this order is no longer available.' });
     }
 
+    const paymentEligibility = getOrderPaymentEligibility(order, intent);
+    // Ineligible pending orders can still display details / report an earlier
+    // transfer, but never receive an actionable QR or payment URI from this API.
     return res.status(200).json({
-      intent: serializeRechargeIntent(intent),
-      order: serializePlanPurchaseOrder(order),
+      intent: { ...serializeRechargeIntent(intent), upiUri: paymentEligibility.canPay ? intent.upiUri : null },
+      order: { ...serializePlanPurchaseOrder(order), paymentEligibility },
     });
   } catch (err) {
     console.error('[CLIENT/ORDER PAYMENT WINDOW] Fetch error:', err);
@@ -5497,6 +5516,9 @@ router.post('/cart/payment-intent', async (req, res) => {
     const draft = await buildPlanPurchaseDraft(items, clientId);
     if (draft.error) {
       return res.status(draft.status || 400).json({ error: draft.error });
+    }
+    if (req.body.expectedTotal !== undefined && req.body.expectedTotal !== draft.totalPrice) {
+      return res.status(409).json({ error: 'UPI pricing changed. Reload your cart and review the current price.' });
     }
     if (!Number.isFinite(draft.totalPrice) || draft.totalPrice < 1) {
       return res.status(400).json({ error: 'This cart is not available for UPI payment' });
@@ -5679,7 +5701,7 @@ router.post('/purchase-cart', async (req, res) => {
       }
 
       const quantity = Math.max(1, parseInt(item.quantity) || 1);
-      const unitPrice = plan.offerPrice || plan.creditCost || 0;
+      const unitPrice = creditPrice(plan);
       const itemTotalPrice = unitPrice * quantity;
       totalPrice += itemTotalPrice;
 
@@ -5695,6 +5717,7 @@ router.post('/purchase-cart', async (req, res) => {
         originalPrice: plan.originalPrice || plan.creditCost || null,
         totalPrice: itemTotalPrice,
         planSnapshot: {
+          ...serviceSnapshot(plan),
           description: plan.description || '',
           creditCost: plan.creditCost || 0,
           publicNotes: plan.publicNotes || '',
@@ -5723,6 +5746,9 @@ router.post('/purchase-cart', async (req, res) => {
       });
     }
 
+    if (req.body.expectedTotal !== undefined && req.body.expectedTotal !== totalPrice) {
+      return res.status(409).json({ error: 'Credit pricing changed. Reload your cart and review the current price.' });
+    }
     console.log('Total price:', totalPrice);
     console.log('Order items count:', orderItems.length);
 

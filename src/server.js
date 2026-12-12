@@ -1,5 +1,6 @@
 
 const express = require('express');
+const { publicCommerce } = require('./utils/planCommerce');
 const cors = require('cors');
 const morgan = require('morgan');
 const multer = require('multer');
@@ -438,6 +439,7 @@ const { Task } = require('./models/Task');
 const User = require('./models/User');
 const LegalPage = require('./models/LegalPage');
 const Settings = require('./models/Settings');
+const { renderLegalPageHtml, normalizeLegalContent } = require('./services/legalContentService');
 const UserSubscription = require('./models/UserSubscription');
 const Notification = require('./models/Notification');
 const { Category } = require('./models/Category');
@@ -519,6 +521,88 @@ async function ensureLegalPages() {
   }
 }
 
+// Public legal page — SERVER-RENDERED HTML, zero JavaScript required.
+// This is the URL published in Google Play Console as the Privacy Policy URL
+// and loaded by the Android WebView wrapper. Registered before the JSON route
+// so the two content types never compete for the same path.
+app.get('/public/legal/:slug/view', async (req, res) => {
+  const { slug } = req.params;
+
+  let agencyInfo = {};
+  try {
+    const settings = await Settings.getSettings();
+    agencyInfo = {
+      agencyName: settings.agencyName || '',
+      agencyAddress: settings.agencyAddress || '',
+      supportEmail: settings.supportEmail || '',
+      phoneNumber: settings.phoneNumber || '',
+      whatsappNumber: settings.whatsappNumber || '',
+      websiteUrl: settings.websiteUrl || '',
+    };
+  } catch {
+    // Agency settings are optional — the renderer falls back to Go Viral Ads defaults.
+  }
+
+  try {
+    const page = await LegalPage.findOne({ slug, isPublished: true });
+
+    if (!page) {
+      return res
+        .status(404)
+        .type('html')
+        .send(
+          renderLegalPageHtml(
+            {
+              slug,
+              title: 'Page not found',
+              content:
+                '<p>The legal page you requested is not available. Please contact support@goviralads.com.</p>',
+            },
+            { agencyInfo }
+          )
+        );
+    }
+
+    let siblingPages = [];
+    try {
+      siblingPages = await LegalPage.find({ isPublished: true }).select('slug title').lean();
+    } catch {
+      siblingPages = [];
+    }
+
+    const html = renderLegalPageHtml(
+      {
+        slug: page.slug,
+        title: page.title,
+        content: page.content,
+        lastUpdated: page.lastUpdated,
+        metaDescription: page.metaDescription,
+      },
+      { agencyInfo, siblingPages, isAccountDeletion: slug === 'account-deletion' }
+    );
+
+    res.set('Cache-Control', 'public, max-age=300, stale-while-revalidate=3600');
+    res.set('X-Content-Type-Options', 'nosniff');
+    return res.type('html').send(html);
+  } catch (err) {
+    console.error('[LEGAL HTML] Render failed for slug:', slug, err.message);
+    return res
+      .status(500)
+      .type('html')
+      .send(
+        '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8" />'
+        + '<meta name="viewport" content="width=device-width, initial-scale=1" />'
+        + '<title>Temporarily unavailable | Go Viral Ads</title></head>'
+        + '<body style="font-family:sans-serif;max-width:720px;margin:40px auto;padding:0 20px;line-height:1.6">'
+        + '<h1>Temporarily unavailable</h1>'
+        + '<p>This legal page could not be rendered right now. The full text is also available inside the Go Viral Ads app.</p>'
+        + '<p>For any privacy question or account-deletion request email '
+        + '<a href="mailto:support@goviralads.com">support@goviralads.com</a>.</p>'
+        + '</body></html>'
+      );
+  }
+});
+
 // Public legal pages endpoint (no auth required)
 app.get('/public/legal/:slug', async (req, res) => {
   try {
@@ -532,7 +616,10 @@ app.get('/public/legal/:slug', async (req, res) => {
     res.json({
       slug: page.slug,
       title: page.title,
-      content: page.content,
+      // Same publish-safe transform as the server-rendered page: unresolved
+      // [CONFIRM REQUIRED: ...] markers and legacy brand references must never
+      // leave the server through the public JSON API either.
+      content: normalizeLegalContent(page.content),
       lastUpdated: page.lastUpdated,
       metaDescription: page.metaDescription,
     });
@@ -682,6 +769,7 @@ app.get('/public/plans', async (req, res) => {
         title: p.title,
         description: p.description,
         creditCost: p.creditCost,
+        ...publicCommerce(p),
         featureImage: p.featureImage,
         planMedia: p.planMedia,
         offerPrice: p.offerPrice,
@@ -741,6 +829,7 @@ app.get('/public/plans/:planId', async (req, res) => {
         title: plan.title,
         description: plan.description,
         creditCost: plan.creditCost,
+        ...publicCommerce(plan),
         featureImage: plan.featureImage,
         planMedia: plan.planMedia,
         offerPrice: plan.offerPrice,
@@ -922,6 +1011,7 @@ app.get('/public/office-config', async (_req, res) => {
         offerPrice: p.offerPrice,
         originalPrice: p.originalPrice,
         creditCost: p.creditCost,
+        ...publicCommerce(p),
         planMedia: p.planMedia,
         featureImage: p.featureImage,
         isFeatured: p.isFeatured

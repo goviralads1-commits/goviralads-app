@@ -234,6 +234,14 @@ const taskSchema = new mongoose.Schema(
       enum: ['PLAN', 'PAYMENT', 'CREDITS'],
       default: 'PLAN',
     },
+    // INTERNAL: Commission basis in ₹ (admin-only, never exposed to client)
+    // When set, commission % is applied to this ₹ amount instead of credits.
+    // Snapshotted from Plan into child Tasks at purchase/order-approval time.
+    commissionBaseAmount: {
+      type: Number,
+      default: null,
+      min: 0,
+    },
     // DEDUCTION MODE CONTROL
     deductionMode: {
       type: String,
@@ -263,6 +271,16 @@ const taskSchema = new mongoose.Schema(
       default: null,
       index: true,
     },
+    // Draft values are never consumed by marketplace or purchase queries.
+    contentDraft: { type: mongoose.Schema.Types.Mixed, default: null, select: false },
+    contentPublishedAt: { type: Date, default: null },
+    contentPublishedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    upiPrice: { type: Number, min: 1, default: null, validate: value => value == null || (Number.isFinite(value) && Math.abs(value * 100 - Math.round(value * 100)) < 0.000001) },
+    estimatedResults: { type: String, default: '', maxlength: 1000 },
+    campaignDurationDays: { type: Number, min: 1, default: null },
+    allInclusive: { type: Boolean, default: null },
+    serviceConditions: { type: String, default: '', maxlength: 5000 },
+    shortfallPolicy: { type: String, default: '', maxlength: 5000 },
     // PLAN SYSTEM EXTENSIONS (BACKWARD COMPATIBLE)
     quantity: {
       type: Number,
@@ -600,6 +618,11 @@ const taskSchema = new mongoose.Schema(
     timestamps: true,
   }
 );
+
+// Compound indexes for efficient task listing and filtering
+taskSchema.index({ isListedInPlans: 1, status: 1, isDeleted: 1 });
+taskSchema.index({ clientId: 1, isListedInPlans: 1, status: 1 });
+taskSchema.index({ isListedInPlans: 1, clientId: 1, createdAt: -1 });
 
 const Task = mongoose.model('Task', taskSchema);
 

@@ -11,6 +11,78 @@ const router = express.Router();
 router.use(authenticateJWT);
 router.use(requireAdmin);
 
+// ===== TEMPORARY DEBUG ENDPOINT - REMOVE AFTER INVESTIGATION =====
+router.get('/debug/employees', async (req, res) => {
+  try {
+    // 1. Raw MongoDB data (bypasses Mongoose serialization)
+    const rawEmployees = await Employee.find({}).sort({ name: 1 }).lean();
+
+    // 2. Serialized data (what GET /admin/employees actually returns)
+    const mongooseDocs = await Employee.find({}).sort({ name: 1 }).exec();
+    const serializedEmployees = mongooseDocs.map(serializeEmployee);
+
+    // 3. Build side-by-side comparison
+    const comparison = rawEmployees.map((raw, i) => {
+      const serialized = serializedEmployees[i] || {};
+      return {
+        raw: {
+          _id: raw._id.toString(),
+          name: raw.name,
+          identifier: raw.identifier,
+          userId: raw.userId ? raw.userId.toString() : null,
+          isDeleted: raw.isDeleted,
+          createdAt: raw.createdAt,
+          updatedAt: raw.updatedAt,
+        },
+        serialized: {
+          id: serialized.id || null,
+          name: serialized.name || null,
+          identifier: serialized.identifier || null,
+          userId: serialized.userId || null,
+        },
+        mismatch: (raw.userId ? raw.userId.toString() : null) !== (serialized.userId || null),
+      };
+    });
+
+    // 4. Detect duplicates (same identifier, different _id)
+    const identifierMap = {};
+    rawEmployees.forEach(emp => {
+      const key = emp.identifier;
+      if (!identifierMap[key]) identifierMap[key] = [];
+      identifierMap[key].push(emp._id.toString());
+    });
+    const duplicates = {};
+    Object.entries(identifierMap).forEach(([id, ids]) => {
+      if (ids.length > 1) duplicates[id] = ids;
+    });
+
+    // 5. Detect duplicates by name
+    const nameMap = {};
+    rawEmployees.forEach(emp => {
+      const key = emp.name.toLowerCase().trim();
+      if (!nameMap[key]) nameMap[key] = [];
+      nameMap[key].push({ _id: emp._id.toString(), identifier: emp.identifier, userId: emp.userId ? emp.userId.toString() : null });
+    });
+    const duplicateNames = {};
+    Object.entries(nameMap).forEach(([name, entries]) => {
+      if (entries.length > 1) duplicateNames[name] = entries;
+    });
+
+    return res.status(200).json({
+      totalRaw: rawEmployees.length,
+      totalSerialized: serializedEmployees.length,
+      duplicatesByIdentifier: duplicates,
+      duplicatesByName: duplicateNames,
+      serializationMismatches: comparison.filter(c => c.mismatch),
+      comparison,
+    });
+  } catch (err) {
+    console.error('[DEBUG] /debug/employees error:', err);
+    return res.status(500).json({ error: 'Debug endpoint failed' });
+  }
+});
+// ===== END TEMPORARY DEBUG ENDPOINT =====
+
 function normalizeCommissionSettings(settings) {
   if (!settings || typeof settings !== 'object') {
     return undefined;
@@ -41,8 +113,13 @@ function serializeEmployee(employee) {
 
 function serializeAssignment(assignment) {
   const employee = assignment.employeeId;
-  // COMMISSION SOURCE OF TRUTH: Employee model (not assignment)
-  const employeeCommission = employee?.commissionSettings || { enabled: false, percentage: 0, notes: '' };
+  // Commission priority: assignment-level override > Employee default
+  let assignmentCommission;
+  if (assignment.commissionSettings?.enabled) {
+    assignmentCommission = assignment.commissionSettings;
+  } else {
+    assignmentCommission = employee?.commissionSettings || { enabled: false, percentage: 0, notes: '' };
+  }
   return {
     id: assignment._id.toString(),
     clientId: assignment.clientId.toString(),
@@ -50,8 +127,8 @@ function serializeAssignment(assignment) {
     // Role from Employee.defaultRole (single source of truth)
     role: employee?.defaultRole || assignment.role,
     status: assignment.status,
-    // Commission from Employee.commissionSettings (single source of truth)
-    commissionSettings: employeeCommission,
+    // Commission: assignment override if enabled, else Employee default
+    commissionSettings: assignmentCommission,
     assignedBy: assignment.assignedBy ? assignment.assignedBy.toString() : null,
     assignedAt: assignment.assignedAt,
     removedBy: assignment.removedBy ? assignment.removedBy.toString() : null,
@@ -162,11 +239,14 @@ router.get('/:employeeId/assignments', async (req, res) => {
 
 router.get('/', async (req, res) => {
   try {
-    const { status, role, search } = req.query;
+    const { status, role, search, linkedToUser } = req.query;
     const filter = { isDeleted: { $ne: true } };
 
     if (status) filter.status = status;
     if (role) filter.defaultRole = role;
+    if (linkedToUser === 'true') {
+      filter.userId = { $exists: true, $ne: null };
+    }
     if (search) {
       filter.$or = [
         { name: { $regex: search, $options: 'i' } },
@@ -383,7 +463,7 @@ router.get('/clients/:clientId/assignments', async (req, res) => {
 router.post('/clients/:clientId/assignments', async (req, res) => {
   try {
     const { clientId } = req.params;
-    const { employeeId, notes } = req.body || {};
+    const { employeeId, notes, commissionSettings } = req.body || {};
 
     const client = await User.findById(clientId).exec();
     if (!client || client.role !== ROLES.CLIENT || client.isDeleted) {
@@ -402,14 +482,18 @@ router.post('/clients/:clientId/assignments', async (req, res) => {
     // Use Employee's defaultRole - no separate role configuration needed
     const assignmentRole = employee.defaultRole;
 
-    // Create assignment - commission comes from Employee model (single source of truth)
-    const assignment = await ClientEmployeeAssignment.create({
+    // Create assignment - optionally with assignment-level commission override
+    const createData = {
       clientId,
       employeeId,
-      role: assignmentRole, // Stored for backward compatibility, but role is read from Employee
+      role: assignmentRole,
       notes: notes ? notes.trim() : '',
       assignedBy: req.user.id,
-    });
+    };
+    if (commissionSettings?.enabled) {
+      createData.commissionSettings = normalizeCommissionSettings(commissionSettings);
+    }
+    const assignment = await ClientEmployeeAssignment.create(createData);
 
     await assignment.populate('employeeId');
     return res.status(201).json({ assignment: serializeAssignment(assignment) });
@@ -424,7 +508,7 @@ router.post('/clients/:clientId/assignments', async (req, res) => {
 router.patch('/clients/:clientId/assignments/:assignmentId', async (req, res) => {
   try {
     const { clientId, assignmentId } = req.params;
-    const { notes } = req.body || {};
+    const { notes, commissionSettings } = req.body || {};
 
     const assignment = await ClientEmployeeAssignment.findOne({
       _id: assignmentId,
@@ -436,10 +520,17 @@ router.patch('/clients/:clientId/assignments/:assignmentId', async (req, res) =>
       return res.status(404).json({ error: 'Employee assignment not found' });
     }
 
-    // Only notes can be updated on the assignment
-    // Role and commission come from Employee model (single source of truth)
     if (notes !== undefined) {
       assignment.notes = notes ? notes.trim() : '';
+    }
+    // Allow updating assignment-level commission override
+    if (commissionSettings !== undefined) {
+      if (commissionSettings.enabled) {
+        assignment.commissionSettings = normalizeCommissionSettings(commissionSettings);
+      } else {
+        // Disable override — revert to Employee default
+        assignment.commissionSettings = { enabled: false, percentage: 0, notes: '' };
+      }
     }
 
     await assignment.save();

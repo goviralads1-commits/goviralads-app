@@ -3,12 +3,16 @@ import { useNavigate } from 'react-router-dom';
 import { useCart } from '../context/CartContext';
 import api from '../services/api';
 import Header from '../components/Header';
+import PlanTerms, { DirectUpiPrice } from '../components/PlanTerms';
 import UpiRechargePanel from '../components/UpiRechargePanel';
 import { invalidate } from '../services/smartCache';
+import { useOrderNotifications } from '../context/OrderNotificationsContext';
+import { notifyOrdersChanged } from '../services/orderNotifications';
 
 const Cart = () => {
   const navigate = useNavigate();
-  const { cartItems, cartTotal, removeFromCart, clearCart, updateCartItemQuantity } = useCart();
+  const { pausePopups, getOrderPaymentWindow, orders, presented } = useOrderNotifications();
+  const { cartItems, cartTotal, removeFromCart, clearCart, updateCartItemQuantity, refreshCartPlans } = useCart();
   const [showConfirmModal, setShowConfirmModal] = useState(false);
   const [purchasing, setPurchasing] = useState(false);
   const [toast, setToast] = useState(null);
@@ -27,6 +31,21 @@ const Cart = () => {
   // State updates are asynchronous, so two rapid taps could both pass the
   // `purchasing` check and send two orders. This ref closes that window.
   const submitLockRef = React.useRef(false);
+
+  React.useEffect(() => {
+    pausePopups('cart-checkout', showConfirmModal);
+    return () => pausePopups('cart-checkout', false);
+  }, [showConfirmModal, pausePopups]);
+
+  React.useEffect(() => {
+    const order = orders.find(item => item.id === planUpi.paid?.id);
+    if (!order) return;
+    if (order.orderStatus !== 'PENDING_APPROVAL' || order.paymentStatus !== 'PENDING' || order.paymentClaimed) {
+      setPlanUpi(prev => ({ ...prev, intent: { ...prev.intent, upiUri: null },
+        paid: { ...prev.paid, status: order.orderStatus, paymentStatus: order.paymentStatus,
+          paymentClaimed: order.paymentClaimed, paymentEligibility: { canPay: false } } }));
+    }
+  }, [orders, planUpi.paid?.id]);
 
   // Single source for the payable-credits figure. The server already returns the
   // hybrid total (subscription first, then wallet), so the modal shows the same
@@ -82,16 +101,20 @@ const Cart = () => {
       
       const plansMap = {};
       plans.forEach(p => {
-        plansMap[p.id] = p;
+        plansMap[p.id || p._id] = p;
       });
 
       // Merge real plan config into cart items
       const mergedItems = cartItems.map(item => {
         const plan = plansMap[item.id];
-        return plan ? { ...item, ...plan } : item;
+        if (!plan) throw new Error(`${item.title} is no longer available. Remove it before checkout.`);
+        return { ...item, ...plan, id: item.id, quantity: item.quantity,
+          price: plan.offerPrice ?? plan.creditCost ?? 0, upiPrice: plan.upiPrice ?? null };
       });
 
       setModalItems(mergedItems);
+      refreshCartPlans(plans);
+      setPaymentMethod('WALLET');
       
       // Open only if data exists
       if (mergedItems.length > 0) {
@@ -99,9 +122,8 @@ const Cart = () => {
       }
     } catch (err) {
       console.error('Failed to fetch plan config:', err);
-      // Fallback: open modal anyway with existing cart items
-      setModalItems(cartItems);
-      setShowConfirmModal(true);
+      setModalItems([]);
+      setToast({ type: 'error', message: err.response?.data?.error || err.message || 'Current prices could not be verified. Please retry.' });
     }
   };
 
@@ -136,7 +158,7 @@ const Cart = () => {
 
     try {
       // Plan purchases carry no content: only the plan and its quantity are sent.
-      const response = await api.post('/client/purchase-cart', { items: buildItemsPayload() });
+      const response = await api.post('/client/purchase-cart', { items: buildItemsPayload(), expectedTotal: creditTotal });
       const orderInfo = response.data?.order;
 
       setShowConfirmModal(false);
@@ -163,6 +185,7 @@ const Cart = () => {
       invalidate('client::support::v1');
       invalidate('client::dashboard::v1');
       invalidate('client::wallet::v1');
+      notifyOrdersChanged();
 
       setTimeout(() => {
         setToast(null);
@@ -205,7 +228,7 @@ const Cart = () => {
     if (planUpi.loading) return false;
     setPlanUpi(prev => ({ ...prev, loading: true, error: '' }));
     try {
-      const response = await api.post('/client/cart/payment-intent', { items: buildItemsPayload() });
+      const response = await api.post('/client/cart/payment-intent', { items: buildItemsPayload(), expectedTotal: upiTotal });
       const intent = response.data?.intent;
       // An intent without a UPI URI cannot open a payment screen, so it is a
       // failure here rather than a blank panel for the client.
@@ -222,9 +245,27 @@ const Cart = () => {
   // Pay records the attempt BEFORE the UPI app opens. The server creates a
   // PENDING_APPROVAL order with no credit deduction; only an admin approval can
   // verify the bank receipt and create the tasks.
+  const resumePlanPayment = async (id = planUpi.paid?.id) => {
+    if (!id) return null;
+    try {
+      const data = await getOrderPaymentWindow(id);
+      setPlanUpi(prev => ({ ...prev, intent: data.intent, paid: data.order, error: '' }));
+      if (!data.order.paymentEligibility?.canPay || !data.intent.upiUri
+        || new Date(data.order.paymentEligibility.expiresAt).getTime() <= Date.now()) {
+        throw new Error('This original payment window is not eligible. Do not pay again.');
+      }
+      return data.intent.upiUri;
+    } catch (err) {
+      setPlanUpi(prev => ({ ...prev, intent: { ...prev.intent, upiUri: null },
+        paid: prev.paid && { ...prev.paid, paymentEligibility: { canPay: false } },
+        error: err.response?.data?.error || err.message || 'Payment window unavailable.' }));
+      throw err;
+    }
+  };
+
   const submitPlanUpiAttempt = async () => {
     if (!planUpi.intent) return false;
-    if (planUpi.paid) return true;
+    if (planUpi.paid) return resumePlanPayment();
     if (planUpi.submitting) return false;
     setPlanUpi(prev => ({ ...prev, submitting: true, error: '' }));
     try {
@@ -240,7 +281,9 @@ const Cart = () => {
       invalidate('client::support::v1');
       invalidate('client::dashboard::v1');
       invalidate('client::wallet::v1');
-      return true;
+      if (request.id) presented.current.add(request.id);
+      notifyOrdersChanged();
+      return await resumePlanPayment(request.id);
     } catch (err) {
       setPlanUpi(prev => ({
         ...prev,
@@ -265,7 +308,14 @@ const Cart = () => {
     navigate(orderId ? `/orders?orderId=${orderId}` : '/orders');
   };
 
-  const insufficientBalance = walletBalance !== null && walletBalance < cartTotal;
+  const creditTotal = modalItems.reduce((sum, item) => sum + item.price * item.quantity, 0);
+  const upiAvailable = modalItems.length > 0 && modalItems.every(item => typeof item.upiPrice === 'number' && item.upiPrice > 0);
+  const upiTotal = upiAvailable ? Math.round(modalItems.reduce((sum, item) => sum + item.upiPrice * item.quantity, 0) * 100) / 100 : null;
+  const formatSelected = value => value == null ? 'Unavailable' : paymentMethod === 'UPI'
+    ? `₹${value.toLocaleString('en-IN', { maximumFractionDigits: 2 })}` : `${value.toLocaleString()} credits`;
+  const selectedTotal = paymentMethod === 'UPI' ? upiTotal : creditTotal;
+  const payableCredits = showConfirmModal ? creditTotal : cartTotal;
+  const insufficientBalance = walletBalance !== null && walletBalance < payableCredits;
 
   const closeConfirmModal = () => {
     if (purchasing) return;
@@ -278,13 +328,16 @@ const Cart = () => {
   // Plan purchases collect no content at checkout, so the only submit gate is a
   // non-empty cart. Links, instructions and files are shared in the Task View
   // chat once the order is approved.
-  const isFormValid = modalItems.length > 0;
+  const isFormValid = modalItems.length > 0 && (paymentMethod === 'UPI'
+    ? upiAvailable : !balanceLoading && !balanceError && walletBalance !== null && !insufficientBalance);
 
   const formHint = (() => {
     if (modalItems.length === 0) return 'Add at least one plan to checkout.';
+    if (paymentMethod === 'UPI' && !upiAvailable) return 'Direct UPI prices are awaiting Admin configuration.';
+    if (paymentMethod === 'WALLET' && balanceError) return balanceError;
     if (paymentMethod === 'WALLET' && balanceLoading) return 'Checking your available credits…';
     if (paymentMethod === 'WALLET' && insufficientBalance) {
-      return `Add ${(cartTotal - walletBalance).toLocaleString()} more credits, or pay via UPI.`;
+      return `Add ${(payableCredits - walletBalance).toLocaleString()} more credits, or pay via UPI.`;
     }
     return '';
   })();
@@ -408,6 +461,7 @@ const Cart = () => {
                         >+</button>
                       </div>
                     </div>
+                    <DirectUpiPrice plan={item} />
                     {/* Per-item subtotal */}
                     {(item.quantity || 1) > 1 && (
                       <p style={{ fontSize: '13px', fontWeight: '600', color: '#6c757d', margin: '6px 0 0 0' }}>
@@ -443,7 +497,7 @@ const Cart = () => {
                   ⚠️ Insufficient credits
                 </p>
                 <p style={{ margin: '4px 0 0 0', fontSize: '13px', color: '#ef4444' }}>
-                  You need {(cartTotal - walletBalance).toLocaleString()} more credits to complete this purchase
+                  You need {(payableCredits - walletBalance).toLocaleString()} more credits to complete this purchase
                 </p>
                 <button 
                   onClick={() => navigate('/wallet')} 
@@ -457,6 +511,10 @@ const Cart = () => {
             {/* Order Summary */}
             <div style={{ backgroundColor: '#fff', borderRadius: '20px', padding: '24px', boxShadow: '0 2px 12px rgba(0,0,0,0.06)' }}>
               <h3 style={{ fontSize: '16px', fontWeight: '700', color: '#1a1a2e', margin: '0 0 16px 0' }}>Order Summary</h3>
+              <p style={{ fontSize: 13, color: '#64748b' }}>Prices are refreshed before confirmation. Credits are not rupees.</p>
+              {cartItems.every(item => typeof item.upiPrice === 'number' && item.upiPrice > 0) && (
+                <p>Direct UPI total: ₹{(Math.round(cartItems.reduce((sum, item) => sum + item.upiPrice * item.quantity, 0) * 100) / 100).toLocaleString('en-IN')}</p>
+              )}
               
               <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '12px' }}>
                 <span style={{ color: '#6c757d' }}>Items ({cartItems.reduce((sum, i) => sum + (i.quantity || 1), 0)})</span>
@@ -526,6 +584,8 @@ const Cart = () => {
                   onPay={submitPlanUpiAttempt}
                   onBack={closePlanUpi}
                   onDone={finishPlanUpi}
+                  paymentEligibility={planUpi.paid?.paymentEligibility}
+                  onResumePayment={() => resumePlanPayment()}
                 />
               </div>
             </div>
@@ -536,7 +596,7 @@ const Cart = () => {
                   <p className="cart-modal-kicker">Checkout</p>
                   <h2 id="checkout-title" className="cart-modal-title">Confirm Order</h2>
                   <p className="cart-modal-sub">
-                    {modalItems.length} plan{modalItems.length === 1 ? '' : 's'} · {cartTotal.toLocaleString()} credits
+                    {modalItems.length} plan{modalItems.length === 1 ? '' : 's'} · {formatSelected(selectedTotal)}
                   </p>
                 </div>
                 <button
@@ -559,16 +619,25 @@ const Cart = () => {
                     {modalItems.map(item => (
                       <div key={item.id} className="cart-summary-row">
                         <span>{item.title}{(item.quantity || 1) > 1 ? ` ×${item.quantity}` : ''}</span>
-                        <span>{((item.price || 0) * (item.quantity || 1)).toLocaleString()} credits</span>
+                        <span>{formatSelected(paymentMethod === 'UPI' ? (item.upiPrice == null ? null : Math.round(item.upiPrice * item.quantity * 100) / 100) : item.price * item.quantity)}</span>
                       </div>
                     ))}
                     <div className="cart-summary-total">
                       <span>Total payable</span>
-                      <span>{cartTotal.toLocaleString()} credits</span>
+                      <span>{formatSelected(selectedTotal)}</span>
                     </div>
                   </div>
                 </section>
 
+                {modalItems.map(item => (
+                  <details key={item.id} style={{ marginBottom: 12 }}>
+                    <summary>{item.title} — scope and conditions</summary>
+                    <DirectUpiPrice plan={item} />
+                    <p>Credit price: {item.price.toLocaleString()} credits per package</p>
+                    <PlanTerms plan={item} showScope />
+                  </details>
+                ))}
+                <p className="cart-section-hint">Review the <a href="/legal/terms-of-service" target="_blank" rel="noreferrer">Terms</a>, <a href="/legal/privacy-policy" target="_blank" rel="noreferrer">Privacy Policy</a> and <a href="/legal/refund-policy" target="_blank" rel="noreferrer">cancellation/refund conditions</a> before confirming.</p>
                 <section className="cart-section" aria-labelledby="checkout-payment">
                   <h3 id="checkout-payment" className="cart-section-title">
                     <span className="cart-step">2</span> Payment method
@@ -604,7 +673,7 @@ const Cart = () => {
                         <span className="cart-pay-meta">Subscription credits are used first, then wallet credits.</span>
                         {insufficientBalance && (
                           <span className="cart-pay-warn">
-                            Need {(cartTotal - walletBalance).toLocaleString()} more credits for this order.
+                            Need {(payableCredits - walletBalance).toLocaleString()} more credits for this order.
                           </span>
                         )}
                         {balanceError && <span className="cart-pay-warn">{balanceError}</span>}
@@ -623,14 +692,14 @@ const Cart = () => {
                       role="radio"
                       aria-checked={paymentMethod === 'UPI'}
                       onClick={() => { setPaymentMethod('UPI'); setSubmitError(''); }}
-                      disabled={purchasing || planUpi.loading}
+                      disabled={purchasing || planUpi.loading || !upiAvailable}
                       className={`cart-pay${paymentMethod === 'UPI' ? ' cart-pay--on' : ''}`}
                     >
                       <span className="cart-pay-icon" aria-hidden="true">📲</span>
                       <span className="cart-pay-body">
                         <span className="cart-pay-title">Pay via UPI</span>
                         <span className="cart-pay-sub">
-                          Pay ₹{cartTotal.toLocaleString()} with GPay, PhonePe or Paytm
+                          {upiAvailable ? `Pay ₹${upiTotal.toLocaleString('en-IN')} with GPay, PhonePe or Paytm` : 'Direct UPI pricing awaiting Admin configuration'}
                         </span>
                         <span className="cart-pay-meta">
                           Nothing is deducted now. Tasks are created only after an admin verifies the payment.
@@ -649,7 +718,7 @@ const Cart = () => {
                     >
                       <span className="cart-pay-icon" aria-hidden="true">💳</span>
                       <span className="cart-pay-body">
-                        <span className="cart-pay-title">Card – 5% extra</span>
+                        <span className="cart-pay-title">Card — unavailable</span>
                         <span className="cart-pay-sub">Debit / credit card payments are not enabled yet</span>
                       </span>
                     </button>

@@ -74,11 +74,11 @@ const Notifications = () => {
       // Admin "turn on notifications" reminder → deep-link into the existing enable flow
       navigate('/profile?enablePush=1');
     } else if (entityType === 'ORDER') {
-      navigate('/orders');
+      navigate(entityId ? `/orders?orderId=${encodeURIComponent(entityId)}` : '/orders');
     } else if (entityType === 'TASK' && entityId) {
       navigate(`/tasks/${entityId}?scrollToChat=true`);
     } else if (entityType === 'TICKET') {
-      navigate('/tickets');
+      navigate(entityId ? `/tickets/${encodeURIComponent(entityId)}` : '/tickets');
     } else if (entityType === 'PLAN_INQUIRY') {
       // Plan Support Chat: open the exact plan and auto-open its chat modal.
       navigate(entityId ? `/plans/${encodeURIComponent(entityId)}?chat=1` : '/plans');
@@ -86,8 +86,8 @@ const Notifications = () => {
       navigate('/wallet');
     } else if (notif.type?.includes('TASK')) {
       navigate('/tasks');
-    } else if (notif.type?.includes('NOTICE')) {
-      navigate('/dashboard');
+    } else if (entityType === 'NOTICE' || notif.type?.includes('NOTICE')) {
+      navigate(entityId ? `/dashboard?noticeId=${encodeURIComponent(entityId)}` : '/dashboard');
     } else {
       navigate('/dashboard');
     }

@@ -20,6 +20,8 @@ const subscriptionRequestSchema = new mongoose.Schema(
       required: true,
     },
     // Snapshot of plan details at time of request
+    // Prospective pool only. Missing historical values retain the original subscription behavior.
+    creditPool: { type: String, enum: ['WALLET', 'SUBSCRIPTION'] },
     planName: {
       type: String,
       required: true,

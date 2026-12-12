@@ -65,6 +65,10 @@ const walletTransactionSchema = new mongoose.Schema(
   }
 );
 
+// Compound indexes for efficient queries
+walletTransactionSchema.index({ walletId: 1, createdAt: -1 });
+walletTransactionSchema.index({ walletId: 1, type: 1 });
+
 // IMMUTABLE: Prevent updates and deletes at schema level
 // EXCEPTION: Allow updating ONLY isHidden field for admin visibility control
 walletTransactionSchema.pre('updateOne', function () {

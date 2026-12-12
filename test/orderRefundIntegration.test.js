@@ -72,6 +72,9 @@ function rejectionFixture({ concurrent = false, extra = {}, failAt = null, claim
   });
   const fn = handler('admin', 'post', '/orders/:orderId/reject', {
     mongoose: { startSession },
+    creditLots: { managed: session => ({ session }), reverse: async ({ session, ledger, walletCredits, subscriptionCredits }) => {
+      check(session); assert.equal(ledger.credits, walletCredits + subscriptionCredits); fail('allocation');
+    } },
     Order: {
       findById: orderId => ({ session: async session => {
         assert.equal(orderId, id.order); assert.ok(session.active);
@@ -141,7 +144,7 @@ for (const [label, extra, refunds] of [
   });
 }
 
-for (const failAt of ['claim', 'ledger', 'wallet', 'save', 'commit']) {
+for (const failAt of ['claim', 'ledger', 'wallet', 'allocation', 'save', 'commit']) {
   test(`failure at ${failAt} rolls back the entire rejection; retry refunds once (simulated)`, async () => {
     const f = rejectionFixture({ failAt });
     const before = plain(f.state);
@@ -278,6 +281,7 @@ for (const route of ['/orders', '/orders/:orderId']) {
         findOne: filter => { assert.equal(filter.clientId, id.admin); return query(snapshots[3]); },
       },
       getOrderPaymentEligibility: () => ({ canPay: false }),
+      clientOrderItems: require('../src/utils/planCommerce').clientOrderItems,
     });
     const result = await invoke(fn);
     assert.equal(result.code, 200);

@@ -66,15 +66,18 @@ const ENTITY_TYPES = Object.freeze({
 });
 
 async function getNotificationsForUser(userId, options = {}) {
-  const { unreadOnly = false } = options;
+  const { unreadOnly = false, limit = 50 } = options;
   
   const query = { recipientId: userId };
   if (unreadOnly) {
     query.isRead = false;
   }
   
+  // Limit results and use .lean() for faster plain-object output
   return await Notification.find(query)
     .sort({ createdAt: -1 })
+    .limit(limit)
+    .lean()
     .exec();
 }
 

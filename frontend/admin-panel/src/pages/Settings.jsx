@@ -1,10 +1,12 @@
 import React, { useState, useEffect } from 'react';
 import api from '../services/api';
+import PublicationPanel from '../components/PublicationPanel';
 import Header from '../components/Header';
 
 const Settings = () => {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [contentVersion, setContentVersion] = useState(null);
   const [toast, setToast] = useState(null);
   const [formData, setFormData] = useState({
     agencyName: '',
@@ -55,6 +57,9 @@ const Settings = () => {
     try {
       setLoading(true);
       const res = await api.get('/admin/settings');
+      const review = await api.get('/admin/publication/identity/global').catch(() => null);
+      setContentVersion(review?.data?.version || null);
+      res.data.settings = { ...res.data.settings, ...(review?.data?.draft?.values || {}) };
       setFormData({
         agencyName: res.data.settings.agencyName || '',
         agencyAddress: res.data.settings.agencyAddress || '',
@@ -140,12 +145,14 @@ const Settings = () => {
     }
     try {
       setSaving(true);
-      const res = await api.patch('/admin/settings', formData);
+      const res = await api.patch('/admin/settings', { ...formData, _contentVersion: contentVersion });
+      setContentVersion(res.data.settings?.updatedAt || null);
       setSavedDownloadApp({
         enabled: Boolean(res.data.settings?.downloadApp?.enabled),
         url: res.data.settings?.downloadApp?.url || '',
       });
-      setToast({ type: 'success', message: 'Settings saved successfully!' });
+      window.dispatchEvent(new Event('content-draft-saved'));
+      setToast({ type: 'success', message: 'Public identity saved as draft. Operational settings saved. Review before publication.' });
     } catch (err) {
       setToast({ type: 'error', message: err.response?.data?.error || 'Failed to save settings' });
     } finally {
@@ -224,6 +231,7 @@ const Settings = () => {
   return (
     <div style={{ minHeight: '100vh', backgroundColor: '#f8fafc' }}>
       <Header />
+      <PublicationPanel kind="identity" id="global" />
       
       {/* Toast */}
       {toast && (
@@ -872,7 +880,7 @@ const Settings = () => {
                 onChange={(e) => handleChange('upiEnabled', e.target.checked)}
                 style={{ width: '18px', height: '18px', cursor: 'pointer' }}
               />
-              Enable UPI recharge (dynamic QR + "I've Paid")
+              Enable UPI recharge (dynamic QR + Pay button)
             </label>
           </div>
 

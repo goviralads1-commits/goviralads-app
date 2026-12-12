@@ -564,14 +564,14 @@ const Dashboard = () => {
           api.get('/admin/orders', { params }).catch(() => ({ data: { orders: [] } }))
         ]);
         const items = [
-          ...(wtRes.data?.transactions || []).filter(t => ['RECHARGE_APPROVED', 'CREDIT'].includes(t.type)).map(t => ({
+          ...(wtRes.data?.transactions || []).filter(t => t.type === 'RECHARGE_APPROVED').map(t => ({
             label: `Recharge ${t.type}`,
             amount: t.amount || 0,
             client: '—',
             date: t.createdAt ? new Date(t.createdAt).toLocaleDateString('en-IN', { day: '2-digit', month: 'short' }) : '-'
           })),
-          ...(ordRes.data?.orders || []).filter(o => o.orderStatus !== 'REJECTED').map(o => ({
-            label: `Order ${o.orderNumber || ''}`,
+          ...(ordRes.data?.orders || []).filter(o => o.paymentMethod === 'UPI' && o.paymentStatus === 'PAID' && o.approvedAt).map(o => ({
+            label: `UPI Order ${o.orderId || ''}`,
             amount: o.totalAmount || 0,
             client: '—',
             date: o.createdAt ? new Date(o.createdAt).toLocaleDateString('en-IN', { day: '2-digit', month: 'short' }) : '-'
@@ -1046,7 +1046,7 @@ const Dashboard = () => {
 
               {/* Row 2: Financial Metrics */}
               {/* Amount Received - CLICKABLE (same drill-down as old Total Revenue card) */}
-              <div onClick={() => openDrillModal('revenue', 'Revenue Breakdown')} style={{ background: 'linear-gradient(135deg, #22c55e 0%, #16a34a 100%)', borderRadius: '16px', padding: '16px', color: '#fff', cursor: 'pointer', position: 'relative' }}>
+              <div onClick={() => openDrillModal('revenue', 'Payment Receipts (not recognized revenue)')} style={{ background: 'linear-gradient(135deg, #22c55e 0%, #16a34a 100%)', borderRadius: '16px', padding: '16px', color: '#fff', cursor: 'pointer', position: 'relative' }}>
                 <div style={{ width: '32px', height: '32px', borderRadius: '10px', backgroundColor: 'rgba(255,255,255,0.2)', display: 'flex', alignItems: 'center', justifyContent: 'center', marginBottom: '8px' }}>
                   <span style={{ fontSize: '16px' }}>💰</span>
                 </div>
@@ -1190,13 +1190,14 @@ const Dashboard = () => {
               {(analytics.services?.top5 || []).length > 0 && (
                 <div style={{ backgroundColor: '#fff', borderRadius: '12px', padding: '16px', border: '1px solid #e2e8f0' }}>
                   <h4 style={{ fontSize: '13px', fontWeight: '600', color: '#64748b', margin: '0 0 12px 0', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Top Services</h4>
+                  <p style={{ fontSize: 12, color: '#64748b' }}>Credit consumption is not additional cash revenue. Profit and tax recognition require the order evidence and CA review.</p>
                   <div style={{ overflowX: 'auto' }}>
                     <table style={{ width: '100%', borderCollapse: 'collapse' }}>
                       <thead>
                         <tr style={{ borderBottom: '1px solid #f1f5f9' }}>
                           <th style={{ textAlign: 'left', padding: '6px 4px', fontSize: '11px', fontWeight: '600', color: '#94a3b8' }}>Service</th>
                           <th style={{ textAlign: 'right', padding: '6px 4px', fontSize: '11px', fontWeight: '600', color: '#94a3b8' }}>Orders</th>
-                          <th style={{ textAlign: 'right', padding: '6px 4px', fontSize: '11px', fontWeight: '600', color: '#94a3b8' }}>Revenue</th>
+                          <th style={{ textAlign: 'right', padding: '6px 4px', fontSize: '11px', fontWeight: '600', color: '#94a3b8' }}>Verified UPI / credits</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -1204,7 +1205,7 @@ const Dashboard = () => {
                           <tr key={i} style={{ borderBottom: '1px solid #f8fafc' }}>
                             <td style={{ padding: '6px 4px', fontSize: '12px', fontWeight: '500', color: '#334155', maxWidth: '150px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{s.serviceName}</td>
                             <td style={{ textAlign: 'right', padding: '6px 4px', fontSize: '12px', color: '#3b82f6', fontWeight: '600' }}>{s.totalOrders}</td>
-                            <td style={{ textAlign: 'right', padding: '6px 4px', fontSize: '12px', color: '#22c55e', fontWeight: '600' }}>₹{(s.totalRevenue || 0).toLocaleString('en-IN')}</td>
+                            <td style={{ textAlign: 'right', padding: '6px 4px', fontSize: '12px', color: '#22c55e', fontWeight: '600' }}>₹{(s.upiReceived || 0).toLocaleString('en-IN')} UPI / {(s.creditsConsumed || 0).toLocaleString('en-IN')} credits</td>
                           </tr>
                         ))}
                       </tbody>

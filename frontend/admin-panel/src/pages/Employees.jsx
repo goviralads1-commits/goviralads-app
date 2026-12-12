@@ -21,6 +21,8 @@ const Employees = () => {
   });
   const [saving, setSaving] = useState(false);
   const [toast, setToast] = useState({ show: false, message: '', type: 'success' });
+  // Track currently-linked user when editing (so dropdown shows them even if not in availableUsers)
+  const [currentLinkedUser, setCurrentLinkedUser] = useState(null);
 
   useEffect(() => {
     fetchEmployees();
@@ -32,6 +34,15 @@ const Employees = () => {
     try {
       setLoading(true);
       const res = await api.get('/admin/employees');
+      console.log("===== FETCH EMPLOYEES =====");
+      console.table(
+        (res.data.employees || []).map(e => ({
+          id: e.id,
+          name: e.name,
+          identifier: e.identifier,
+          userId: e.userId,
+        }))
+      );
       setEmployees(res.data.employees || []);
     } catch (err) {
       showToast('Failed to load employees', 'error');
@@ -75,10 +86,13 @@ const Employees = () => {
       userId: '',
     });
     setEditingEmployee(null);
+    setCurrentLinkedUser(null);
     setShowCreateModal(true);
   };
 
   const handleEdit = (emp) => {
+    console.log("===== HANDLE EDIT =====");
+    console.log(emp);
     setFormData({
       name: emp.name || '',
       identifier: emp.identifier || '',
@@ -91,6 +105,22 @@ const Employees = () => {
     });
     setEditingEmployee(emp);
     setShowCreateModal(true);
+    // Resolve currently linked user for dropdown display
+    if (emp.userId) {
+      const found = availableUsers.find(u => u.id === emp.userId);
+      if (found) {
+        setCurrentLinkedUser(found);
+      } else {
+        // Fetch linked user details (they won't be in availableUsers since already linked)
+        api.get(`/admin/users/${emp.userId}`).then(res => {
+          setCurrentLinkedUser({ id: emp.userId, identifier: res.data.user?.identifier || 'Unknown', name: res.data.user?.profile?.name || '' });
+        }).catch(() => {
+          setCurrentLinkedUser({ id: emp.userId, identifier: 'User ID: ' + emp.userId, name: '' });
+        });
+      }
+    } else {
+      setCurrentLinkedUser(null);
+    }
   };
 
   const handleSave = async () => {
@@ -119,7 +149,15 @@ const Employees = () => {
       };
 
       if (editingEmployee) {
-        await api.patch(`/admin/employees/${editingEmployee.id}`, payload);
+        console.log("===== PATCH PAYLOAD =====");
+        console.log(payload);
+        console.log(editingEmployee);
+        const patchRes = await api.patch(`/admin/employees/${editingEmployee.id}`, payload);
+        console.log("===== PATCH RESPONSE =====");
+        console.log(patchRes.data.employee);
+        const verify = await api.get(`/admin/employees/${editingEmployee.id}`);
+        console.log("===== VERIFY SINGLE =====");
+        console.log(verify.data.employee);
         showToast('Employee updated');
       } else {
         await api.post('/admin/employees', payload);
@@ -474,6 +512,11 @@ const Employees = () => {
                     }}
                   >
                     <option value="">-- No User Linked --</option>
+                    {currentLinkedUser && formData.userId === currentLinkedUser.id && !availableUsers.find(u => u.id === currentLinkedUser.id) && (
+                      <option key={currentLinkedUser.id} value={currentLinkedUser.id}>
+                        {currentLinkedUser.name || currentLinkedUser.identifier} ({currentLinkedUser.identifier}) — current
+                      </option>
+                    )}
                     {availableUsers.map(user => (
                       <option key={user.id} value={user.id}>
                         {user.name || user.identifier} ({user.identifier})

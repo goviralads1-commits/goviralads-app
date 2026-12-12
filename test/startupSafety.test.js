@@ -10,6 +10,9 @@ const vm = require('node:vm');
 
 const root = path.resolve(__dirname, '..');
 const readSource = file => fs.readFileSync(path.join(root, file), 'utf8');
+// Pure data module (no imports of its own), injected as an explicit VM mock so
+// the sandbox still performs no real application require.
+const { buildLegalDefaults } = require('../src/config/legalDefaults');
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const duplicate = () => Object.assign(new Error('Duplicate fixture key'), { code: 11000 });
 const query = work => ({ exec: async () => work() });
@@ -23,6 +26,8 @@ for (const file of [
   'src/server.js', 'src/models/seedWallets.js', 'src/models/LegalPage.js',
   'src/models/Settings.js', 'src/services/reminderService.js',
   'src/services/reminderScheduler.js', 'test/startupSafety.test.js', 'test_login.js',
+  'src/config/legalDefaults.js', 'src/services/legalContentService.js',
+  'src/scripts/refreshLegalPages.js',
 ]) {
   test(`syntax check without execution: ${file}`, () => {
     new vm.Script(readSource(file), { filename: file });
@@ -179,7 +184,10 @@ test('seed creation errors propagate unless the expected concurrent record exist
 
 function legalFixture() {
   const pages = new Map();
-  const model = load('src/models/LegalPage.js', { mongoose: schemaMock() }).api;
+  const model = load('src/models/LegalPage.js', {
+    mongoose: schemaMock(),
+    '../config/legalDefaults': { buildLegalDefaults },
+  }).api;
   let inserts = 0;
   model.exists = async ({ slug }) => pages.has(slug);
   model.create = async page => {
@@ -199,8 +207,8 @@ test('legal initialization preserves customized content, publication state, and 
   await Promise.all([f.model.ensureDefaults(), f.model.ensureDefaults()]);
   await f.model.ensureDefaults();
   assert.deepEqual(existing, snapshot);
-  assert.equal(f.pages.size, 5);
-  assert.equal(f.inserts(), 4);
+  assert.equal(f.pages.size, 6);
+  assert.equal(f.inserts(), 5);
 });
 
 test('legal initialization propagates failures and unmatched duplicate-key errors', async () => {

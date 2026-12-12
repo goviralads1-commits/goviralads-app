@@ -51,19 +51,24 @@ function update(doc, changes) {
 }
 function transactional(state) {
   let tail = Promise.resolve();
-  return { startSession: async () => ({
-    withTransaction: async work => {
-      const prior = tail;
-      let release;
-      tail = new Promise(resolve => { release = resolve; });
-      await prior;
-      const before = copy(state);
-      try { return await work(); }
-      catch (error) { Object.assign(state, before); throw error; }
-      finally { release(); }
-    },
-    endSession: async () => {},
-  }) };
+  return { startSession: async () => {
+    let active = false;
+    return {
+      inTransaction: () => active,
+      withTransaction: async work => {
+        const prior = tail;
+        let release;
+        tail = new Promise(resolve => { release = resolve; });
+        await prior;
+        const before = copy(state);
+        active = true;
+        try { return await work(); }
+        catch (error) { Object.assign(state, before); throw error; }
+        finally { active = false; release(); }
+      },
+      endSession: async () => {},
+    };
+  } };
 }
 
 test('every backend module parses without executing application startup', () => {
@@ -124,15 +129,16 @@ test('explicit bootstrap creates once under concurrency and never logs fixture p
   assert.ok(!JSON.stringify(f.logs).includes('fixture-hash'));
 });
 
-function expiryFixture(failLedger = false) {
+function expiryFixture(failLedger = false, failAllocation = false) {
   const now = new Date('2030-01-05T12:00:00Z');
   const state = {
     wallets: [{ _id: 'wallet', clientId: 'client', subscriptionExpiresAt: new Date('2030-01-01'),
       subscriptionCredits: 19, walletCredits: 31, balance: 7 }],
     subs: [{ userId: 'client', isActive: true, expiresAt: new Date('2030-01-01'), creditsRemaining: 19 }],
-    ledger: [], notifications: [],
+    ledger: [], allocations: [], notifications: [],
   };
   const mongoose = transactional(state);
+  let ledgerSession;
   const mocks = {
     mongoose,
     '../models/UserSubscription': {
@@ -157,9 +163,30 @@ function expiryFixture(failLedger = false) {
       TRANSACTION_TYPES: { SUBSCRIPTION_EXPIRED: 'SUBSCRIPTION_EXPIRED' },
       WalletTransaction: { create: async (docs, options) => {
         assert.ok(options.session);
+        assert.equal(options.session.inTransaction(), true);
         if (failLedger) throw new Error('fixture ledger failure');
-        state.ledger.push(...copy(docs));
+        ledgerSession = options.session;
+        const rows = docs.map((doc, index) => ({ ...copy(doc), _id: `expiry-${state.ledger.length + index}` }));
+        state.ledger.push(...rows);
+        return rows;
       } },
+    },
+    './creditLotService': {
+      managed: session => {
+        assert.equal(session.inTransaction(), true);
+        return { session, creditAccountingManaged: true };
+      },
+      consume: async ({ walletId, ledger, walletCredits = 0, subscriptionCredits, kind, session }) => {
+        assert.equal(session, ledgerSession);
+        assert.equal(session.inTransaction(), true);
+        assert.equal(kind, 'EXPIRY');
+        assert.equal(walletCredits, 0);
+        assert.equal(walletId, ledger.walletId);
+        assert.equal(ledger.credits, -subscriptionCredits);
+        assert.ok(ledger._id);
+        if (failAllocation) throw new Error('fixture allocation failure');
+        state.allocations.push({ ledgerId: ledger._id, walletId, subscriptionCredits, kind });
+      },
     },
     '../models/Notification': { create: async (docs, options) => {
       assert.ok(options.session); state.notifications.push(...copy(docs));
@@ -181,12 +208,20 @@ test('expiry commits exactly one ledger/notification across concurrent and repea
   assert.equal(f.state.ledger[0].credits, -19);
   assert.equal(f.state.ledger[0].amount, 0);
   assert.equal(f.state.notifications.length, 1);
+  assert.equal(f.state.allocations.length, 1);
+  assert.equal(f.state.allocations[0].ledgerId, f.state.ledger[0]._id);
   assert.equal(f.state.subs[0].isActive, false);
 });
 test('ledger failure rolls back wallet, legacy subscription, and notification together', async () => {
   const f = expiryFixture(true);
   const before = copy(f.state);
   await assert.rejects(f.run(), /ledger failure/);
+  assert.deepEqual(f.state, before);
+});
+test('expiry allocation failure rolls back ledger, balance and notifications together', async () => {
+  const f = expiryFixture(false, true);
+  const before = copy(f.state);
+  await assert.rejects(f.run(), /allocation failure/);
   assert.deepEqual(f.state, before);
 });
 test('expiry rechecks renewed wallets inside transaction and has no standalone fallback', async () => {

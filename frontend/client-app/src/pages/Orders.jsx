@@ -1,7 +1,10 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import api from '../services/api';
 import Header from '../components/Header';
+import PlanTerms from '../components/PlanTerms';
+import { useOrderNotifications } from '../context/OrderNotificationsContext';
+import { canPayOrder } from '../utils/pendingPlanPayments';
 
 const ORDER_STATUSES = ['ALL', 'PENDING_APPROVAL', 'APPROVED', 'REJECTED', 'IN_PROGRESS', 'COMPLETED'];
 
@@ -52,44 +55,35 @@ const Orders = () => {
   const [searchParams] = useSearchParams();
   const initialOrderId = searchParams.get('orderId');
   
-  const [orders, setOrders] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
+  const { orders: allOrders, ready, error: loadError, notice, openPaymentWindow, openingId, refreshOrders, pausePopups } = useOrderNotifications();
+  const loading = !ready && !loadError;
+  const error = loadError || notice;
   const [statusFilter, setStatusFilter] = useState('ALL');
+  const orders = useMemo(() => statusFilter === 'ALL' ? allOrders
+    : allOrders.filter(order => order.orderStatus === statusFilter), [allOrders, statusFilter]);
+  const openedLink = useRef(null);
   const [selectedOrder, setSelectedOrder] = useState(null);
+  const currentOrder = allOrders.find(order => order.id === selectedOrder?.id);
   const [showDetailModal, setShowDetailModal] = useState(false);
   const [detailLoading, setDetailLoading] = useState(false);
 
-  // Fetch orders
-  const fetchOrders = useCallback(async () => {
-    setLoading(true);
-    try {
-      const res = await api.get('/client/orders', {
-        params: statusFilter !== 'ALL' ? { status: statusFilter } : {}
-      });
-      setOrders(res.data.orders || []);
-      setError(null);
-    } catch (err) {
-      console.error('Failed to fetch orders:', err);
-      setError(err.response?.data?.error || 'Failed to fetch orders');
-    } finally {
-      setLoading(false);
-    }
-  }, [statusFilter]);
+  React.useLayoutEffect(() => {
+    pausePopups('order-details', showDetailModal || Boolean(initialOrderId && openedLink.current !== initialOrderId && !ready && !loadError));
+    return () => pausePopups('order-details', false);
+  }, [showDetailModal, initialOrderId, ready, loadError, pausePopups]);
 
-  useEffect(() => {
-    fetchOrders();
-  }, [fetchOrders]);
-
+  // All history is shared with the app shell; local filtering adds no list API call.
   // Open order detail if orderId is in URL
   useEffect(() => {
-    if (initialOrderId && orders.length > 0) {
-      const order = orders.find(o => o.id === initialOrderId || o._id === initialOrderId);
+    if (!initialOrderId) openedLink.current = null;
+    if (initialOrderId && openedLink.current !== initialOrderId) {
+      const order = allOrders.find(o => o.id === initialOrderId || o._id === initialOrderId);
       if (order) {
+        openedLink.current = initialOrderId;
         openOrderDetail(order);
       }
     }
-  }, [initialOrderId, orders]);
+  }, [initialOrderId, allOrders]);
 
   // Fetch full order details including linked tasks
   const openOrderDetail = async (order) => {
@@ -114,8 +108,9 @@ const Orders = () => {
     });
   };
 
-  const formatCurrency = (amount) => {
-    return `${(amount || 0).toLocaleString('en-IN')} credits`;
+  const formatCurrency = (amount, method = selectedOrder?.paymentMethod) => {
+    const value = (amount ?? 0).toLocaleString('en-IN', { maximumFractionDigits: 2 });
+    return method === 'UPI' ? `₹${value}` : `${value} credits`;
   };
 
   const rejectedRefundNotice = getRejectedOrderRefundNotice(selectedOrder, formatCurrency);
@@ -165,6 +160,7 @@ const Orders = () => {
             color: '#dc2626', marginBottom: '20px', textAlign: 'center'
           }}>
             {error}
+            {loadError && <button type="button" onClick={() => refreshOrders({ force: true }).catch(() => {})} style={{ marginLeft: '12px' }}>Retry</button>}
           </div>
         )}
 
@@ -220,7 +216,7 @@ const Orders = () => {
                       {order.orderId}
                     </h3>
                     <p style={{ fontSize: '13px', color: '#64748b', margin: 0 }}>
-                      {order.items?.length || 0} item(s) • {formatCurrency(order.totalAmount)}
+                      {order.items?.length || 0} item(s) • {formatCurrency(order.totalAmount, order.paymentMethod)}
                     </p>
                   </div>
                   <span style={{
@@ -296,7 +292,7 @@ const Orders = () => {
           display: 'flex', alignItems: 'center', justifyContent: 'center',
           zIndex: 1001, padding: '20px'
         }}>
-          <div style={{
+          <div role="dialog" aria-modal="true" aria-label="Order details" style={{
             backgroundColor: '#fff', borderRadius: '24px',
             maxWidth: '560px', width: '100%', maxHeight: '90vh',
             overflowY: 'auto', position: 'relative'
@@ -371,6 +367,12 @@ const Orders = () => {
                     </div>
                   </div>
 
+                  {selectedOrder.items?.map((item, index) => item.planSnapshot && (
+                    <details key={`scope-${index}`} style={{ marginBottom: 14 }}>
+                      <summary>{item.planTitle} — purchased scope and conditions</summary>
+                      <PlanTerms plan={item.planSnapshot} showScope />
+                    </details>
+                  ))}
                   {/* Order Total */}
                   <div style={{
                     backgroundColor: '#f0fdf4', borderRadius: '12px', padding: '16px',
@@ -519,6 +521,15 @@ const Orders = () => {
                       <p style={{ margin: '4px 0 0', fontSize: '13px', color: '#92400e' }}>
                         You'll be notified once it's approved
                       </p>
+                      {selectedOrder.paymentMethod === 'UPI' && selectedOrder.paymentStatus === 'PENDING'
+                        && currentOrder?.orderStatus === 'PENDING_APPROVAL' && currentOrder?.paymentStatus === 'PENDING' && (
+                        <button type="button" disabled={Boolean(openingId)} onClick={() => {
+                          setShowDetailModal(false);
+                          openPaymentWindow(selectedOrder);
+                        }} style={{ marginTop: '12px', padding: '10px 14px', border: '1px solid #c7d2fe', borderRadius: '10px', color: '#4338ca', background: '#fff', cursor: 'pointer' }}>
+                          {!selectedOrder.paymentClaimed && canPayOrder(currentOrder) ? 'Pay Now' : 'View payment details'}
+                        </button>
+                      )}
                     </div>
                   )}
                 </>

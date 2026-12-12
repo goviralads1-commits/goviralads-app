@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useLayoutEffect, useCallback, useRef } from 'react';
 import { useNavigate, useLocation, useSearchParams } from 'react-router-dom';
 import Header from '../components/Header';
+import { DirectUpiPrice } from '../components/PlanTerms';
 import api from '../services/api';
 import DOMPurify from 'dompurify';
 import { useCart } from '../context/CartContext';
@@ -10,6 +11,12 @@ import { prefetchPlan } from '../services/planCache';
 import { buildPlanInquiryLink } from '../utils/whatsappInquiry';
 import PlanChatModal from '../components/PlanChatModal';
 import MediaFrame, { planMediaFit, PLAN_MEDIA_BACKGROUND } from '../components/MediaFrame';
+
+// Some plan names carry a numeric outcome ("20k+ views", "1M reach"). Under
+// Meta's advertising policies and our own terms such a figure is a campaign
+// target, never a promised result, so the card has to say so next to the claim.
+const OUTCOME_CLAIM = /\d[\d.,]*\s*[kKmM]?\+?\s*(views?|followers?|likes?|subscribers?|plays?|reach)\b/i;
+const hasOutcomeClaim = (title) => OUTCOME_CLAIM.test(String(title || ''));
 
 // Helper: Extract video thumbnail URL
 const getVideoThumbnail = (url) => {
@@ -250,7 +257,8 @@ const Plans = () => {
         title: plan.title,
         offerPrice: plan.offerPrice,
         creditCost: plan.creditCost,
-        price: plan.offerPrice || plan.creditCost || 0,
+        price: plan.offerPrice ?? plan.creditCost ?? 0,
+        upiPrice: plan.upiPrice ?? null,
         originalPrice: plan.originalPrice,
         icon: plan.icon,
         featureImage: plan.featureImage,
@@ -620,7 +628,7 @@ const Plans = () => {
               // Use thumbnail for videos, direct URL for images; fall back to featureImage
               // when a video thumbnail cannot be derived (never renders a broken cover)
               const displayUrl = coverMedia ? (getMediaDisplayUrl(coverMedia) || plan.featureImage || null) : (plan.featureImage || null);
-              const hasDiscount = plan.offerPrice && plan.creditCost && plan.offerPrice < plan.creditCost;
+              const hasDiscount = plan.offerPrice != null && plan.creditCost > 0 && plan.offerPrice < plan.creditCost;
               const discountPercent = hasDiscount ? Math.round((1 - plan.offerPrice / plan.creditCost) * 100) : 0;
               const saveAmount = hasDiscount ? (plan.creditCost - plan.offerPrice) : 0;
               
@@ -732,13 +740,13 @@ const Plans = () => {
                         </h4>
                         
                         {/* Price badge on fallback */}
-                        {(plan.offerPrice || plan.creditCost) && (
+                        {(plan.offerPrice ?? plan.creditCost) != null && (
                           <div style={{ 
                             marginTop: '12px', padding: '8px 16px', backgroundColor: 'rgba(255,255,255,0.2)',
                             borderRadius: '20px', backdropFilter: 'blur(8px)', position: 'relative', zIndex: 2
                           }}>
                             <span style={{ fontSize: '16px', fontWeight: '800', color: '#ffffff' }}>
-                              {plan.offerPrice || plan.creditCost} credits
+                              {plan.offerPrice ?? plan.creditCost} credits
                             </span>
                           </div>
                         )}
@@ -857,8 +865,15 @@ const Plans = () => {
                       />
                     )}
 
+                    <DirectUpiPrice plan={plan} />
+                    <p style={{ fontSize: 12, color: '#64748b', margin: '4px 0' }}>
+                      {hasOutcomeClaim(plan.title) ? 'The figure in this plan name is a campaign target, not a guarantee. ' : ''}
+                      {plan.estimatedResults ? `Estimated: ${plan.estimatedResults}. ` : ''}Campaign outcomes are estimates, not guarantees.
+                      {plan.campaignDurationDays ? ` ${plan.campaignDurationDays}-day campaign.` : ''}
+                      {plan.allInclusive === true ? ' All-inclusive for the stated scope.' : ''}
+                    </p>
                     {/* Row 3 — original price struck through, final price beside it. */}
-                    {(plan.offerPrice || plan.showCreditsToClient !== false) && (
+                    {(plan.offerPrice != null || plan.showCreditsToClient !== false) && (
                       <div className="plan-prices" style={{ display: 'flex', alignItems: 'baseline', flexWrap: 'wrap', gap: '8px', marginBottom: '8px' }}>
                         {hasDiscount && (
                           <span className="plan-price-old" style={{ fontSize: '12.5px', color: '#94a3b8', textDecoration: 'line-through', fontWeight: '500' }}>
@@ -866,7 +881,7 @@ const Plans = () => {
                           </span>
                         )}
                         <span className="plan-price-final" style={{ fontSize: '18px', fontWeight: '800', color: '#0f172a', letterSpacing: '-0.02em', lineHeight: 1.2 }}>
-                          {(plan.offerPrice || plan.creditCost) || 0} credits
+                          {plan.offerPrice ?? plan.creditCost ?? 0} credits
                         </span>
                       </div>
                     )}
@@ -1113,31 +1128,39 @@ const Plans = () => {
             max-height: none !important;
             border-right: none !important;
             border-bottom: 1px solid #eef2f6 !important;
-            padding: 10px 12px !important;
+            padding: 8px 10px !important;
             display: flex !important;
             flex-direction: row !important;
-            gap: 8px !important;
+            gap: 6px !important;
+            box-sizing: border-box !important;
             overflow-x: auto !important;
             overflow-y: hidden !important;
             -webkit-overflow-scrolling: touch !important;
             box-shadow: 0 2px 12px rgba(0,0,0,0.06) !important;
           }
           
-          /* Category items compact on mobile — 4 visible at ~360px width */
+          /* Category items compact on mobile — closer together, still readable */
           .category-rail > div {
             flex-shrink: 0 !important;
             margin: 0 !important;
-            padding: 8px 8px !important;
-            min-width: 70px !important;
-            border-radius: 14px !important;
+            padding: 6px 5px !important;
+            min-width: 54px !important;
+            border-radius: 12px !important;
           }
           
           /* Smaller category icons keep items tight without losing hierarchy */
           .category-rail .cat-icon {
-            width: 44px !important;
-            height: 44px !important;
-            border-radius: 12px !important;
-            margin-bottom: 6px !important;
+            width: 40px !important;
+            height: 40px !important;
+            border-radius: 11px !important;
+            margin-bottom: 4px !important;
+          }
+          
+          /* Trim the count pill so it does not widen the chip */
+          .category-rail > div > span + span {
+            font-size: 10px !important;
+            padding: 1px 6px !important;
+            margin-top: 2px !important;
           }
           
           /* Content area mobile spacing — slimmer sides so two cards fit per row */

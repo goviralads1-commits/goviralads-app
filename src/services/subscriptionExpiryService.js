@@ -1,6 +1,7 @@
 const mongoose = require('mongoose');
 const UserSubscription = require('../models/UserSubscription');
 const Wallet = require('../models/Wallet');
+const creditLots = require('./creditLotService');
 const { WalletTransaction, TRANSACTION_TYPES } = require('../models/WalletTransaction');
 const Notification = require('../models/Notification');
 const pushNotificationService = require('./pushNotificationService');
@@ -40,10 +41,10 @@ async function expireSubscriptions(now = new Date()) {
               subscriptionCredits: expiredCredits,
             },
             { $set: { subscriptionCredits: 0 } },
-            { new: false, session }
+            { new: false, ...creditLots.managed(session) }
           ).exec();
           if (!claimed) continue;
-          await WalletTransaction.create([{
+          const [expiryLedger] = await WalletTransaction.create([{
             walletId: wallet._id,
             type: TRANSACTION_TYPES.SUBSCRIPTION_EXPIRED,
             amount: 0,
@@ -51,6 +52,8 @@ async function expireSubscriptions(now = new Date()) {
             description: `Subscription credits expired (${expiredCredits} credits)`,
             referenceId: null,
           }], { session });
+          await creditLots.consume({ walletId: wallet._id, ledger: expiryLedger,
+            subscriptionCredits: expiredCredits, kind: 'EXPIRY', session });
           await Notification.create([{
             recipientId: wallet.clientId,
             title: 'Subscription Credits Expired',

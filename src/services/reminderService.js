@@ -62,7 +62,18 @@ const getReminderKey = (taskId, daysLeft) => {
 /**
  * Check and send reminders for a single task
  */
-const processTaskReminder = async (task, settings, clientAppUrl) => {
+const idOf = value => String(value?._id || value || '');
+const assignmentIds = task => [...new Set([task.assignedTo, ...(task.assignedUsers || []).map(entry => entry.userId)].filter(Boolean).map(idOf))];
+
+// One recipient lookup for the batch, never one client lookup per task.
+const getTaskReminderRecipients = async tasks => {
+  const assigned = [...new Set(tasks.flatMap(assignmentIds))];
+  return User.find({ status: 'ACTIVE', isDeleted: { $ne: true }, $or: [
+    { role: 'ADMIN', customRole: null }, { _id: { $in: assigned } },
+  ] }).select('identifier profile.email role customRole').lean().exec();
+};
+
+const processTaskReminder = async (task, settings, clientAppUrl, recipients = []) => {
   if (!task.deadline || !task.clientId) return;
 
   const daysLeft = daysUntilDeadline(task.deadline);
@@ -70,51 +81,47 @@ const processTaskReminder = async (task, settings, clientAppUrl) => {
   // Check if this day is in the reminder schedule
   if (!settings.reminderDays.includes(daysLeft)) return;
 
-  const reminderKey = getReminderKey(task._id, daysLeft);
-  
-  // Check if already sent today
-  if (sentReminders.has(reminderKey)) return;
-
+  const assigned = new Set(assignmentIds(task));
+  const eligibleRecipients = recipients.filter(user => idOf(user) !== idOf(task.clientId)
+    && ((user.role === 'ADMIN' && !user.customRole) || assigned.has(idOf(user))));
   try {
-    // Get client info
-    const client = await User.findById(task.clientId).select('identifier profile.email').exec();
-    if (!client) return;
-
-    const email = client.profile?.email || client.identifier;
-    if (!email || !email.includes('@')) return;
-
-    // Prepare reminder data
-    const reminderData = {
-      taskTitle: task.title,
-      deadline: new Date(task.deadline).toLocaleDateString(),
-      daysLeft,
-      customMessage: settings.customMessage,
-      taskUrl: `${clientAppUrl}/tasks/${task._id}`
-    };
-
-    const delivery = await deliverReminder({
-      scope: 'task-deadline', key: reminderKey,
-      recipientId: task.clientId, subjectId: task._id, entityCreatedAt: task.createdAt,
-      periodStart: new Date(new Date().toISOString().split('T')[0] + 'T00:00:00.000Z'),
-      email: emailService.buildTaskReminder(email, reminderData),
-      notification: {
-        recipientId: task.clientId,
-        type: NOTIFICATION_TYPES.TASK_REMINDER,
-        title: `Task Reminder: ${daysLeft === 0 ? 'Due Today!' : `${daysLeft} days left`}`,
-        message: `"${task.title}" ${daysLeft === 0 ? 'is due today!' : `is due in ${daysLeft} days`}`,
-        notifyByPush: true,
-        pushUrl: `/tasks/${task._id}`,
-        relatedEntity: { entityType: ENTITY_TYPES.TASK, entityId: task._id },
-      },
-      eligible: async (recipientId) => !!await Task.exists({
-        _id: task._id, clientId: recipientId,
-        status: { $in: ['ACTIVE', 'IN_PROGRESS', 'PENDING_APPROVAL'] },
-        deadline: { $eq: task.deadline, $gte: new Date() },
-      }) && !!await User.exists({ _id: recipientId }),
-    });
-    if (delivery.complete) sentReminders.set(reminderKey, true);
-    return { success: delivery.complete, taskId: task._id, daysLeft,
-      emailResult: { success: delivery.complete } };
+    let complete = true;
+    for (const recipient of eligibleRecipients) {
+      const reminderKey = `${getReminderKey(task._id, daysLeft)}-${idOf(recipient)}`;
+      if (sentReminders.has(reminderKey)) continue;
+      const email = recipient.profile?.email || recipient.identifier;
+      const appUrl = recipient.role === 'ADMIN' ? (process.env.ADMIN_APP_URL || clientAppUrl) : clientAppUrl;
+      const delivery = await deliverReminder({
+        scope: 'task-deadline', key: reminderKey,
+        recipientId: recipient._id, ownerClientId: task.clientId, subjectId: task._id, entityCreatedAt: task.createdAt,
+        periodStart: new Date(new Date().toISOString().split('T')[0] + 'T00:00:00.000Z'),
+        email: email?.includes('@') ? emailService.buildTaskReminder(email, {
+          taskTitle: task.title, deadline: new Date(task.deadline).toLocaleDateString(), daysLeft,
+          customMessage: settings.customMessage, taskUrl: `${appUrl}/tasks/${task._id}`,
+        }) : null,
+        notification: {
+          recipientId: recipient._id, type: NOTIFICATION_TYPES.TASK_REMINDER,
+          title: `Task Reminder: ${daysLeft === 0 ? 'Due Today!' : `${daysLeft} days left`}`,
+          message: `"${task.title}" ${daysLeft === 0 ? 'is due today!' : `is due in ${daysLeft} days`}`,
+          notifyByPush: true, pushUrl: `/tasks/${task._id}`,
+          relatedEntity: { entityType: ENTITY_TYPES.TASK, entityId: task._id },
+        },
+        eligible: async recipientId => {
+          const user = await User.findById(recipientId).select('role customRole status isDeleted').lean().exec();
+          if (!user || user.status !== 'ACTIVE' || user.isDeleted) return false;
+          const mainAdmin = user.role === 'ADMIN' && !user.customRole;
+          return !!await Task.exists({ _id: task._id, clientId: { $ne: recipientId },
+            isDeleted: { $ne: true }, isListedInPlans: { $ne: true },
+            status: { $in: ['ACTIVE', 'IN_PROGRESS', 'PENDING_APPROVAL', 'PENDING'] },
+            deadline: { $eq: task.deadline, $gte: new Date() },
+            ...(mainAdmin ? {} : { $or: [{ assignedTo: recipientId }, { 'assignedUsers.userId': recipientId }] }),
+          });
+        },
+      });
+      if (delivery.complete) sentReminders.set(reminderKey, true);
+      complete = complete && delivery.complete;
+    }
+    return { success: eligibleRecipients.length > 0 && complete, taskId: task._id, daysLeft };
   } catch (err) {
     console.error(`[REMINDER] Failed for task ${task._id}:`, err.message);
     return { success: false, taskId: task._id, error: err.message };
@@ -147,7 +154,8 @@ const performReminderCheck = async () => {
   cutoffDate.setDate(cutoffDate.getDate() + maxDays + 1);
 
   const tasks = await Task.find({
-    status: { $in: ['ACTIVE', 'IN_PROGRESS', 'PENDING_APPROVAL'] },
+    status: { $in: ['ACTIVE', 'IN_PROGRESS', 'PENDING_APPROVAL', 'PENDING'] },
+    isDeleted: { $ne: true }, isListedInPlans: { $ne: true },
     deadline: { 
       $exists: true, 
       $ne: null,
@@ -159,9 +167,10 @@ const performReminderCheck = async () => {
 
   console.log(`[REMINDER] Found ${tasks.length} tasks to check`);
 
+  const recipients = tasks.length ? await getTaskReminderRecipients(tasks) : [];
   const results = [];
   for (const task of tasks) {
-    const result = await processTaskReminder(task, settings, clientAppUrl);
+    const result = await processTaskReminder(task, settings, clientAppUrl, recipients);
     if (result) results.push(result);
   }
 
@@ -242,5 +251,7 @@ module.exports = {
   startReminderScheduler,
   stopReminderScheduler,
   getReminderSettings,
+  getTaskReminderRecipients,
+  processTaskReminder,
   DEFAULT_SETTINGS
 };

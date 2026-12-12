@@ -6,6 +6,7 @@ const Notification = require('../models/Notification');
 const emailService = require('./emailService');
 const { ENTITY_TYPES } = require('./notificationService');
 const { deliverReminder } = require('./reminderDeliveryService');
+const { getTaskReminderRecipients, processTaskReminder } = require('./reminderService');
 
 // Manual triggers and cron callbacks share one in-flight run per job in this process.
 const guardJob = (name, work) => {
@@ -91,18 +92,18 @@ const checkTaskDeadlines = guardJob('Task deadline check', async () => {
         $gte: now,
         $lte: futureDate
       },
-      status: { $nin: ['COMPLETE', 'CANCELLED'] }
-    }).populate('clientId', 'identifier');
-    
+      status: { $in: ['ACTIVE', 'IN_PROGRESS', 'PENDING_APPROVAL', 'PENDING'] },
+      isDeleted: { $ne: true }, isListedInPlans: { $ne: true },
+    });
+
     console.log(`[REMINDER] Found ${tasks.length} tasks with upcoming deadlines`);
-    
+    const recipients = tasks.length ? await getTaskReminderRecipients(tasks) : [];
+    const settings = {
+      reminderDays: Array.from({ length: reminderSettings.taskDeadline.daysBefore + 1 }, (_, day) => day),
+      customMessage: reminderSettings.taskDeadline.message,
+    };
     for (const task of tasks) {
-      if (!task.clientId || !task.clientId.identifier) continue;
-      
-      const daysLeft = Math.ceil((new Date(task.deadline) - now) / (1000 * 60 * 60 * 24));
-      
-      const delivery = await deliverTaskEmail(task, now, daysLeft, false);
-      if (delivery.complete) console.log(`[REMINDER] Deadline reminder accepted for task ${task._id}`);
+      await processTaskReminder(task, settings, process.env.CLIENT_APP_URL || 'http://localhost:3001', recipients);
     }
   } catch (error) {
     console.error('[REMINDER] Error checking task deadlines:', error.message);

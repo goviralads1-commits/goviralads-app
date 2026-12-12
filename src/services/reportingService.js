@@ -130,67 +130,112 @@ async function getTaskAnalyticsByTemplate() {
     .sort((a, b) => b.count - a.count);
 }
 
-// 6. Client Wallet Summary
+// 6. Client Wallet Summary (optimized: uses aggregation instead of fetching all transactions)
 async function getClientWalletSummary(clientId) {
   const wallet = await Wallet.findOne({ clientId }).exec();
   if (!wallet) return null;
 
   const currentBalance = calcBalance(wallet);
 
-  const transactions = await WalletTransaction.find({ walletId: wallet._id }).exec();
-
-  let lifetimeSpending = 0;
-  let lifetimeAdded = 0;
-
-  for (const t of transactions) {
-    const val = t.credits !== undefined && t.credits !== 0 ? t.credits : t.amount;
-    if (val > 0) {
-      lifetimeAdded += Math.abs(val);
-    } else if (val < 0) {
-      lifetimeSpending += Math.abs(val);
+  // Single aggregation pipeline replaces fetching ALL transactions + JS iteration
+  const [aggResult] = await WalletTransaction.aggregate([
+    { $match: { walletId: wallet._id } },
+    {
+      $group: {
+        _id: null,
+        lifetimeSpending: {
+          $sum: {
+            $cond: [
+              { $lt: [{ $ifNull: ['$credits', '$amount'] }, 0] },
+              { $abs: { $ifNull: ['$credits', '$amount'] } },
+              0
+            ]
+          }
+        },
+        lifetimeAdded: {
+          $sum: {
+            $cond: [
+              { $gt: [{ $ifNull: ['$credits', '$amount'] }, 0] },
+              { $abs: { $ifNull: ['$credits', '$amount'] } },
+              0
+            ]
+          }
+        }
+      }
     }
-  }
+  ]);
 
-  return { currentBalance, lifetimeSpending, lifetimeAdded };
+  return {
+    currentBalance,
+    lifetimeSpending: aggResult?.lifetimeSpending || 0,
+    lifetimeAdded: aggResult?.lifetimeAdded || 0,
+  };
 }
 
-// 7. Client Task Summary
+// 7. Client Task Summary (optimized: uses aggregation instead of fetching all tasks)
 async function getClientTaskSummary(clientId) {
-  const tasks = await Task.find({ clientId, isDeleted: { $ne: true } }).exec();
+  // Single aggregation replaces fetching ALL tasks + JS counting
+  const aggResult = await Task.aggregate([
+    { $match: { clientId: new mongoose.Types.ObjectId(clientId), isDeleted: { $ne: true } } },
+    {
+      $group: {
+        _id: '$status',
+        count: { $sum: 1 }
+      }
+    }
+  ]);
 
   const tasksByStatus = {};
-  for (const t of tasks) {
-    tasksByStatus[t.status] = (tasksByStatus[t.status] || 0) + 1;
+  let totalTasks = 0;
+  for (const row of aggResult) {
+    tasksByStatus[row._id] = row.count;
+    totalTasks += row.count;
   }
 
-  const totalTasks = tasks.length;
   const completed = tasksByStatus['COMPLETED'] || 0;
   const completionRate = totalTasks > 0 ? Math.round((completed / totalTasks) * 100) : 0;
 
   return { totalTasks, tasksByStatus, completionRate };
 }
 
-// 8. Client Recent Activity
+// 8. Client Recent Activity (optimized: parallel queries + aggregation)
 async function getClientRecentActivity(clientId, days = 7) {
-  const wallet = await Wallet.findOne({ clientId }).exec();
   const startDate = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
 
-  let spending = 0;
-  if (wallet) {
-    const transactions = await WalletTransaction.find({
-      walletId: wallet._id,
-      amount: { $lt: 0 },
+  // Run wallet spending aggregation and task count in parallel
+  const [walletAgg, tasksCreated] = await Promise.all([
+    Wallet.aggregate([
+      { $match: { clientId: new mongoose.Types.ObjectId(clientId) } },
+      { $limit: 1 },
+      { $lookup: {
+        from: 'wallettransactions',
+        let: { wid: '$_id' },
+        pipeline: [
+          { $match: {
+            $expr: {
+              $and: [
+                { $eq: ['$walletId', '$$wid'] },
+                { $lt: ['$amount', 0] },
+                { $gte: ['$createdAt', startDate] }
+              ]
+            }
+          }},
+          { $group: { _id: null, total: { $sum: { $abs: { $ifNull: ['$credits', '$amount'] } } } } }
+        ],
+        as: 'spending'
+      }},
+      { $project: { spending: { $ifNull: [{ $arrayElemAt: ['$spending.total', 0] }, 0] } } }
+    ]),
+    Task.countDocuments({
+      clientId,
       createdAt: { $gte: startDate },
-    }).exec();
-    spending = transactions.reduce((sum, t) => sum + Math.abs(t.credits || t.amount || 0), 0);
-  }
+    }).exec()
+  ]);
 
-  const tasksCreated = await Task.countDocuments({
-    clientId,
-    createdAt: { $gte: startDate },
-  }).exec();
-
-  return { spending, tasksCreated };
+  return {
+    spending: walletAgg[0]?.spending || 0,
+    tasksCreated,
+  };
 }
 
 module.exports = {

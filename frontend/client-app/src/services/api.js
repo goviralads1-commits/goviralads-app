@@ -8,14 +8,11 @@ if (!import.meta.env.VITE_API_URL) {
   console.warn('[API] VITE_API_URL not set, using default:', API_BASE_URL);
 }
 
-console.log('[API CONFIG] Base URL:', API_BASE_URL);
-
 // Auth ready flag - prevents API calls before login completes
 let isAuthReady = true; // Default true for page refresh with existing token
 
 export const setAuthReady = (ready) => {
   isAuthReady = ready;
-  console.log('[API] Auth ready:', ready);
 };
 
 // Create axios instance with base configuration
@@ -32,13 +29,7 @@ const api = axios.create({
 api.interceptors.request.use(
   (config) => {
     const token = localStorage.getItem('token');
-    const requestUrl = config.url || '';
-    
-    // Allow auth requests without token
-    const isAuthRequest = requestUrl.includes('/auth/') || requestUrl.includes('/login');
-    
-    console.log('[API] Request:', config.method?.toUpperCase(), requestUrl, token ? '(with token)' : '(no token)');
-    
+
     if (token) {
       config.headers.Authorization = `Bearer ${token}`;
     }
@@ -58,34 +49,23 @@ api.interceptors.request.use(
 
 // Add response interceptor for handling 401 errors
 api.interceptors.response.use(
-  (response) => {
-    console.log('[API] Response:', response.status, response.config.url);
-    return response;
-  },
+  (response) => response,
   (error) => {
     const requestUrl = error.config?.url || 'unknown';
     const currentToken = localStorage.getItem('token');
-    
-    console.error('[API] Response error:', error.message);
-    console.error('[API] Status:', error.response?.status, 'URL:', requestUrl);
-    console.error('[API] Current token exists:', !!currentToken);
-    
+
+    // One concise line, no token material: the console is readable from logcat
+    // inside the Android WebView wrapper.
+    console.error('[API] Request failed:', error.response?.status || error.message, requestUrl);
+
     if (error.response?.status === 401) {
-      console.error('\n========== 401 ERROR DEBUG ==========');
-      console.error('[401 DEBUG] URL that returned 401:', requestUrl);
-      console.error('[401 DEBUG] Token in localStorage:', currentToken ? `YES (${currentToken.length} chars)` : 'NO');
-      console.error('[401 DEBUG] Request had Authorization header:', !!error.config?.headers?.Authorization);
-      console.error('[401 DEBUG] Response data:', error.response?.data);
-      console.error('======================================\n');
-      
       // IMPORTANT: Do NOT clear token or redirect for login/auth requests
       const isAuthRequest = requestUrl.includes('/auth/') || requestUrl.includes('/login');
-      
+
       if (isAuthRequest) {
-        console.log('[API] 401 on auth request - NOT clearing token (bad credentials)');
+        // Bad credentials: keep the session untouched.
       } else if (currentToken) {
         // Only clear if token exists (prevents clearing during login race condition)
-        console.log('[API] 401 on protected request with token - session expired');
         clearPrivateCache(); // drop this client's private cached data on forced logout
         localStorage.removeItem('token');
         localStorage.removeItem('user');
@@ -96,9 +76,8 @@ api.interceptors.response.use(
             window.location.href = '/login';
           }, 100);
         }
-      } else {
-        console.log('[API] 401 but no token - likely race condition, ignoring');
       }
+      // No token + 401: anonymous request against an authed endpoint; nothing to clear.
     }
     return Promise.reject(error);
   }

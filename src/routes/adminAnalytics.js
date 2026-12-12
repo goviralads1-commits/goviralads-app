@@ -205,8 +205,11 @@ router.get('/client', async (req, res) => {
       Order.aggregate([
         { $match: { clientId, orderStatus: { $ne: 'REJECTED' }, ...createdAtFilter } },
         { $unwind: '$items' },
-        { $group: { _id: '$items.planId', serviceName: { $first: '$items.planTitle' }, totalOrders: { $sum: '$items.quantity' }, totalRevenue: { $sum: '$items.totalPrice' } }},
-        { $sort: { totalRevenue: -1 } },
+        { $group: { _id: '$items.planId', serviceName: { $first: '$items.planTitle' }, totalOrders: { $sum: '$items.quantity' },
+          upiReceived: { $sum: { $cond: [{ $and: [{ $eq: ['$paymentMethod', 'UPI'] }, { $eq: ['$paymentStatus', 'PAID'] }, { $ne: [{ $ifNull: ['$approvedAt', null] }, null] }] }, '$items.totalPrice', 0] } },
+          creditsConsumed: { $sum: { $cond: [{ $ne: ['$paymentMethod', 'UPI'] }, '$items.totalPrice', 0] } }
+        }},
+        { $sort: { totalOrders: -1 } },
         { $limit: 5 }
       ])
     ]);
@@ -288,7 +291,7 @@ router.get('/client', async (req, res) => {
         activeChats,
       },
       top10,
-      services: { top5: serviceAgg.map(s => ({ planId: s._id, serviceName: s.serviceName || 'Unknown', totalOrders: s.totalOrders, totalRevenue: s.totalRevenue })) },
+      services: { top5: serviceAgg.map(s => ({ planId: s._id, serviceName: s.serviceName || 'Unknown', totalOrders: s.totalOrders, upiReceived: s.upiReceived, creditsConsumed: s.creditsConsumed, totalRevenue: null })) },
       recentActivity,
       topCommissionEarners
     });
@@ -321,9 +324,9 @@ router.get('/client/drill', async (req, res) => {
     if (type === 'revenue') {
       const walletIds = await Wallet.find({ clientId }).distinct('_id');
       const [transactions, orders] = await Promise.all([
-        WalletTransaction.find({ type: { $in: ['RECHARGE_APPROVED', 'CREDIT'] }, walletId: { $in: walletIds }, ...createdAtFilter })
+        WalletTransaction.find({ type: 'RECHARGE_APPROVED', walletId: { $in: walletIds }, ...createdAtFilter })
           .sort({ createdAt: -1 }).select('type amount createdAt').lean(),
-        Order.find({ clientId, orderStatus: { $ne: 'REJECTED' }, ...createdAtFilter })
+        Order.find({ clientId, paymentMethod: 'UPI', paymentStatus: 'PAID', approvedAt: { $ne: null }, ...createdAtFilter })
           .sort({ createdAt: -1 }).select('orderId totalAmount createdAt').lean()
       ]);
       return res.json({ transactions, orders });

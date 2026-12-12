@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import Header from '../components/Header';
+import PublicationPanel from '../components/PublicationPanel';
 import api from '../services/api';
 import { colors, spacing, shadows } from '../styles';
 
@@ -356,6 +357,8 @@ const CreditPlans = () => {
   const [activeTab, setActiveTab] = useState('PLAN');
   const [showModal, setShowModal] = useState(false);
   const [editingPlan, setEditingPlan] = useState(null);
+  const [reviewPlanId, setReviewPlanId] = useState(null);
+  const [contentVersion, setContentVersion] = useState(null);
   const [toast, setToast] = useState(null);
   const [formData, setFormData] = useState({
     name: '',
@@ -397,6 +400,9 @@ const CreditPlans = () => {
   useEffect(() => {
     fetchPlans();
     fetchCoupons();
+    const refresh = () => fetchPlans();
+    window.addEventListener('content-published', refresh);
+    return () => window.removeEventListener('content-published', refresh);
   }, []);
 
   const fetchPlans = async () => {
@@ -443,9 +449,17 @@ const CreditPlans = () => {
     setTimeout(() => setToast(null), 3000);
   };
 
-  const handleOpenModal = (plan = null) => {
+  const handleOpenModal = async (plan = null) => {
     fetchUsers();
     if (plan) {
+      try {
+        const { data } = await api.get(`/admin/publication/creditPlan/${plan.id}`);
+        setContentVersion(data.version);
+        plan = { ...plan, ...(data.draft?.values || data.published) };
+      } catch (err) {
+        showToast(err.response?.data?.error || 'Could not load draft', 'error');
+        return;
+      }
       setEditingPlan(plan);
       setFormData({
         name: plan.name,
@@ -493,8 +507,8 @@ const CreditPlans = () => {
     if (!formData.credits || parseInt(formData.credits) <= 0) { showToast('Base credits must be > 0', 'error'); return; }
     
     const priceValue = parseFloat(formData.price);
-    if (!priceValue || priceValue < 1) {
-      showToast('Price must be a positive number', 'error');
+    if (!priceValue || priceValue < 100) {
+      showToast('Price must be at least ₹100', 'error');
       return;
     }
     
@@ -516,12 +530,15 @@ const CreditPlans = () => {
     setSubmitting(true);
     try {
       if (editingPlan) {
-        await api.patch(`/admin/credit-plans/${editingPlan.id}`, payload);
-        showToast('Credit plan updated successfully');
+        await api.patch(`/admin/credit-plans/${editingPlan.id}`, { ...payload, _contentVersion: contentVersion });
+        setReviewPlanId(editingPlan.id);
+        showToast('Draft saved. Review and publish separately.');
       } else {
-        await api.post('/admin/credit-plans', payload);
-        showToast('Credit plan created successfully');
+        const { data } = await api.post('/admin/credit-plans', payload);
+        setReviewPlanId(data.id);
+        showToast('Inactive plan created. Review and publish to make it available.');
       }
+      window.dispatchEvent(new Event('content-draft-saved'));
       handleCloseModal();
       fetchPlans();
     } catch (err) {
@@ -538,7 +555,9 @@ const CreditPlans = () => {
     setTogglingId(plan.id);
     try {
       await api.patch(`/admin/credit-plans/${plan.id}`, { isActive: !plan.isActive });
-      showToast(`Plan ${plan.isActive ? 'deactivated' : 'activated'} successfully`);
+      setReviewPlanId(plan.id);
+      window.dispatchEvent(new Event('content-draft-saved'));
+      showToast('Status change saved as a draft. Review and publish.');
       fetchPlans();
     } catch (err) {
       console.error('[CreditPlans] toggleActive error:', err.response?.data || err.message);
@@ -761,6 +780,7 @@ const CreditPlans = () => {
                 </div>
 
                 <div style={styles.cardActions}>
+                  <button type="button" style={styles.editBtn} onClick={() => setReviewPlanId(plan.id)}>Review / publish</button>
                   <button style={styles.editBtn} onClick={() => handleOpenModal(plan)}>
                     Edit
                   </button>
@@ -775,7 +795,7 @@ const CreditPlans = () => {
                     onClick={() => handleToggleActive(plan)}
                     disabled={togglingId === plan.id}
                   >
-                    {togglingId === plan.id ? '...' : (plan.isActive ? 'Deactivate' : 'Activate')}
+                    {togglingId === plan.id ? '...' : (plan.isActive ? 'Draft deactivation' : 'Draft activation')}
                   </button>
                   <button
                     style={{ ...styles.deleteBtn, opacity: deletingId === plan.id ? 0.6 : 1, cursor: deletingId === plan.id ? 'not-allowed' : 'pointer' }}
@@ -851,6 +871,8 @@ const CreditPlans = () => {
           </div>
         )}
       </main>
+
+      {reviewPlanId && <PublicationPanel key={reviewPlanId} kind="creditPlan" id={reviewPlanId} />}
 
       {/* Plan Modal */}
       {showModal && (
@@ -932,7 +954,7 @@ const CreditPlans = () => {
               </div>
 
               <div style={styles.formGroup}>
-                <label style={styles.label}>Bonus Credits (0 for packs)</label>
+                <label style={styles.label}>Bonus Credits</label>
                 <input
                   style={styles.input}
                   type="number"
@@ -1057,7 +1079,7 @@ const CreditPlans = () => {
                 Cancel
               </button>
               <button type="submit" form="planForm" style={{ ...styles.submitBtn, opacity: submitting ? 0.7 : 1, cursor: submitting ? 'not-allowed' : 'pointer' }} disabled={submitting}>
-                {submitting ? 'Saving...' : (editingPlan ? 'Update Plan' : 'Create Plan')}
+                {submitting ? 'Saving...' : (editingPlan ? 'Save Draft' : 'Create Inactive Plan')}
               </button>
             </div>
           </div>

@@ -948,6 +948,7 @@ const Wallet = () => {
         {creditPlans.filter(p => p.type === 'PACK').length > 0 && (
           <div style={{marginBottom: '24px'}}>
             <h3 style={{fontSize: '16px', fontWeight: '700', color: '#1e293b', margin: '0 0 12px 0'}}>One-time Credit Packs</h3>
+            <p style={{ fontSize: 13, color: '#64748b' }}>Purchased pack credits, including the stated bonus, go to the non-expiring wallet pool after approval. Subscription expiry does not affect them.</p>
             <div style={{
               display: 'grid',
               gridTemplateColumns: 'repeat(auto-fill, minmax(140px, 1fr))',
@@ -1099,7 +1100,7 @@ const Wallet = () => {
                   {creditPlans.filter(p => p.type === planTab).map(plan => (
                     <div
                       key={plan.id}
-                      onClick={() => setSelectedPlan(plan)}
+                      onClick={() => { setSelectedPlan(null); setShowRechargeForm(false); handleSubscriptionPurchase(plan.id || plan._id, plan); }}
                       style={{
                         padding: '16px',
                         borderRadius: '16px',
@@ -1845,13 +1846,15 @@ const Wallet = () => {
             width: '100%', maxWidth: '420px', boxShadow: '0 20px 60px rgba(0,0,0,0.2)'
           }}>
             <h3 style={{ margin: '0 0 20px 0', fontSize: '18px', fontWeight: '700', color: '#0f172a' }}>
-              Confirm Subscription Purchase
+              Confirm {subModalPlan.plan?.type === 'PACK' ? 'Wallet Pack' : 'Subscription'} Purchase
             </h3>
 
             <div style={{ background: '#f8fafc', borderRadius: '12px', padding: '16px', marginBottom: '20px' }}>
               <p style={{ margin: '0 0 6px 0', fontSize: '15px', fontWeight: '700', color: '#1e293b' }}>
                 {subModalPlan.plan?.name}
               </p>
+              <p>{subModalPlan.plan?.type === 'PACK' ? 'Non-expiring wallet credits' : `Subscription credits valid for ${subModalPlan.plan?.validityDays || 30} days after approval`}</p>
+              <p><a href="/legal/terms-of-service" target="_blank" rel="noreferrer">Terms</a> · <a href="/legal/privacy-policy" target="_blank" rel="noreferrer">Privacy</a> · <a href="/legal/refund-policy" target="_blank" rel="noreferrer">Refund conditions</a></p>
               {(() => {
                 const discounted = getDiscountedPrice(subModalPlan.plan);
                 if (discounted !== null) {

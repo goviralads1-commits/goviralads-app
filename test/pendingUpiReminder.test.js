@@ -143,29 +143,31 @@ test('the payment panel keeps the same UPI window and never pays from a claim', 
   assert.ok(panel.includes('onPaymentClaimed'));
   assert.ok(panel.includes("I've paid"));
   assert.ok(panel.includes('Not yet'));
-  assert.ok(panel.includes('Payment Received'));
+  assert.ok(panel.includes('Payment Reported'));
   // The claim must not be able to mark anything paid in the UI layer either.
   assert.ok(!panel.includes('PAYMENT_STATUS.PAID'));
   // Claim choice is plan-purchase only and hides the QR until "Not yet".
-  assert.ok(panel.includes('!claimed && (!canAskClaim || payDetailsOpen) && isMobile'));
-  assert.ok(panel.includes('!claimed && (!canAskClaim || payDetailsOpen) && !isMobile'));
+  assert.ok(panel.includes('recordedPayable && !claimed && (!canAskClaim || payDetailsOpen) && isMobile'));
+  assert.ok(panel.includes('recordedPayable && !claimed && (!canAskClaim || payDetailsOpen) && !isMobile'));
+  assert.ok(panel.includes('paymentEligibility?.canPay === true'));
+  assert.ok(panel.includes('const uri = await onResumePayment()'));
 });
 
 test('the reminder reuses the existing order and makes no per-card requests', () => {
   const reminder = read('frontend/client-app/src/components/PendingPaymentReminder.jsx');
 
-  assert.ok(reminder.includes('/payment-window'));
-  assert.ok(reminder.includes('/payment-claim'));
-  assert.ok(reminder.includes('Complete Payment'));
-  assert.ok(reminder.includes('Payment Received – Awaiting Verification'));
+  assert.ok(reminder.includes('useOrderNotifications()'));
+  assert.ok(reminder.includes('openPaymentWindow(order)'));
+  assert.ok(reminder.includes('Pay Now'));
+  assert.ok(reminder.includes('Payment Reported – Awaiting Verification'));
   assert.ok(reminder.includes('Payment Successful – Order Approved'));
   assert.ok(reminder.includes('Order Not Approved'));
-  assert.ok(reminder.includes('purpose="PLAN_PURCHASE"'));
+  assert.ok(!reminder.includes('UpiRechargePanel'));
   assert.ok(reminder.includes('Dismiss'));
-  assert.ok(reminder.includes('OUTCOME_ACK_KEY'));
+  assert.ok(!reminder.includes('localStorage'));
 
   // Exactly one GET: the on-demand resume call. No list fetch, no per-card call.
-  assert.equal((reminder.match(/api\.get\(/g) || []).length, 1);
+  assert.equal((reminder.match(/api\.get\(/g) || []).length, 0);
   // The reminder must never start a new payment or record another attempt.
   assert.ok(!reminder.includes('/client/cart/payment-intent'));
   assert.ok(!reminder.includes('/attempt'));
@@ -173,5 +175,6 @@ test('the reminder reuses the existing order and makes no per-card requests', ()
 
   const dashboard = read('frontend/client-app/src/pages/Dashboard.jsx');
   assert.ok(dashboard.includes("import PendingPaymentReminder from '../components/PendingPaymentReminder';"));
-  assert.ok(dashboard.includes('<PendingPaymentReminder orders={orders} onOrdersChanged={refreshOrders} />'));
+  assert.ok(dashboard.includes('<PendingPaymentReminder />'));
+  assert.ok(!dashboard.includes("api.get('/client/orders')"));
 });

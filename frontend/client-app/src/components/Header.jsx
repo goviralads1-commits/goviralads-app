@@ -355,7 +355,7 @@ const Header = ({ title }) => {
     } else if (entityType === 'WALLET') {
       navigate(`/wallet`);
     } else if (entityType === 'NOTICE') {
-      navigate(`/notifications`);
+      navigate(entityId ? `/dashboard?noticeId=${encodeURIComponent(entityId)}` : '/dashboard');
     } else if (notif.type?.includes('TASK')) {
       // Fallback for TASK types without entity
       if (entityId) {
@@ -682,7 +682,7 @@ const Header = ({ title }) => {
                       <span style={{ fontSize: '16px' }}>👤</span> My Profile
                     </Link>
                     <Link to="/wallet" onClick={() => setShowProfileMenu(false)} style={{ display: 'flex', alignItems: 'center', gap: '12px', padding: '12px', borderRadius: '10px', textDecoration: 'none', color: '#374151', fontSize: '14px', fontWeight: '500' }}>
-                      <span style={{ fontSize: '16px' }}>💰</span> My Wallet
+                      <span style={{ fontSize: '16px' }}>💰</span> My Subscription
                     </Link>
                     <Link to="/orders" onClick={() => setShowProfileMenu(false)} style={{ display: 'flex', alignItems: 'center', gap: '12px', padding: '12px', borderRadius: '10px', textDecoration: 'none', color: '#374151', fontSize: '14px', fontWeight: '500' }}>
                       <span style={{ fontSize: '16px' }}>📦</span> My Orders

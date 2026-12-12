@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
 import Header from '../components/Header';
+import PlanTerms, { DirectUpiPrice } from '../components/PlanTerms';
 import api from '../services/api';
 import DOMPurify from 'dompurify';
 import { useCart } from '../context/CartContext';
@@ -10,6 +11,12 @@ import { planDetailCacheKey, PLAN_DETAIL_FRESH_MS } from '../services/planCache'
 import { buildPlanInquiryLink } from '../utils/whatsappInquiry';
 import PlanChatModal from '../components/PlanChatModal';
 import MediaFrame, { planMediaFit } from '../components/MediaFrame';
+
+// Some plan names carry a numeric outcome ("20k+ views"). That figure is a
+// campaign target, never a promised result, so it is labelled here as well as
+// on the marketplace card.
+const OUTCOME_CLAIM = /\d[\d.,]*\s*[kKmM]?\+?\s*(views?|followers?|likes?|subscribers?|plays?|reach)\b/i;
+const hasOutcomeClaim = (title) => OUTCOME_CLAIM.test(String(title || ''));
 
 // Fixed process copy for the plan workflow. These are generic steps, not
 // delivery commitments; all delivery/revision values come from admin data.
@@ -195,6 +202,7 @@ const PlanDetail = () => {
       title: plan.title,
       offerPrice: plan.offerPrice,
       creditCost: plan.creditCost,
+      upiPrice: plan.upiPrice ?? null,
       originalPrice: plan.originalPrice,
       icon: plan.icon,
       featureImage: plan.featureImage,
@@ -272,10 +280,10 @@ const PlanDetail = () => {
   const currentMedia = orderedMedia[currentMediaIdx];
   const currentVideoFailed = currentMedia?.type === 'video' && failedVideoUrl && currentMedia.url === failedVideoUrl;
   const countdown = formatCountdown(plan.countdownEndDate);
-  const hasDiscount = plan.offerPrice && plan.creditCost && plan.offerPrice < plan.creditCost;
+  const hasDiscount = plan.offerPrice != null && plan.creditCost > 0 && plan.offerPrice < plan.creditCost;
   const discountPercent = hasDiscount ? Math.round((1 - plan.offerPrice / plan.creditCost) * 100) : 0;
   const saveAmount = hasDiscount ? (plan.creditCost - plan.offerPrice) : 0;
-  const displayPrice = plan.offerPrice || plan.creditCost || 0;
+  const displayPrice = plan.offerPrice ?? plan.creditCost ?? 0;
 
   // Admin-configured plan content. Empty values hide their sections entirely;
   // nothing is defaulted or invented for legacy plans.
@@ -494,6 +502,12 @@ const PlanDetail = () => {
             {plan.title}
           </h1>
 
+          {hasOutcomeClaim(plan.title) && (
+            <p style={{ fontSize: 12.5, color: '#92400e', backgroundColor: '#fffbeb', border: '1px solid #fde68a', borderRadius: 10, padding: '9px 12px', margin: '0 0 16px', lineHeight: 1.5 }}>
+              Campaign target, not a guarantee: the figure in this plan name is an estimate. Actual results depend on audience, competition, creative quality and platform delivery.
+            </p>
+          )}
+
           {plan.description && (
             <div 
               className="plan-description"
@@ -512,7 +526,7 @@ const PlanDetail = () => {
               <div style={{ fontSize: '12px', color: '#6c757d', marginBottom: '8px', fontWeight: '700', textTransform: 'uppercase', letterSpacing: '0.06em' }}>
                 Price
               </div>
-              {plan.offerPrice ? (
+              {plan.offerPrice != null ? (
                 <>
                   <div style={{ display: 'flex', alignItems: 'baseline', gap: '10px', flexWrap: 'wrap' }}>
                     <span style={{ fontSize: 'clamp(26px, 7vw, 36px)', fontWeight: '800', color: '#16a34a', lineHeight: 1.1 }}>
@@ -543,6 +557,8 @@ const PlanDetail = () => {
             )}
           </div>
 
+          <DirectUpiPrice plan={plan} />
+          <PlanTerms plan={plan} />
           {/* Legacy public notes stay visible without duplicating the structured list */}
           {plan.publicNotes && (
             <div style={{ marginTop: '22px' }}>
@@ -558,15 +574,15 @@ const PlanDetail = () => {
 
         {/* Included / Excluded — rendered only from admin-entered values */}
         {(includedItems.length > 0 || excludedItems.length > 0) && (
-          <div style={{ 
+          <div className="plan-inclusions-grid" style={{
             display: 'grid', 
-            gridTemplateColumns: (includedItems.length > 0 && excludedItems.length > 0) ? 'repeat(auto-fit, minmax(260px, 1fr))' : '1fr', 
+            gridTemplateColumns: (includedItems.length > 0 && excludedItems.length > 0) ? 'repeat(2, minmax(0, 1fr))' : '1fr',
             gap: '14px', marginBottom: '20px' 
           }}>
             {includedItems.length > 0 && (
-              <div style={{ backgroundColor: '#fff', borderRadius: '20px', padding: '22px', boxShadow: '0 4px 20px rgba(0,0,0,0.06)', borderTop: '4px solid #22c55e' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '16px' }}>
-                  <div style={{ width: '36px', height: '36px', borderRadius: '11px', backgroundColor: '#dcfce7', color: '#16a34a', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+              <div className="plan-inclusion-card" style={{ backgroundColor: '#fff', borderRadius: '20px', padding: '22px', boxShadow: '0 4px 20px rgba(0,0,0,0.06)', borderTop: '4px solid #22c55e' }}>
+                <div className="plan-inclusion-header" style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '16px' }}>
+                  <div className="plan-inclusion-icon" style={{ width: '36px', height: '36px', borderRadius: '11px', backgroundColor: '#dcfce7', color: '#16a34a', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
                     <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
                       <path d="M20 6L9 17l-5-5" strokeLinecap="round" strokeLinejoin="round" />
                     </svg>
@@ -587,9 +603,9 @@ const PlanDetail = () => {
             )}
 
             {excludedItems.length > 0 && (
-              <div style={{ backgroundColor: '#fff', borderRadius: '20px', padding: '22px', boxShadow: '0 4px 20px rgba(0,0,0,0.06)', borderTop: '4px solid #ef4444' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '16px' }}>
-                  <div style={{ width: '36px', height: '36px', borderRadius: '11px', backgroundColor: '#fee2e2', color: '#dc2626', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+              <div className="plan-inclusion-card" style={{ backgroundColor: '#fff', borderRadius: '20px', padding: '22px', boxShadow: '0 4px 20px rgba(0,0,0,0.06)', borderTop: '4px solid #ef4444' }}>
+                <div className="plan-inclusion-header" style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '16px' }}>
+                  <div className="plan-inclusion-icon" style={{ width: '36px', height: '36px', borderRadius: '11px', backgroundColor: '#fee2e2', color: '#dc2626', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
                     <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
                       <path d="M18 6L6 18M6 6l12 12" strokeLinecap="round" strokeLinejoin="round" />
                     </svg>
@@ -627,7 +643,7 @@ const PlanDetail = () => {
                   </svg>
                 </div>
                 <div>
-                  <div style={{ fontSize: '12px', fontWeight: '700', color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Delivery Time</div>
+                  <div style={{ fontSize: '12px', fontWeight: '700', color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Estimated Delivery</div>
                   <div style={{ fontSize: '16px', fontWeight: '800', color: '#1a1a2e', marginTop: '2px' }}>
                     {deliveryDays} working day{deliveryDays === 1 ? '' : 's'}
                   </div>
@@ -843,6 +859,37 @@ const PlanDetail = () => {
 
       <style>{`
         @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+
+        /* Included / Excluded cards stay readable within equal-width columns. */
+        .plan-inclusion-card { min-width: 0; }
+        .plan-inclusion-header h2,
+        .plan-inclusion-card li > span {
+          min-width: 0;
+          overflow-wrap: anywhere;
+        }
+        @media (max-width: 640px) {
+          .plan-inclusions-grid { gap: 8px !important; }
+          .plan-inclusion-card { padding: clamp(10px, 3vw, 14px) !important; }
+          .plan-inclusion-header {
+            align-items: flex-start !important;
+            gap: 6px !important;
+            margin-bottom: 10px !important;
+          }
+          .plan-inclusion-icon {
+            width: 26px !important;
+            height: 26px !important;
+            border-radius: 8px !important;
+          }
+          .plan-inclusion-icon > svg { width: 14px; height: 14px; }
+          .plan-inclusion-header h2 { font-size: 13px !important; line-height: 1.35; }
+          .plan-inclusion-card ul { gap: 8px !important; }
+          .plan-inclusion-card li {
+            gap: 6px !important;
+            font-size: 12px !important;
+            line-height: 1.5 !important;
+          }
+          .plan-inclusion-card li > svg { width: 13px; height: 13px; }
+        }
 
         /* Talk to Our Team CTA */
         .plan-cta-primary {

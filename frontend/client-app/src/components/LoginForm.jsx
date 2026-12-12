@@ -31,6 +31,16 @@ const LoginForm = () => {
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
+  // Shown once after a successful self-service account deletion, which lands the
+  // user back here on /login?deleted=1. Read from the raw query string so no
+  // router hook is needed and a stale flag can never survive a reload.
+  const [deletedNotice] = useState(() => {
+    try {
+      return new URLSearchParams(window.location.search).get('deleted') === '1';
+    } catch {
+      return false;
+    }
+  });
   const [loading, setLoading] = useState(false);
   const [branding, setBranding] = useState({ appName: 'Go Viral Ads', tagline: 'Your productivity partner', logoUrl: DEFAULT_LOGO_URL, accentColor: '#6366f1' });
   const [socialLinks, setSocialLinks] = useState({ facebook: '', instagram: '', twitter: '', linkedin: '', youtube: '' });
@@ -71,42 +81,29 @@ const LoginForm = () => {
     setLoading(true);
     setError('');
 
-    console.log('[CLIENT LOGIN] ========== Starting login ==========');
-    console.log('[CLIENT LOGIN] Email:', email);
-    console.log('[CLIENT LOGIN] Password length:', password.length);
-    console.log('[CLIENT LOGIN] User agent:', navigator.userAgent);
-    console.log('[CLIENT LOGIN] Online:', navigator.onLine);
-
+    // No credential, PII or token logging here: the console is visible to any
+    // WebView host (logcat) and to whoever opens DevTools on a shared device.
     try {
-      console.log('[CLIENT LOGIN] Calling login service...');
       const { user } = await login(email, password);
-      
-      console.log('[CLIENT LOGIN] Login response received');
-      console.log('[CLIENT LOGIN] User role:', user.role);
-      
+
       // Validate role - CLIENT panel requires CLIENT role
       if (user.role !== 'CLIENT') {
-        console.log('[CLIENT LOGIN] ❌ Access denied - not CLIENT role');
         localStorage.removeItem('token');
         localStorage.removeItem('user');
         setError('Access denied. Client credentials required.');
         return;
       }
-      
-      console.log('[CLIENT LOGIN] ✓✓✓ Success - checking for intended URL');
-      
+
       // VERIFY TOKEN IS SAVED
       const savedToken = localStorage.getItem('token');
-      console.log('[CLIENT LOGIN] Token saved in localStorage:', savedToken ? `Yes (${savedToken.length} chars)` : 'NO!');
       if (!savedToken) {
-        console.error('[CLIENT LOGIN] ❌ CRITICAL: Token not saved!');
+        console.error('[CLIENT LOGIN] Token missing from localStorage after login');
         setError('Login failed - token not saved');
         return;
       }
-      
+
       // Check for intended URL (from email link redirect or push notification)
       const intendedUrl = sessionStorage.getItem('intendedUrl');
-      console.log('[CLIENT LOGIN] Checking intendedUrl from sessionStorage:', intendedUrl || 'NONE');
       sessionStorage.removeItem('intendedUrl');
       
       // IMPORTANT: Add delay before redirect for mobile devices
@@ -114,25 +111,16 @@ const LoginForm = () => {
       const targetUrl = (intendedUrl && intendedUrl !== '/login' && intendedUrl !== '/') 
         ? intendedUrl 
         : '/dashboard';
-      
-      console.log('[CLIENT LOGIN] ========== REDIRECT ==========');
-      console.log('[CLIENT LOGIN] intendedUrl was:', intendedUrl || 'NONE');
-      console.log('[CLIENT LOGIN] Final redirect target:', targetUrl);
-      console.log('[CLIENT LOGIN] Will redirect in 50ms...');
-      console.log('[CLIENT LOGIN] ================================');
-      
+
       // Minimal delay — localStorage writes are synchronous, no need to wait 300ms
       setTimeout(() => {
-        console.log('[CLIENT LOGIN] Executing redirect now');
         navigate(targetUrl);
       }, 50);
     } catch (err) {
-      console.error('[CLIENT LOGIN] ❌ Error:', err.message);
-      console.error('[CLIENT LOGIN] Error details:', err);
+      console.error('[CLIENT LOGIN] Login failed:', err.message);
       setError(err.message);
     } finally {
       setLoading(false);
-      console.log('[CLIENT LOGIN] ==========================================');
     }
   };
 
@@ -204,6 +192,25 @@ const LoginForm = () => {
             {branding.tagline || 'Sign in to your portal'}
           </p>
         </div>
+
+        {/* Account deleted confirmation */}
+        {deletedNotice && (
+          <div style={{
+            backgroundColor: '#f0fdf4',
+            border: '1px solid #bbf7d0',
+            borderRadius: '16px',
+            padding: '16px 18px',
+            marginBottom: '16px'
+          }}>
+            <p style={{ fontSize: '14px', fontWeight: '700', color: '#166534', margin: '0 0 4px 0' }}>
+              Your account has been deleted
+            </p>
+            <p style={{ fontSize: '12.5px', color: '#15803d', margin: 0, lineHeight: 1.55 }}>
+              Your sign-in and personal data were permanently removed. Statutory accounting records
+              are kept de-identified, as described in the deletion policy.
+            </p>
+          </div>
+        )}
 
         {/* Login Card */}
         <div style={{

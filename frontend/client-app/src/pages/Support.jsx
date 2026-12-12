@@ -243,12 +243,8 @@ const Support = () => {
 
   // Extract taskId from URL or sessionStorage on mount
   useEffect(() => {
-    console.log('[Support] ========== PAGE MOUNT ==========');
-    console.log('[Support] Auth token:', localStorage.getItem('token') ? 'YES' : 'NO');
-    
     const token = localStorage.getItem('token');
     if (!token) {
-      console.log('[Support] No token, stopping load');
       setLoading(false);
       return;
     }
@@ -472,18 +468,15 @@ const Support = () => {
       // STEP 1: Upload images first if any (MUST match TaskDetail exactly)
       if (hasImages) {
         try {
-          console.log('[Support Upload] Starting upload...');
-          console.log('[Support Upload] Files to upload:', messageAttachments.length);
-
+          // No per-file logging: attachment names and sizes are user content and
+          // the console is readable from logcat in the Android WebView wrapper.
           const formData = new FormData();
-          messageAttachments.forEach((file, idx) => {
-            console.log(`[Support Upload] File ${idx}:`, file.name, file.type, file.size, 'bytes');
+          messageAttachments.forEach((file) => {
             formData.append('images', file); // MUST be 'images' (plural) to match backend
           });
 
           // Note: Don't set Content-Type manually - browser sets it with correct boundary for FormData
           const uploadRes = await api.post('/upload/chat', formData);
-          console.log('[Support Upload] Response:', uploadRes.status, uploadRes.data);
           attachmentUrls = uploadRes.data?.urls || [];
 
           // If upload returned no URLs, fail
@@ -491,9 +484,7 @@ const Support = () => {
             throw new Error('Image upload failed - no URLs returned');
           }
         } catch (uploadErr) {
-          console.error('[Support Upload] ERROR:', uploadErr);
-          console.error('[Support Upload] Response status:', uploadErr.response?.status);
-          console.error('[Support Upload] Response data:', uploadErr.response?.data);
+          console.error('[SUPPORT UPLOAD] Failed:', uploadErr.response?.status || uploadErr.message);
           setSendingMessage(false);
           return; // DO NOT send message
         }

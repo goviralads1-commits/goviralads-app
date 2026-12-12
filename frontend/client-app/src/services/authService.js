@@ -25,6 +25,7 @@ export const login = async (email, password) => {
     clearPrivateCache();
     localStorage.setItem('token', token);
     localStorage.setItem('user', JSON.stringify(user));
+    window.dispatchEvent(new Event('gva-auth-changed'));
     
     // DEBUG: Verify token is actually saved
     const verifyToken = localStorage.getItem('token');
@@ -48,6 +49,7 @@ export const logout = () => {
   clearPrivateCache();
   localStorage.removeItem('token');
   localStorage.removeItem('user');
+  window.dispatchEvent(new Event('gva-auth-changed'));
 };
 
 // Get current user from localStorage

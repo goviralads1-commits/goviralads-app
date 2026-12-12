@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import Header from '../components/Header';
 import api from '../services/api';
+import PublicationPanel from '../components/PublicationPanel';
 import ReactQuill from 'react-quill';
 import 'react-quill/dist/quill.snow.css';
 import MediaFrame, { planMediaFit, PLAN_MEDIA_HINT, PLAN_MEDIA_BACKGROUND } from '../components/MediaFrame';
@@ -17,6 +18,7 @@ const PlanDetail = () => {
   const { planId } = useParams();
   const navigate = useNavigate();
   const [plan, setPlan] = useState(null);
+  const [contentVersion, setContentVersion] = useState(null);
   const [categories, setCategories] = useState([]);
   const [users, setUsers] = useState([]); // For client selection
   const [loading, setLoading] = useState(true);
@@ -87,7 +89,9 @@ const PlanDetail = () => {
         api.get('/admin/employees?linkedToUser=true').catch(() => ({ data: { employees: [] } })),
       ]);
       
-      const planData = planRes.data.task;
+      const review = await api.get(`/admin/publication/plan/${planId}`).catch(() => null);
+      const planData = { ...planRes.data.task, ...(review?.data?.draft?.values || {}) };
+      setContentVersion(review?.data?.version || null);
       
       // HARD GUARD: Must be a Plan, not a Task
       if (!planData.isListedInPlans || planData.status !== 'LISTED') {
@@ -118,8 +122,8 @@ const PlanDetail = () => {
         title: planData.title || '',
         description: planData.description || '',
         creditCost: planData.creditCost || 0,
-        offerPrice: planData.offerPrice || '',
-        originalPrice: planData.originalPrice || '',
+        offerPrice: planData.offerPrice ?? '',
+        originalPrice: planData.originalPrice ?? '',
         commissionBaseAmount: planData.commissionBaseAmount || '',
         categoryId: planData.categoryId || '',
         progressTarget: planData.progressTarget || 100,
@@ -387,11 +391,12 @@ const PlanDetail = () => {
     try {
       // Build payload - only include fields that should be updated
       const payload = {
+        _contentVersion: contentVersion,
         title: formData.title.trim(),
         description: formData.description,
         creditCost: Number(formData.creditCost) || 0,
-        offerPrice: formData.offerPrice ? Number(formData.offerPrice) : undefined,
-        originalPrice: formData.originalPrice ? Number(formData.originalPrice) : undefined,
+        offerPrice: formData.offerPrice === '' ? null : Number(formData.offerPrice),
+        originalPrice: formData.originalPrice === '' ? null : Number(formData.originalPrice),
         commissionBaseAmount: formData.commissionBaseAmount ? Number(formData.commissionBaseAmount) : null,
         categoryId: formData.categoryId || null,
         progressTarget: Number(formData.progressTarget) || 100,
@@ -436,7 +441,8 @@ const PlanDetail = () => {
       
       await api.patch(`/admin/tasks/${planId}`, payload);
       
-      setToast({ type: 'success', message: 'Plan updated successfully' });
+      window.dispatchEvent(new Event('content-draft-saved'));
+      setToast({ type: 'success', message: 'Public changes saved as draft. Review and publish separately.' });
       setTimeout(() => setToast(null), 3000);
       setHasChanges(false);
       setMediaChanged(false);
@@ -532,6 +538,7 @@ const PlanDetail = () => {
   return (
     <div style={{ minHeight: '100vh', backgroundColor: '#f8fafc', paddingBottom: '100px' }}>
       <Header />
+      <PublicationPanel kind="plan" id={planId} />
       
       {toast && (
         <div style={{ position: 'fixed', top: '80px', left: '50%', transform: 'translateX(-50%)', backgroundColor: toast.type === 'error' ? '#ef4444' : '#10b981', color: '#fff', padding: '12px 24px', borderRadius: '12px', fontSize: '14px', fontWeight: '600', boxShadow: '0 8px 24px rgba(0,0,0,0.15)', zIndex: 100 }}>
@@ -1199,7 +1206,7 @@ const PlanDetail = () => {
                   </svg>
                   Saving...
                 </>
-              ) : 'Save Changes'}
+              ) : 'Save Draft / Internal Settings'}
             </button>
           </div>
         </div>

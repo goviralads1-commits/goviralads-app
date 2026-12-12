@@ -73,7 +73,7 @@ const Register = () => {
         password: formData.password,
       });
 
-      setSuccess(res.data.message || 'Registration successful! Your account is awaiting admin approval.');
+      setSuccess(res.data.message || 'Registration received. Your account is pending admin approval; you will be able to sign in once it is approved.');
       setFormData({ name: '', company: '', email: '', phone: '', password: '', confirmPassword: '' });
     } catch (err) {
       setError(err.response?.data?.error || 'Registration failed. Please try again.');
@@ -328,6 +328,13 @@ const Register = () => {
                   onBlur={(e) => { e.target.style.borderColor = '#e2e8f0'; e.target.style.backgroundColor = '#f8fafc'; }}
                 />
               </div>
+
+              {/* Set expectations before submission: the account is gated by
+                  manual admin review, so the customer is not left waiting for
+                  an email that the backend does not send at this stage. */}
+              <p style={{ fontSize: '12px', color: '#64748b', lineHeight: 1.5, margin: '0 0 16px', textAlign: 'center' }}>
+                New accounts are reviewed by an admin. You can sign in and purchase once your account is approved.
+              </p>
 
               {/* Submit */}
               <button

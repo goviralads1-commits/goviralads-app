@@ -41,6 +41,11 @@ const notificationSchema = new mongoose.Schema(
   }
 );
 
+// Compound indexes for efficient notification queries
+notificationSchema.index({ recipientId: 1, createdAt: -1 });
+notificationSchema.index({ recipientId: 1, isRead: 1, createdAt: -1 });
+notificationSchema.index({ type: 1, 'relatedEntity.entityType': 1, 'relatedEntity.entityId': 1 });
+
 const Notification = mongoose.model('Notification', notificationSchema);
 
 module.exports = Notification;

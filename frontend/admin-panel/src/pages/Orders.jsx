@@ -3,6 +3,7 @@ import { useNavigate, useSearchParams } from 'react-router-dom';
 import api from '../services/api';
 import Header from '../components/Header';
 import OrderContentPanel from '../components/OrderContentPanel';
+import OrderFinancePanel from '../components/OrderFinancePanel';
 
 const ORDER_STATUSES = ['ALL', 'PENDING_APPROVAL', 'APPROVED', 'REJECTED', 'IN_PROGRESS', 'COMPLETED', 'MANUAL_ADJUSTMENT'];
 
@@ -599,6 +600,7 @@ const Orders = () => {
                 </div>
               </div>
 
+              <OrderFinancePanel key={`finance-${selectedOrder.id || selectedOrder._id}`} orderId={selectedOrder.id || selectedOrder._id} />
               <OrderContentPanel
                 key={selectedOrder.id || selectedOrder._id}
                 resourceUrl={`/admin/orders/${selectedOrder.id || selectedOrder._id}/content`}
