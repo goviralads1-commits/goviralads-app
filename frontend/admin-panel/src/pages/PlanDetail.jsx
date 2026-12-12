@@ -15,6 +15,29 @@ const parsePlanList = (value) => String(value || '')
   .filter(Boolean)
   .slice(0, 30);
 
+// Shared editor primitives: one visual language for every section of the form.
+const fieldLabelStyle = { display: 'block', fontSize: '14px', fontWeight: '600', color: '#0f172a', marginBottom: '6px' };
+const fieldHelpStyle = { fontSize: '12px', color: '#94a3b8', margin: '6px 0 0', lineHeight: 1.5 };
+const fieldInputStyle = { width: '100%', boxSizing: 'border-box', padding: '13px 15px', fontSize: '16px', border: '2px solid #e2e8f0', borderRadius: '12px', outline: 'none', backgroundColor: '#fff' };
+
+const GroupHeading = ({ title, description, badge, divider = true }) => (
+  <div style={{ marginTop: divider ? '8px' : 0, paddingTop: divider ? '22px' : 0, borderTop: divider ? '1px solid #eef2f7' : 'none', marginBottom: '18px' }}>
+    <h3 style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '8px', fontSize: '16px', fontWeight: '800', color: '#1a1a2e', margin: 0 }}>
+      {title}
+      {badge && <span style={{ fontSize: '11px', fontWeight: '700', color: '#92400e', backgroundColor: '#fef3c7', border: '1px solid #fcd34d', borderRadius: '999px', padding: '2px 8px' }}>{badge}</span>}
+    </h3>
+    {description && <p style={{ fontSize: '12.5px', color: '#64748b', margin: '6px 0 0', lineHeight: 1.55 }}>{description}</p>}
+  </div>
+);
+
+const Field = ({ label, help, children }) => (
+  <div style={{ minWidth: 0 }}>
+    <label style={fieldLabelStyle}>{label}</label>
+    {children}
+    {help && <p style={fieldHelpStyle}>{help}</p>}
+  </div>
+);
+
 const PlanDetail = () => {
   const { planId } = useParams();
   const navigate = useNavigate();
@@ -59,6 +82,13 @@ const PlanDetail = () => {
     countdownEndDate: '',
     // WORKING-DAY DEADLINE SYSTEM: plan Delivery Time (working days)
     deliveryDuration: '',
+    // Client-facing commercial terms (published through the draft/review flow)
+    upiPrice: '',
+    estimatedResults: '',
+    campaignDurationDays: '',
+    serviceConditions: '',
+    shortfallPolicy: '',
+    allInclusive: '',
     planIncludedText: '',
     planExcludedText: '',
     planRevisions: '',
@@ -138,6 +168,12 @@ const PlanDetail = () => {
         countdownEndDate: planData.countdownEndDate ? planData.countdownEndDate.split('T')[0] : '',
         // WORKING-DAY DEADLINE SYSTEM: plan Delivery Time (working days)
         deliveryDuration: planData.deliveryDuration ?? '',
+        upiPrice: planData.upiPrice ?? '',
+        estimatedResults: planData.estimatedResults || '',
+        campaignDurationDays: planData.campaignDurationDays ?? '',
+        serviceConditions: planData.serviceConditions || '',
+        shortfallPolicy: planData.shortfallPolicy || '',
+        allInclusive: planData.allInclusive === true ? 'true' : planData.allInclusive === false ? 'false' : '',
         planIncludedText: (planData.planIncluded || []).join('\n'),
         planExcludedText: (planData.planExcluded || []).join('\n'),
         planRevisions: planData.planRevisions ?? '',
@@ -169,6 +205,22 @@ const PlanDetail = () => {
   useEffect(() => {
     fetchData();
   }, [fetchData]);
+
+  // Publishing clears the draft and advances updatedAt. Refresh only the version
+  // token so the next save does not fail with a stale "Content changed" error,
+  // without discarding edits the admin has already started typing.
+  useEffect(() => {
+    const refreshVersion = async () => {
+      try {
+        const review = await api.get(`/admin/publication/plan/${planId}`);
+        setContentVersion(review.data.version || null);
+      } catch {
+        // Keep the previous token; the save path still guards with a clear error.
+      }
+    };
+    window.addEventListener('content-published', refreshVersion);
+    return () => window.removeEventListener('content-published', refreshVersion);
+  }, [planId]);
 
   const handleInputChange = (field, value) => {
     setFormData(prev => ({ ...prev, [field]: value }));
@@ -411,6 +463,12 @@ const PlanDetail = () => {
         // WORKING-DAY DEADLINE SYSTEM: Delivery Time — positive whole working
         // days, or null to clear (backend validates and normalizes)
         deliveryDuration: formData.deliveryDuration === '' ? null : Number(formData.deliveryDuration),
+        upiPrice: formData.upiPrice === '' ? null : Number(formData.upiPrice),
+        estimatedResults: formData.estimatedResults,
+        campaignDurationDays: formData.campaignDurationDays === '' ? null : Number(formData.campaignDurationDays),
+        serviceConditions: formData.serviceConditions,
+        shortfallPolicy: formData.shortfallPolicy,
+        allInclusive: formData.allInclusive === '' ? null : formData.allInclusive === 'true',
         planIncluded: parsePlanList(formData.planIncludedText),
         planExcluded: parsePlanList(formData.planExcludedText),
         planRevisions: formData.planRevisions === '' ? null : Number(formData.planRevisions),
@@ -547,9 +605,9 @@ const PlanDetail = () => {
         </div>
       )}
       
-      <div style={{ maxWidth: '900px', margin: '0 auto', padding: '24px 20px' }}>
+      <div className="gva-plan-page" style={{ maxWidth: '900px', margin: '0 auto', padding: '24px 20px' }}>
         {/* Header */}
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '24px' }}>
+        <div className="gva-plan-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '24px' }}>
           <button onClick={() => navigate('/plans')} style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '12px 18px', backgroundColor: '#fff', border: 'none', borderRadius: '14px', fontSize: '14px', fontWeight: '600', color: '#495057', cursor: 'pointer', boxShadow: '0 2px 8px rgba(0,0,0,0.06)' }}>
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
               <path d="M19 12H5M12 19l-7-7 7-7" strokeLinecap="round" strokeLinejoin="round" />
@@ -578,17 +636,17 @@ const PlanDetail = () => {
         <PlanBookingPanel planId={planId} />
 
         {/* Form */}
-        <div style={{ backgroundColor: '#fff', borderRadius: '24px', padding: '32px', boxShadow: '0 4px 20px rgba(0,0,0,0.08)' }}>
+        <div className="gva-plan-card" style={{ backgroundColor: '#fff', borderRadius: '24px', padding: '32px', boxShadow: '0 4px 20px rgba(0,0,0,0.08)' }}>
           {/* Media Gallery */}
-          <div style={{ marginBottom: '32px' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
-              <label style={{ fontSize: '14px', fontWeight: '600', color: '#1a1a2e' }}>Media Gallery (max 4)</label>
+          <div style={{ marginBottom: '28px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px', marginBottom: '8px' }}>
+              <h3 style={{ fontSize: '16px', fontWeight: '800', color: '#1a1a2e', margin: 0 }}>Media gallery</h3>
               <button onClick={handleAddMedia} disabled={formData.planMedia.length >= 4} style={{ padding: '10px 18px', backgroundColor: formData.planMedia.length >= 4 ? '#e9ecef' : '#28a745', color: formData.planMedia.length >= 4 ? '#adb5bd' : '#fff', borderRadius: '10px', border: 'none', cursor: formData.planMedia.length >= 4 ? 'not-allowed' : 'pointer', fontSize: '13px', fontWeight: '600' }}>
                 + Add Media
               </button>
             </div>
-            <p style={{ fontSize: '11px', color: '#94a3b8', margin: '-8px 0 16px 0', lineHeight: 1.5 }}>
-              {PLAN_MEDIA_HINT} • Video: H.264 MP4 • 24–30 FPS • 60–90 sec • 15–30 MB • Max 50MB. GIF: animated, max 10MB. Keep an image too — it's used as the video poster/fallback.
+            <p style={{ fontSize: '11px', color: '#94a3b8', margin: '0 0 16px 0', lineHeight: 1.5 }}>
+              Max 4 items. The first item is the plan cover. {PLAN_MEDIA_HINT} • Video: H.264 MP4 • 24–30 FPS • 60–90 sec • 15–30 MB • Max 50MB. GIF: animated, max 10MB. Keep an image too — it's used as the video poster/fallback.
             </p>
             
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(200px, 1fr))', gap: '16px' }}>
@@ -722,14 +780,18 @@ const PlanDetail = () => {
           </div>
 
           {/* Title */}
-          <div style={{ marginBottom: '24px' }}>
-            <label style={{ display: 'block', fontSize: '14px', fontWeight: '600', color: '#1a1a2e', marginBottom: '8px' }}>Title *</label>
+          <GroupHeading
+            title="Plan details"
+            description="The name, category and description clients see on the Marketplace and plan page."
+          />
+          <div style={{ marginBottom: '20px' }}>
+            <label style={fieldLabelStyle}>Plan title *</label>
             <input type="text" value={formData.title} onChange={(e) => handleInputChange('title', e.target.value)} placeholder="Plan title" style={{ width: '100%', padding: '14px 16px', fontSize: '15px', border: '2px solid #e9ecef', borderRadius: '14px', outline: 'none' }} />
           </div>
 
           {/* Description - Rich Text Editor */}
-          <div style={{ marginBottom: '24px' }}>
-            <label style={{ display: 'block', fontSize: '14px', fontWeight: '600', color: '#1a1a2e', marginBottom: '8px' }}>Description</label>
+          <div style={{ marginBottom: '20px' }}>
+            <label style={fieldLabelStyle}>Description</label>
             <div className="quill-wrapper" style={{ borderRadius: '14px', overflow: 'hidden', border: '2px solid #e9ecef' }}>
               <ReactQuill
                 theme="snow"
@@ -751,8 +813,8 @@ const PlanDetail = () => {
           </div>
 
           {/* Category */}
-          <div style={{ marginBottom: '24px' }}>
-            <label style={{ display: 'block', fontSize: '14px', fontWeight: '600', color: '#1a1a2e', marginBottom: '8px' }}>Category</label>
+          <div style={{ marginBottom: '8px' }}>
+            <label style={fieldLabelStyle}>Category</label>
             <select value={formData.categoryId} onChange={(e) => handleInputChange('categoryId', e.target.value)} style={{ width: '100%', padding: '14px 16px', fontSize: '15px', border: '2px solid #e9ecef', borderRadius: '14px', backgroundColor: '#fff', cursor: 'pointer' }}>
               <option value="">Select category</option>
               {categories.map(cat => (
@@ -761,43 +823,96 @@ const PlanDetail = () => {
             </select>
           </div>
 
-          {/* Pricing Row */}
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '16px', marginBottom: '24px' }}>
-            <div>
-              <label style={{ display: 'block', fontSize: '14px', fontWeight: '600', color: '#0f172a', marginBottom: '8px' }}>Base Price (Credits) *</label>
-              <input type="number" value={formData.creditCost} onChange={(e) => handleInputChange('creditCost', e.target.value)} style={{ width: '100%', padding: '14px 16px', fontSize: '15px', border: '2px solid #e2e8f0', borderRadius: '12px', outline: 'none' }} />
-            </div>
-            <div>
-              <label style={{ display: 'block', fontSize: '14px', fontWeight: '600', color: '#0f172a', marginBottom: '8px' }}>Offer Price (Credits)</label>
-              <input type="number" value={formData.offerPrice} onChange={(e) => handleInputChange('offerPrice', e.target.value)} placeholder="Sale price" style={{ width: '100%', padding: '14px 16px', fontSize: '15px', border: '2px solid #e2e8f0', borderRadius: '12px', outline: 'none' }} />
-            </div>
-            <div>
-              <label style={{ display: 'block', fontSize: '14px', fontWeight: '600', color: '#0f172a', marginBottom: '8px' }}>Strike-through (Credits)</label>
-              <input type="number" value={formData.originalPrice} onChange={(e) => handleInputChange('originalPrice', e.target.value)} placeholder="Original price" style={{ width: '100%', padding: '14px 16px', fontSize: '15px', border: '2px solid #e2e8f0', borderRadius: '12px', outline: 'none' }} />
-            </div>
+          {/* Pricing & payment — credits (wallet) and direct UPI (INR) are separate methods */}
+          <GroupHeading
+            title="Pricing & payment"
+            description="Credits are deducted from the client's wallet. The direct UPI price is a separate payment in rupees. Setting one does not change the other."
+          />
+
+          <div style={{ padding: '14px 16px', backgroundColor: '#eff6ff', border: '1px solid #bfdbfe', borderRadius: '12px', marginBottom: '18px' }}>
+            <p style={{ fontSize: '12.5px', color: '#1e3a8a', margin: 0, lineHeight: 1.6 }}>
+              <strong>Base price</strong> — the regular credit price, also used as the crossed-out price on the Marketplace card.
+              <br /><strong>Offer price</strong> — optional; the credits actually deducted. When empty, the base price is charged.
+              <br /><strong>Strike-through reference</strong> — optional; only changes the crossed-out amount in the cart and task view, never what is charged.
+            </p>
           </div>
 
-          {/* Commission Value (₹) — INTERNAL / ADMIN-ONLY */}
-          <div style={{ marginBottom: '24px', padding: '16px 20px', backgroundColor: '#fef3c7', borderRadius: '12px', border: '2px solid #f59e0b' }}>
-            <label style={{ display: 'block', fontSize: '14px', fontWeight: '700', color: '#92400e', marginBottom: '4px' }}>🔒 Commission Value (₹) — Internal Only</label>
-            <p style={{ fontSize: '12px', color: '#a16207', margin: '0 0 10px' }}>The ₹ amount used as the basis for commission calculation. Client never sees this. Leave empty to use credit-based calculation.</p>
-            <input type="number" value={formData.commissionBaseAmount} onChange={(e) => handleInputChange('commissionBaseAmount', e.target.value)} placeholder="e.g. 400" min="0" style={{ width: '200px', padding: '12px 16px', fontSize: '15px', border: '2px solid #f59e0b', borderRadius: '10px', outline: 'none', backgroundColor: '#fffbeb' }} />
+          <div className="gva-plan-grid gva-plan-grid--3" style={{ marginBottom: '16px' }}>
+            <Field label="Base price (credits) *" help="Regular price in credits. Also the crossed-out reference when an offer price is set.">
+              <input type="number" inputMode="numeric" value={formData.creditCost} onChange={(e) => handleInputChange('creditCost', e.target.value)} style={fieldInputStyle} />
+            </Field>
+            <Field label="Offer price (credits)" help="Optional sale price in credits — this is the amount actually charged.">
+              <input type="number" inputMode="numeric" value={formData.offerPrice} onChange={(e) => handleInputChange('offerPrice', e.target.value)} placeholder="Same as base price" style={fieldInputStyle} />
+            </Field>
+            <Field label="Strike-through reference (credits)" help="Optional. Shown crossed out in the cart and task view when higher than the charged price.">
+              <input type="number" inputMode="numeric" value={formData.originalPrice} onChange={(e) => handleInputChange('originalPrice', e.target.value)} placeholder="Not shown" style={fieldInputStyle} />
+            </Field>
           </div>
 
-          {/* Target & Quantity */}
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '16px', marginBottom: '24px' }}>
-            <div>
-              <label style={{ display: 'block', fontSize: '14px', fontWeight: '600', color: '#0f172a', marginBottom: '8px' }}>Target Goal *</label>
-              <input type="number" value={formData.progressTarget} onChange={(e) => handleInputChange('progressTarget', e.target.value)} style={{ width: '100%', padding: '14px 16px', fontSize: '15px', border: '2px solid #e2e8f0', borderRadius: '12px', outline: 'none' }} />
-            </div>
-            <div>
-              <label style={{ display: 'block', fontSize: '14px', fontWeight: '600', color: '#0f172a', marginBottom: '8px' }}>Quantity</label>
-              <input type="number" value={formData.quantity} onChange={(e) => handleInputChange('quantity', e.target.value)} placeholder="Optional" style={{ width: '100%', padding: '14px 16px', fontSize: '15px', border: '2px solid #e2e8f0', borderRadius: '12px', outline: 'none' }} />
-            </div>
+          <div style={{ padding: '16px', backgroundColor: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '14px', marginBottom: '8px' }}>
+            <Field
+              label="Direct UPI price (INR)"
+              help="A separate payment method charged in rupees, outside the credit wallet. Leave empty to disable direct UPI checkout for this plan."
+            >
+              <div style={{ position: 'relative' }}>
+                <span style={{ position: 'absolute', left: '15px', top: '50%', transform: 'translateY(-50%)', fontSize: '15px', fontWeight: '700', color: '#64748b', pointerEvents: 'none' }}>₹</span>
+                <input
+                  type="number"
+                  inputMode="decimal"
+                  min="1"
+                  step="0.01"
+                  value={formData.upiPrice}
+                  onChange={(e) => handleInputChange('upiPrice', e.target.value)}
+                  placeholder="e.g. 2499"
+                  style={{ ...fieldInputStyle, paddingLeft: '36px' }}
+                />
+              </div>
+            </Field>
+            <p style={fieldHelpStyle}>Minimum ₹1, up to 2 decimals. Paying by UPI does not deduct credits.</p>
+          </div>
 
-            {/* WORKING-DAY DEADLINE SYSTEM: Delivery Time (working days) */}
-            <div style={{ gridColumn: '1 / -1' }}>
-              <label style={{ display: 'block', fontSize: '14px', fontWeight: '600', color: '#0f172a', marginBottom: '8px' }}>Delivery Time</label>
+          {/* Campaign details — customer-facing estimate vs internal progress target */}
+          <GroupHeading
+            title="Campaign details"
+            description="Estimated results are the customer-facing outcome range. Target goal is internal progress math. They serve different purposes and do not need to match."
+          />
+
+          <div className="gva-plan-grid gva-plan-grid--2" style={{ marginBottom: '16px' }}>
+            <Field label="Estimated results" help="Outcome range clients should expect, e.g. “1,000–2,000 views”. It is an estimate, not a guarantee. Leave empty to hide it.">
+              <input
+                type="text"
+                value={formData.estimatedResults}
+                onChange={(e) => handleInputChange('estimatedResults', e.target.value)}
+                placeholder="e.g. 1,000–2,000 views"
+                style={fieldInputStyle}
+              />
+            </Field>
+            <Field label="Campaign duration (days)" help="How long the campaign runs, in calendar days. Shown to clients next to the estimate.">
+              <input
+                type="number"
+                inputMode="numeric"
+                min="1"
+                step="1"
+                value={formData.campaignDurationDays}
+                onChange={(e) => handleInputChange('campaignDurationDays', e.target.value)}
+                placeholder="e.g. 30"
+                style={fieldInputStyle}
+              />
+            </Field>
+          </div>
+
+          <div className="gva-plan-grid gva-plan-grid--2" style={{ marginBottom: '16px' }}>
+            <Field label="Target goal *" help="Internal progress denominator: the number of units that equals 100% progress on purchased tasks. It is not shown on the plan page.">
+              <input type="number" inputMode="numeric" value={formData.progressTarget} onChange={(e) => handleInputChange('progressTarget', e.target.value)} style={fieldInputStyle} />
+            </Field>
+            <Field label="Quantity" help="Units included in one purchase. Clients only see it when “Show quantity” is enabled under Marketplace listing.">
+              <input type="number" inputMode="numeric" value={formData.quantity} onChange={(e) => handleInputChange('quantity', e.target.value)} placeholder="Optional" style={fieldInputStyle} />
+            </Field>
+          </div>
+
+          {/* WORKING-DAY DEADLINE SYSTEM: Delivery Time (working days) */}
+          <div style={{ marginBottom: '8px' }}>
+            <Field label="Delivery time (working days)" help="Purchased task deadlines are auto-calculated from the office's working days (Mon–Fri by default; holidays are skipped), landing at 6:00 PM on the last working day. Leave empty for no automatic deadline.">
               <div style={{ position: 'relative', width: '100%' }}>
                 <input
                   type="number"
@@ -816,17 +931,25 @@ const PlanDetail = () => {
                 />
                 <span style={{ position: 'absolute', right: '14px', top: '50%', transform: 'translateY(-50%)', fontSize: '13px', fontWeight: '600', color: '#64748b', whiteSpace: 'nowrap', pointerEvents: 'none', userSelect: 'none' }}>Working Days</span>
               </div>
-              <p style={{ fontSize: '12px', color: '#94a3b8', margin: '6px 0 0' }}>Deadlines for purchased tasks are auto-calculated using the office's configured working days (Mon–Fri by default; holidays always skipped), landing at 6:00 PM on the last working day. Leave empty for no automatic deadline.</p>
-            </div>
+            </Field>
+          </div>
+
+          {/* Service terms — every field here is shown to clients */}
+          <GroupHeading
+            title="Service terms (client-facing)"
+            description="These statements appear on the client plan page. Keep them factual; do not repeat guarantee warnings in several places."
+          />
+
+          <div style={{ display: 'grid', gap: '20px' }}>
 
             {/* PLAN CONTENT: client-facing Included / Excluded / Revisions */}
             <div style={{ gridColumn: '1 / -1', padding: '18px', backgroundColor: '#f8fafc', borderRadius: '14px', border: '1px solid #e2e8f0' }}>
-              <h4 style={{ fontSize: '15px', fontWeight: '700', color: '#0f172a', margin: '0 0 4px' }}>Plan Content & Revisions</h4>
-              <p style={{ fontSize: '12px', color: '#64748b', margin: '0 0 16px', lineHeight: 1.5 }}>Shown on the client Plan View. Leave any field empty to hide that section — no default values are shown to clients.</p>
+              <h4 style={{ fontSize: '15px', fontWeight: '700', color: '#0f172a', margin: '0 0 4px' }}>What the client receives</h4>
+              <p style={{ fontSize: '12px', color: '#64748b', margin: '0 0 16px', lineHeight: 1.5 }}>Included items, exclusions and the revision allowance, shown on the client plan page. Leave a field empty to hide that row.</p>
 
               <div style={{ display: 'grid', gap: '14px' }}>
                 <div>
-                  <label style={{ display: 'block', fontSize: '13px', fontWeight: '600', color: '#0f172a', marginBottom: '6px' }}>Included</label>
+                  <label style={{ display: 'block', fontSize: '13px', fontWeight: '600', color: '#0f172a', marginBottom: '6px' }}>Included (one item per line)</label>
                   <textarea
                     value={formData.planIncludedText}
                     onChange={(e) => handleInputChange('planIncludedText', e.target.value)}
@@ -836,7 +959,7 @@ const PlanDetail = () => {
                   />
                 </div>
                 <div>
-                  <label style={{ display: 'block', fontSize: '13px', fontWeight: '600', color: '#0f172a', marginBottom: '6px' }}>Excluded</label>
+                  <label style={{ display: 'block', fontSize: '13px', fontWeight: '600', color: '#0f172a', marginBottom: '6px' }}>Excluded (one item per line)</label>
                   <textarea
                     value={formData.planExcludedText}
                     onChange={(e) => handleInputChange('planExcludedText', e.target.value)}
@@ -846,7 +969,7 @@ const PlanDetail = () => {
                   />
                 </div>
                 <div>
-                  <label style={{ display: 'block', fontSize: '13px', fontWeight: '600', color: '#0f172a', marginBottom: '6px' }}>Revisions</label>
+                  <label style={{ display: 'block', fontSize: '13px', fontWeight: '600', color: '#0f172a', marginBottom: '6px' }}>Revisions included</label>
                   <input
                     type="number"
                     min="0"
@@ -862,9 +985,50 @@ const PlanDetail = () => {
                     placeholder="e.g. 2"
                     style={{ width: '100%', boxSizing: 'border-box', padding: '12px 16px', fontSize: '15px', border: '2px solid #e2e8f0', borderRadius: '12px', outline: 'none', backgroundColor: '#fff' }}
                   />
-                  <p style={{ fontSize: '12px', color: '#94a3b8', margin: '6px 0 0' }}>Number of revisions included in this plan. Leave empty to hide.</p>
+                  <p style={{ fontSize: '12px', color: '#94a3b8', margin: '6px 0 0' }}>How many revision rounds are included. Leave empty to hide this row.</p>
                 </div>
               </div>
+            </div>
+
+            {/* All-inclusive confirmation, conditions and shortfall policy */}
+            <div style={{ padding: '18px', backgroundColor: '#fff', borderRadius: '14px', border: '1px solid #e2e8f0' }}>
+              <h4 style={{ fontSize: '15px', fontWeight: '700', color: '#0f172a', margin: '0 0 4px' }}>Package, conditions and shortfalls</h4>
+              <p style={{ fontSize: '12px', color: '#64748b', margin: '0 0 16px', lineHeight: 1.5 }}>Tell clients what the price covers, what is excluded, and what happens if the estimate is not met.</p>
+
+              <div style={{ display: 'grid', gap: '16px' }}>
+                <Field label="All-inclusive package" help="Yes means the plan price covers everything needed to run it. No means exclusions must be disclosed and agreed before purchase.">
+                  <select value={formData.allInclusive} onChange={(e) => handleInputChange('allInclusive', e.target.value)} style={{ ...fieldInputStyle, cursor: 'pointer' }}>
+                    <option value="">Not confirmed</option>
+                    <option value="true">Yes — no additional promotion or recharge payment</option>
+                    <option value="false">No — exclusions disclosed and agreed before purchase</option>
+                  </select>
+                </Field>
+                <Field label="Service conditions and exclusions" help="What must hold for the estimate to apply, and what the plan does not cover. Required before publishing an active plan.">
+                  <textarea
+                    rows={3}
+                    value={formData.serviceConditions}
+                    onChange={(e) => handleInputChange('serviceConditions', e.target.value)}
+                    placeholder="e.g. Estimate assumes the client's accounts stay accessible for the campaign duration."
+                    style={{ width: '100%', boxSizing: 'border-box', padding: '12px 14px', fontSize: '14px', border: '2px solid #e2e8f0', borderRadius: '12px', outline: 'none', resize: 'vertical', backgroundColor: '#fff' }}
+                  />
+                </Field>
+                <Field label="Shortfall policy" help="What Admin will do if the estimate is not reached. Required whenever an estimate is set.">
+                  <textarea
+                    rows={2}
+                    value={formData.shortfallPolicy}
+                    onChange={(e) => handleInputChange('shortfallPolicy', e.target.value)}
+                    placeholder="Admin-reviewed extension / eligible credit adjustment"
+                    style={{ width: '100%', boxSizing: 'border-box', padding: '12px 14px', fontSize: '14px', border: '2px solid #e2e8f0', borderRadius: '12px', outline: 'none', resize: 'vertical', backgroundColor: '#fff' }}
+                  />
+                </Field>
+              </div>
+            </div>
+
+            <div>
+              <GroupHeading
+                title="Progress & milestones"
+                description="Milestones are checkpoints clients see on purchased tasks. The target goal above is the number used to calculate progress."
+              />
             </div>
 
             {/* Assigned-user milestone policy — a Plan default copied only to
@@ -989,30 +1153,37 @@ const PlanDetail = () => {
             </div>
           </div>
 
-          {/* Countdown */}
-          <div style={{ marginBottom: '24px' }}>
-            <label style={{ display: 'block', fontSize: '14px', fontWeight: '600', color: '#0f172a', marginBottom: '8px' }}>Sale Countdown End</label>
-            <input type="date" value={formData.countdownEndDate} onChange={(e) => handleInputChange('countdownEndDate', e.target.value)} style={{ width: '100%', padding: '14px 16px', fontSize: '15px', border: '2px solid #e2e8f0', borderRadius: '12px', outline: 'none' }} />
+          {/* Marketplace listing */}
+          <GroupHeading
+            title="Marketplace listing"
+            description="How and where this plan appears in the client app. Listing changes go live only after the saved draft is published."
+          />
+
+          <div className="gva-plan-grid gva-plan-grid--2" style={{ marginBottom: '16px' }}>
+            <Field label="Plan visibility" help="Public: every client. Selected: only the clients you choose. Hidden: not listed.">
+              <select
+                value={formData.visibility}
+                onChange={(e) => handleInputChange('visibility', e.target.value)}
+                style={{ ...fieldInputStyle, cursor: 'pointer' }}
+              >
+                <option value="PUBLIC">Public (All Clients)</option>
+                <option value="SELECTED">Selected Clients Only</option>
+                <option value="HIDDEN">Hidden (Draft)</option>
+              </select>
+            </Field>
+            <Field label="Sale countdown end" help="Optional. Shows a countdown on the plan page until this date.">
+              <input type="date" value={formData.countdownEndDate} onChange={(e) => handleInputChange('countdownEndDate', e.target.value)} style={fieldInputStyle} />
+            </Field>
           </div>
 
-          {/* Public Notes */}
-          <div style={{ marginBottom: '24px' }}>
-            <label style={{ display: 'block', fontSize: '14px', fontWeight: '600', color: '#0f172a', marginBottom: '8px' }}>What's Included (Public Notes)</label>
-            <textarea value={formData.publicNotes} onChange={(e) => handleInputChange('publicNotes', e.target.value)} placeholder="List what the client gets..." rows={3} style={{ width: '100%', padding: '14px 16px', fontSize: '15px', border: '2px solid #e2e8f0', borderRadius: '12px', outline: 'none', resize: 'vertical' }} />
+          <div style={{ marginBottom: '16px' }}>
+            <Field label="Extra plan notes" help="Optional free text shown below the plan terms. Prefer the Included and Excluded lists above for deliverables and exclusions.">
+              <textarea value={formData.publicNotes} onChange={(e) => handleInputChange('publicNotes', e.target.value)} placeholder="Anything else the client should know..." rows={3} style={{ width: '100%', boxSizing: 'border-box', padding: '13px 15px', fontSize: '15px', border: '2px solid #e2e8f0', borderRadius: '12px', outline: 'none', resize: 'vertical', backgroundColor: '#fff' }} />
+            </Field>
           </div>
 
-          {/* Visibility Controls */}
-          <div style={{ marginBottom: '24px' }}>
-            <label style={{ display: 'block', fontSize: '14px', fontWeight: '600', color: '#1a1a2e', marginBottom: '8px' }}>Plan Visibility</label>
-            <select 
-              value={formData.visibility} 
-              onChange={(e) => handleInputChange('visibility', e.target.value)}
-              style={{ width: '100%', padding: '14px 16px', fontSize: '15px', border: '2px solid #e2e8f0', borderRadius: '12px', backgroundColor: '#fff', cursor: 'pointer', marginBottom: '12px' }}
-            >
-              <option value="PUBLIC">Public (All Clients)</option>
-              <option value="SELECTED">Selected Clients Only</option>
-              <option value="HIDDEN">Hidden (Draft)</option>
-            </select>
+          <div style={{ padding: '16px', backgroundColor: '#f8fafc', borderRadius: '14px', border: '1px solid #e2e8f0' }}>
+            <p style={{ fontSize: '12px', color: '#64748b', margin: '0 0 14px', lineHeight: 1.5 }}>Visibility and display settings take effect the next time the saved draft is published.</p>
             
             {formData.visibility === 'SELECTED' && (
               <div style={{ marginTop: '12px', padding: '16px', backgroundColor: '#f8fafc', borderRadius: '12px', border: '2px solid #e2e8f0' }}>
@@ -1049,18 +1220,18 @@ const PlanDetail = () => {
               </div>
             )}
             
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '20px', marginTop: '16px' }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '20px', marginTop: '4px' }}>
               <label style={{ display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer' }}>
                 <input type="checkbox" checked={formData.isActivePlan} onChange={(e) => handleInputChange('isActivePlan', e.target.checked)} style={{ width: '20px', height: '20px', accentColor: '#28a745' }} />
                 <span style={{ fontSize: '14px', fontWeight: '500', color: '#475569' }}>Live on Marketplace</span>
               </label>
               <label style={{ display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer' }}>
                 <input type="checkbox" checked={formData.showCreditsToClient} onChange={(e) => handleInputChange('showCreditsToClient', e.target.checked)} style={{ width: '20px', height: '20px', accentColor: '#28a745' }} />
-                <span style={{ fontSize: '14px', fontWeight: '500', color: '#475569' }}>Show Price</span>
+                <span style={{ fontSize: '14px', fontWeight: '500', color: '#475569' }}>Show credit price</span>
               </label>
               <label style={{ display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer' }}>
                 <input type="checkbox" checked={formData.showQuantityToClient} onChange={(e) => handleInputChange('showQuantityToClient', e.target.checked)} style={{ width: '20px', height: '20px', accentColor: '#28a745' }} />
-                <span style={{ fontSize: '14px', fontWeight: '500', color: '#475569' }}>Show Quantity</span>
+                <span style={{ fontSize: '14px', fontWeight: '500', color: '#475569' }}>Show quantity</span>
               </label>
             </div>
           </div>
@@ -1128,10 +1299,29 @@ const PlanDetail = () => {
             </div>
           </div>
 
-          {/* DEFAULT COMMISSION SETUP */}
+          {/* INTERNAL — never shown to clients */}
+          <GroupHeading
+            title="Internal settings"
+            description="Admin-only values. They are never shown on the Marketplace, the plan page or checkout."
+            badge="Internal only"
+          />
+
           <div style={{ marginBottom: '24px', padding: '20px', backgroundColor: '#fffbeb', borderRadius: '14px', border: '2px solid #fde68a' }}>
-            <h4 style={{ fontSize: '13px', fontWeight: '700', color: '#475569', textTransform: 'uppercase', letterSpacing: '0.06em', marginBottom: '6px' }}>💰 Plan Commission (Credit Consumption)</h4>
+            <h4 style={{ fontSize: '13px', fontWeight: '700', color: '#475569', textTransform: 'uppercase', letterSpacing: '0.06em', marginBottom: '6px' }}>💰 Plan commission (credit consumption)</h4>
             <p style={{ fontSize: '12px', color: '#94a3b8', marginBottom: '16px', margin: '0 0 16px' }}>Recipients earn commission on the credits consumed by this plan's task — never merely because the plan was purchased. These defaults are snapshotted onto tasks created from this plan.</p>
+
+            <div style={{ marginBottom: '20px', padding: '14px', backgroundColor: '#fff', borderRadius: '12px', border: '2px solid #f59e0b' }}>
+              <Field label="Commission value (₹)" help="Rupee amount used as the basis for this plan's commission. Leave empty to calculate from credits instead. Never shown to clients.">
+                <input
+                  type="number"
+                  min="0"
+                  value={formData.commissionBaseAmount}
+                  onChange={(e) => handleInputChange('commissionBaseAmount', e.target.value)}
+                  placeholder="e.g. 400"
+                  style={{ ...fieldInputStyle, borderColor: '#f59e0b', backgroundColor: '#fffbeb', maxWidth: '260px' }}
+                />
+              </Field>
+            </div>
             
             {/* Default Commission Recipients (direct CLIENT Users) */}
             <div style={{ marginBottom: '20px' }}>
@@ -1198,7 +1388,10 @@ const PlanDetail = () => {
           </div>
 
           {/* Save Button */}
-          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '12px' }}>
+          <div className="gva-plan-save" style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'flex-end', gap: '12px', paddingTop: '16px', borderTop: '1px solid #eef2f7' }}>
+            <p style={{ flex: '1 1 100%', fontSize: '12px', color: '#64748b', margin: '0 0 4px', lineHeight: 1.55 }}>
+              Saving stores internal settings immediately. Public fields — prices, campaign details, plan content and visibility — are saved as a draft; publish it from “Draft, review and publish” at the top of this page.
+            </p>
             <button onClick={() => navigate('/plans')} style={{ padding: '14px 28px', backgroundColor: '#f8f9fa', color: '#495057', fontSize: '14px', fontWeight: '600', borderRadius: '14px', border: 'none', cursor: 'pointer' }}>
               Cancel
             </button>
@@ -1289,6 +1482,24 @@ const PlanDetail = () => {
       <style>{`
         @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.5; } }
         @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+
+        /* Section layout — minmax(0, 1fr) prevents inputs from overflowing their column */
+        .gva-plan-grid { display: grid; gap: 16px; }
+        .gva-plan-grid--2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        .gva-plan-grid--3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+        .gva-plan-grid > * { min-width: 0; }
+
+        @media (max-width: 860px) {
+          .gva-plan-grid--3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        }
+        @media (max-width: 640px) {
+          .gva-plan-page { padding: 16px 12px !important; }
+          .gva-plan-card { padding: 18px 16px !important; border-radius: 18px !important; }
+          .gva-plan-header { flex-wrap: wrap; gap: 12px; }
+          .gva-plan-grid--2, .gva-plan-grid--3 { grid-template-columns: minmax(0, 1fr); }
+          .gva-plan-save { flex-direction: column; }
+          .gva-plan-save > button { width: 100%; justify-content: center; }
+        }
         
         /* Quill Editor Styling */
         .quill-wrapper .ql-toolbar {
