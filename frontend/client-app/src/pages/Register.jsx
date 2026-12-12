@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import api from '../services/api';
+import SiteFooter from '../components/SiteFooter';
 
 const Register = () => {
   const navigate = useNavigate();
@@ -87,14 +88,25 @@ const Register = () => {
   return (
     <div style={{
       minHeight: '100vh',
-      background: `linear-gradient(135deg, #22c55e10 0%, #f8fafc 50%, ${accentColor}10 100%)`,
       display: 'flex',
-      alignItems: 'center',
-      justifyContent: 'center',
-      padding: '20px',
+      flexDirection: 'column',
+      background: `linear-gradient(135deg, #22c55e10 0%, #f8fafc 50%, ${accentColor}10 100%)`,
       fontFamily: "'Inter', -apple-system, BlinkMacSystemFont, sans-serif"
     }}>
-      <div style={{ width: '100%', maxWidth: '420px' }}>
+      <div style={{
+        width: '100%',
+        // 420px of card + 20px padding on each side, kept inside the viewport by
+        // border-box on narrow screens.
+        maxWidth: '460px',
+        boxSizing: 'border-box',
+        // Centered in the space above the footer so the footer stays on the page.
+        flex: 1,
+        display: 'flex',
+        flexDirection: 'column',
+        justifyContent: 'center',
+        margin: '0 auto',
+        padding: '20px'
+      }}>
         {/* Logo / Brand */}
         <div style={{ textAlign: 'center', marginBottom: '32px' }}>
           {branding.logoUrl ? (
@@ -371,16 +383,12 @@ const Register = () => {
           </Link>
         </p>
 
-        {/* Footer */}
-        <div style={{
-          display: 'flex', justifyContent: 'center', gap: '16px',
-          marginTop: '16px', fontSize: '12px'
-        }}>
-          <a href="/legal/privacy-policy" style={{ color: '#94a3b8', textDecoration: 'none' }}>Privacy Policy</a>
-          <span style={{ color: '#cbd5e1' }}>•</span>
-          <a href="/legal/terms-of-service" style={{ color: '#94a3b8', textDecoration: 'none' }}>Terms of Service</a>
-        </div>
       </div>
+
+      {/* One shared footer — the same component used by /login, the marketplace,
+          Office, Support and every legal page. It replaces the second, smaller
+          link row that used to sit inside the card. */}
+      <SiteFooter />
 
       <style>{`
         @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }

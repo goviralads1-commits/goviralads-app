@@ -139,6 +139,33 @@ function normalizeLegalContent(content, agencyInfo = {}) {
   return html;
 }
 
+/**
+ * Plain-text variant of the same publish-safe transform, for non-HTML fields such
+ * as metaDescription. The legacy brand and domain substitutions have to apply to
+ * every public field, not only to the rendered body.
+ *
+ * @param {string} text Raw field value stored on the LegalPage document
+ * @param {object} [agencyInfo] Values from GET /public/agency-info (Settings)
+ * @returns {string} Publish-safe plain text
+ */
+function normalizeLegalText(text, agencyInfo = {}) {
+  let value = String(text == null ? '' : text);
+  if (!value.trim()) return '';
+
+  const agencyName = (agencyInfo.agencyName || '').trim() || DEFAULT_AGENCY_NAME;
+  const supportEmail = (agencyInfo.supportEmail || '').trim() || SUPPORT_EMAIL;
+  const websiteUrl = (agencyInfo.websiteUrl || '').trim() || DEFAULT_WEBSITE;
+  const siteHost = websiteUrl.replace(/^https?:\/\//, '').replace(/\/+$/, '');
+
+  value = value.replace(/[a-z0-9._%+-]+@taskflowpro\.com/gi, supportEmail);
+  value = value.replace(/https?:\/\/[^\s"'<>()]*taskflowpro\.com[^\s"'<>()]*/gi, websiteUrl);
+  value = value.replace(/(?:[a-z0-9-]+\.)*taskflowpro\.com/gi, siteHost);
+  value = value.replace(/TaskFlow\s*[-_]?\s*Pro/gi, agencyName);
+  value = value.replace(PLACEHOLDER, '');
+
+  return value.replace(/\s{2,}/g, ' ').trim();
+}
+
 const PAGE_STYLES = `
     :root { color-scheme: light dark; }
     * { box-sizing: border-box; }
@@ -216,7 +243,7 @@ function renderLegalPageHtml(page, options = {}) {
 
   const title = escapeHtml(page.title || 'Legal');
   const description = escapeHtml(
-    page.metaDescription || `${page.title || 'Legal'} for ${agencyName}`
+    normalizeLegalText(page.metaDescription, agencyInfo) || `${page.title || 'Legal'} for ${agencyName}`
   );
   const body = normalizeLegalContent(page.content, agencyInfo);
   const canonical = `https://${SITE}/legal/${escapeHtml(page.slug || '')}`;
@@ -295,6 +322,7 @@ ${footerLinks || `      <a href="${escapeHtml(PRIVACY_POLICY_URL)}">Privacy Poli
 
 module.exports = {
   normalizeLegalContent,
+  normalizeLegalText,
   renderLegalPageHtml,
   escapeHtml,
   removeUnresolvedPlaceholders,

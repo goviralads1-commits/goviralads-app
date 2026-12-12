@@ -12,12 +12,6 @@ import { buildPlanInquiryLink } from '../utils/whatsappInquiry';
 import PlanChatModal from '../components/PlanChatModal';
 import MediaFrame, { planMediaFit } from '../components/MediaFrame';
 
-// Some plan names carry a numeric outcome ("20k+ views"). That figure is a
-// campaign target, never a promised result, so it is labelled here as well as
-// on the marketplace card.
-const OUTCOME_CLAIM = /\d[\d.,]*\s*[kKmM]?\+?\s*(views?|followers?|likes?|subscribers?|plays?|reach)\b/i;
-const hasOutcomeClaim = (title) => OUTCOME_CLAIM.test(String(title || ''));
-
 // Fixed process copy for the plan workflow. These are generic steps, not
 // delivery commitments; all delivery/revision values come from admin data.
 const HOW_IT_WORKS_STEPS = [
@@ -506,12 +500,6 @@ const PlanDetail = () => {
           <h1 style={{ fontSize: 'clamp(22px, 4.5vw, 30px)', fontWeight: '800', color: '#1a1a2e', margin: '0 0 14px', lineHeight: 1.25, letterSpacing: '-0.02em' }}>
             {plan.title}
           </h1>
-
-          {hasOutcomeClaim(plan.title) && (
-            <p style={{ fontSize: 12.5, color: '#92400e', backgroundColor: '#fffbeb', border: '1px solid #fde68a', borderRadius: 10, padding: '9px 12px', margin: '0 0 16px', lineHeight: 1.5 }}>
-              Campaign target, not a guarantee: the figure in this plan name is an estimate. Actual results depend on audience, competition, creative quality and platform delivery.
-            </p>
-          )}
 
           {plan.description && (
             <div 

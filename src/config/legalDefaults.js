@@ -154,7 +154,7 @@ function buildLegalDefaults() {
 
 <h3>2. Description of Service</h3>
 <p>Go Viral Ads is an online platform through which clients purchase advertising and marketing promotion services, submit the content to be promoted, and track delivery progress. Services are fulfilled by Go Viral Ads staff and assigned employees.</p>
-<p>Numerical campaign outcomes are estimates, not guarantees. Results depend on audience, competition, creative quality and campaign performance. We do not guarantee followers, likes, engagement, leads or sales. See each plan's service conditions and shortfall policy before purchasing.</p>
+<p>Numerical campaign outcomes are estimates, not guarantees. Campaign performance may vary based on audience, market conditions and campaign strategy. We do not guarantee followers, likes, engagement, leads or sales. See each plan's service conditions and shortfall policy before purchasing.</p>
 
 <h3>3. User Accounts</h3>
 <p>To use the service you must create an account. New registrations are reviewed by our team before access is enabled; you can sign in and purchase once your account has been approved. Accounts that breach these Terms, applicable law or platform policies may be suspended or terminated.</p>
@@ -276,7 +276,7 @@ function buildLegalDefaults() {
 <li>Duplicate or erroneous charges.</li>
 <li>Rejected pending orders subject to the source verification described in section 2.</li>
 </ul>
-<p>For a qualifying campaign shortfall, contact support with the order reference and campaign evidence. Subject to the published plan conditions, an Admin may approve an extension, eligible replacement or credit adjustment. Numerical estimates do not create an automatic full-refund entitlement. Results depend on audience, competition, creative quality and campaign performance.</p>
+<p>For a qualifying campaign shortfall, contact support with the order reference and campaign evidence. Subject to the published plan conditions, an Admin may approve an extension, eligible replacement or credit adjustment. Numerical estimates do not create an automatic full-refund entitlement. Campaign performance may vary based on audience, market conditions and campaign strategy.</p>
 <p><strong>[CONFIRM REQUIRED: optionally publish a fixed number of days after delivery within which a service issue may be raised. This marker is hidden from the published page.]</strong></p>
 
 <h3>7. How to Request a Refund</h3>

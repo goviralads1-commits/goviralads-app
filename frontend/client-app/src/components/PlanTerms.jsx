@@ -1,31 +1,42 @@
 import React from 'react';
 
-export const DirectUpiPrice = ({ plan }) => (
-  <p style={{ fontSize: 13, color: '#475569', margin: '8px 0' }}>
-    {typeof plan.upiPrice === 'number' && plan.upiPrice > 0
-      ? `Direct UPI: ₹${plan.upiPrice.toLocaleString('en-IN', { maximumFractionDigits: 2 })} final price`
-      : 'Direct UPI price awaiting confirmation; credit purchase available.'}
-  </p>
-);
+// Direct UPI is an optional second denomination. When Admin has not configured a
+// final UPI price there is nothing to advertise, so the line is omitted instead of
+// repeating "awaiting confirmation" on every plan.
+export const DirectUpiPrice = ({ plan }) => {
+  if (typeof plan.upiPrice !== 'number' || !(plan.upiPrice >= 1)) return null;
+  return (
+    <p style={{ fontSize: 13, color: '#475569', margin: '8px 0' }}>
+      {`Direct UPI: ₹${plan.upiPrice.toLocaleString('en-IN', { maximumFractionDigits: 2 })} final price`}
+    </p>
+  );
+};
 
+// Renders only facts that Admin has actually configured. Absent fields are left
+// out entirely — an unset field is not a promise and not a warning. The estimates
+// and refund position lives where it belongs: the plan's own service conditions
+// when Admin has set one, and the Terms and Refund Policy linked below.
 export default function PlanTerms({ plan, showScope = false }) {
+  const included = plan.planIncluded || [];
+  const excluded = plan.planExcluded || [];
   return (
     <section aria-label="Campaign scope and conditions" style={{ fontSize: 13, lineHeight: 1.6, color: '#475569', margin: '12px 0' }}>
+      <p>Campaigns are tailored to your selected goals, audience and service package.</p>
       {plan.estimatedResults && <p><strong>Estimated results:</strong> {plan.estimatedResults}</p>}
       {plan.campaignDurationDays && <p>Campaign duration: {plan.campaignDurationDays} calendar days</p>}
       {showScope && plan.deliveryDuration && <p>Delivery: {plan.deliveryDuration} working days</p>}
-      {showScope && plan.planIncluded?.length > 0 && <p><strong>Included:</strong> {plan.planIncluded.join('; ')}</p>}
-      {showScope && plan.planExcluded?.length > 0 && <p><strong>Excluded:</strong> {plan.planExcluded.join('; ')}</p>}
-      <p>{plan.allInclusive === true
-        ? 'All-inclusive for the stated scope. Included campaign promotion requires no additional recharge.'
-        : plan.allInclusive === false
-          ? 'Not all-inclusive. Review the exclusions and service conditions before ordering.'
-          : 'Package inclusions are awaiting confirmation. Contact us before ordering if the scope is unclear.'}</p>
-      <p>Numerical campaign outcomes are estimates, not guarantees. Results depend on the audience, competition, creative quality and campaign performance. Followers, likes, engagement, leads and sales are not guaranteed.</p>
+      {showScope && included.length > 0 && <p><strong>Included:</strong> {included.join('; ')}</p>}
+      {showScope && excluded.length > 0 && <p><strong>Excluded:</strong> {excluded.join('; ')}</p>}
+      {plan.allInclusive === true && <p>All-inclusive for the stated scope — included campaign promotion requires no additional recharge.</p>}
       {plan.serviceConditions && <p><strong>Service conditions:</strong> {plan.serviceConditions}</p>}
       {plan.shortfallPolicy && <p><strong>Shortfall policy:</strong> {plan.shortfallPolicy}</p>}
-      <p>No normal cash refund after work starts. Eligible exchanges, replacements and exceptional refunds require Admin review; unused purchased credits are normally non-refundable. Shortfalls do not automatically qualify for full refunds.</p>
-      <p><a href="/legal/terms-of-service" target="_blank" rel="noreferrer">Terms</a> · <a href="/legal/privacy-policy" target="_blank" rel="noreferrer">Privacy</a> · <a href="/legal/refund-policy" target="_blank" rel="noreferrer">Cancellation and refunds</a></p>
+      <p style={{ color: '#94a3b8' }}>
+        <a href="/legal/refund-policy">Cancellation and refund conditions</a>
+        {' · '}
+        <a href="/legal/terms-of-service">Terms</a>
+        {' · '}
+        <a href="/legal/privacy-policy">Privacy</a>
+      </p>
     </section>
   );
 }

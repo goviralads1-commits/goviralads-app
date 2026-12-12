@@ -12,11 +12,6 @@ import { buildPlanInquiryLink } from '../utils/whatsappInquiry';
 import PlanChatModal from '../components/PlanChatModal';
 import MediaFrame, { planMediaFit, PLAN_MEDIA_BACKGROUND } from '../components/MediaFrame';
 
-// Some plan names carry a numeric outcome ("20k+ views", "1M reach"). Under
-// Meta's advertising policies and our own terms such a figure is a campaign
-// target, never a promised result, so the card has to say so next to the claim.
-const OUTCOME_CLAIM = /\d[\d.,]*\s*[kKmM]?\+?\s*(views?|followers?|likes?|subscribers?|plays?|reach)\b/i;
-const hasOutcomeClaim = (title) => OUTCOME_CLAIM.test(String(title || ''));
 
 // Helper: Extract video thumbnail URL
 const getVideoThumbnail = (url) => {
@@ -499,6 +494,11 @@ const Plans = () => {
                 <p style={{ fontSize: '14px', color: '#64748b', margin: '4px 0 0', fontWeight: '500' }}>
                   {selectedCategory === 'ALL' ? `${plans.length} plans available` : `${plans.length} in ${categories.find(c => (c.id || c._id) === selectedCategory)?.name || 'category'}`}
                 </p>
+                {/* Approved service positioning. Replaces the defensive estimate /
+                    guarantee warnings that used to sit here. */}
+                <p style={{ fontSize: '13px', color: '#94a3b8', margin: '6px 0 0' }}>
+                  Campaigns are tailored to your selected goals, audience and service package.
+                </p>
               </div>
               
               {/* Header Controls: Search Toggle + View Toggle */}
@@ -866,12 +866,13 @@ const Plans = () => {
                     )}
 
                     <DirectUpiPrice plan={plan} />
-                    <p style={{ fontSize: 12, color: '#64748b', margin: '4px 0' }}>
-                      {hasOutcomeClaim(plan.title) ? 'The figure in this plan name is a campaign target, not a guarantee. ' : ''}
-                      {plan.estimatedResults ? `Estimated: ${plan.estimatedResults}. ` : ''}Campaign outcomes are estimates, not guarantees.
-                      {plan.campaignDurationDays ? ` ${plan.campaignDurationDays}-day campaign.` : ''}
-                      {plan.allInclusive === true ? ' All-inclusive for the stated scope.' : ''}
-                    </p>
+                    {(plan.estimatedResults || plan.campaignDurationDays || plan.allInclusive === true) && (
+                      <p style={{ fontSize: 12, color: '#64748b', margin: '4px 0' }}>
+                        {plan.campaignDurationDays ? `${plan.campaignDurationDays}-day campaign. ` : ''}
+                        {plan.estimatedResults ? `Estimated ${plan.estimatedResults}. ` : ''}
+                        {plan.allInclusive === true ? 'All-inclusive for the stated scope.' : ''}
+                      </p>
+                    )}
                     {/* Row 3 — original price struck through, final price beside it. */}
                     {(plan.offerPrice != null || plan.showCreditsToClient !== false) && (
                       <div className="plan-prices" style={{ display: 'flex', alignItems: 'baseline', flexWrap: 'wrap', gap: '8px', marginBottom: '8px' }}>

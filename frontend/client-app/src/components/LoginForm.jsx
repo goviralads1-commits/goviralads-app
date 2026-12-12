@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { login } from '../services/authService';
 import api from '../services/api';
+import SiteFooter from './SiteFooter';
 
 // The Download App footer link is admin-configured, so its URL arrives from the API
 // rather than being hardcoded. Re-validate it here as well as on the server: if the
@@ -129,16 +130,25 @@ const LoginForm = () => {
   return (
     <div style={{
       minHeight: '100vh',
-      background: `linear-gradient(135deg, #22c55e10 0%, #f8fafc 50%, ${accentColor}10 100%)`,
       display: 'flex',
-      alignItems: 'center',
-      justifyContent: 'center',
-      padding: '20px',
+      flexDirection: 'column',
+      background: `linear-gradient(135deg, #22c55e10 0%, #f8fafc 50%, ${accentColor}10 100%)`,
       fontFamily: "'Inter', -apple-system, BlinkMacSystemFont, sans-serif"
     }}>
       <div style={{
         width: '100%',
-        maxWidth: '400px'
+        // 400px of card + 20px padding on each side. border-box keeps the padding
+        // inside that width instead of pushing the card past a 390px viewport.
+        maxWidth: '440px',
+        boxSizing: 'border-box',
+        // The card is centered in the space above the footer, so the footer stays
+        // attached to the page instead of sitting below a full-height block.
+        flex: 1,
+        display: 'flex',
+        flexDirection: 'column',
+        justifyContent: 'center',
+        margin: '0 auto',
+        padding: '20px'
       }}>
         {/* Logo / Brand */}
         <div style={{ textAlign: 'center', marginBottom: '40px' }}>
@@ -437,11 +447,7 @@ const LoginForm = () => {
           marginTop: '8px',
           fontSize: '12px',
         }}>
-          <a href="/legal/privacy-policy" style={{ color: '#94a3b8', textDecoration: 'none' }}>Privacy Policy</a>
-          <span style={{ color: '#cbd5e1' }}>•</span>
-          <a href="/legal/terms-of-service" style={{ color: '#94a3b8', textDecoration: 'none' }}>Terms of Service</a>
-          <span style={{ color: '#cbd5e1' }}>•</span>
-          <a href="/legal/contact-us" style={{ color: '#94a3b8', textDecoration: 'none' }}>Contact</a>
+          <span style={{ color: '#94a3b8' }}>Secure client access</span>
         </div>
 
         {/* Social Media Links */}
@@ -505,6 +511,10 @@ const LoginForm = () => {
           </div>
         )}
       </div>
+
+      {/* The one shared footer. It used to be duplicated here as a second,
+          differently styled link row. */}
+      <SiteFooter />
 
       <style>{`
         @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }

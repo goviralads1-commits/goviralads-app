@@ -9,9 +9,9 @@ import ErrorBoundary from './components/ErrorBoundary';
 import LoginForm from './components/LoginForm';
 import Header from './components/Header';
 import CookieConsent from './components/CookieConsent';
+import SiteFooter from './components/SiteFooter';
 // Pages are code-split: each route chunk loads only when navigated to
 const Dashboard = React.lazy(() => import('./pages/Dashboard'));
-const Home = React.lazy(() => import('./pages/Home'));
 const Wallet = React.lazy(() => import('./pages/Wallet'));
 const Tasks = React.lazy(() => import('./pages/Tasks'));
 const Plans = React.lazy(() => import('./pages/Plans'));
@@ -491,24 +491,37 @@ const EnableNotificationsReminder = () => {
   );
 };
 
+// Root entry — there is no separate marketing page. A signed-in client lands on
+// their Office; everyone else lands on the public marketplace, which is the ad
+// destination and exposes plans, prices and inclusions without a login.
 const HomeEntry = () => {
   const { isReady, isLoggedIn, userRole } = useAuth();
   if (!isReady) return <RouteLoadingFallback />;
-  return isLoggedIn && userRole === 'CLIENT' ? <Navigate to="/dashboard" replace /> : <Home />;
+  return isLoggedIn && userRole === 'CLIENT' ? <Navigate to="/dashboard" replace /> : <Navigate to="/plans" replace />;
 };
+// Office stays publicly viewable. Dashboard already requests /public/office-config
+// and returns empty private sections when no session exists, so a guest never
+// triggers a client-scoped read.
 const DashboardEntry = () => {
   const { isReady, isLoggedIn } = useAuth();
   if (!isReady) return <RouteLoadingFallback />;
-  return isLoggedIn ? <ProtectedRoute allowedRoles={['CLIENT']}><Dashboard /></ProtectedRoute> : <Navigate to="/" replace />;
+  if (!isLoggedIn) return <Dashboard />;
+  return <ProtectedRoute allowedRoles={['CLIENT']}><Dashboard /></ProtectedRoute>;
 };
+// One footer for public browsing pages. /login and /register render this same
+// component inside their own full-height layout, and LegalPage relies on it too,
+// so every surface shows exactly one identical footer.
+const PUBLIC_FOOTER_PATHS = ['/', '/plans', '/support'];
 const PublicLegalFooter = () => {
   const { pathname } = useLocation();
-  if (!['/', '/plans', '/cart', '/register', '/login', '/support'].includes(pathname) && !pathname.startsWith('/plans/')) return null;
-  return <footer style={{ padding: '24px 20px 150px', textAlign: 'center', background: '#f8fafc' }}>
-    <nav aria-label="Legal and contact" style={{ display: 'flex', justifyContent: 'center', flexWrap: 'wrap', gap: 20 }}>
-      <a href="/legal/privacy-policy">Privacy Policy</a><a href="/legal/terms-of-service">Terms</a><a href="/legal/refund-policy">Cancellation &amp; refunds</a><a href="/legal/contact-us">Contact Us</a><a href="/legal/account-deletion">Delete account</a>
-    </nav>
-  </footer>;
+  const isPublic = PUBLIC_FOOTER_PATHS.includes(pathname)
+    || pathname.startsWith('/plans/')
+    || pathname.startsWith('/legal/');
+  if (!isPublic) return null;
+  // The fixed bottom navigation is 64px tall; the extra space keeps the last
+  // footer line clear of it on every viewport.
+  const clearsBottomNav = pathname === '/plans' || pathname.startsWith('/plans/') || pathname === '/support';
+  return <SiteFooter style={clearsBottomNav ? { paddingBottom: 'calc(96px + env(safe-area-inset-bottom))' } : undefined} />;
 };
 
 // App shell — renders Router immediately so public routes (login) are never blocked
@@ -532,8 +545,17 @@ const AppShell = () => {
             <Route path="/dashboard" element={<DashboardEntry />} />
             <Route path="/plans" element={<Plans />} />
             <Route path="/plans/:planId" element={<PlanDetail />} />
-            <Route path="/tasks" element={<Tasks />} />
-            <Route path="/wallet" element={<Wallet />} />
+            {/* Private sections: tasks, credits and their transactions stay behind login. */}
+            <Route path="/tasks" element={
+              <ProtectedRoute allowedRoles={['CLIENT']}>
+                <Tasks />
+              </ProtectedRoute>
+            } />
+            <Route path="/wallet" element={
+              <ProtectedRoute allowedRoles={['CLIENT']}>
+                <Wallet />
+              </ProtectedRoute>
+            } />
             <Route path="/support" element={<Support />} />
             
             {/* Protected CLIENT Routes */}

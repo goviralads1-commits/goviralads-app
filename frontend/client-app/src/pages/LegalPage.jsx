@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import DOMPurify from 'dompurify';
+import api from '../services/api';
 import { colors, radius, shadows, spacing, typography } from '../styles';
 
 // Bracketed markers left in seeded legal content by the business owner.
@@ -30,14 +31,10 @@ const LegalPage = () => {
 
   const fetchAgencyInfo = async () => {
     try {
-      const API_URL = import.meta.env.VITE_API_URL;
-      if (!API_URL) return;
-      const response = await fetch(`${API_URL}/public/agency-info`);
-      if (response.ok) {
-        setAgencyInfo(await response.json());
-      }
+      const response = await api.get('/public/agency-info');
+      if (response.data) setAgencyInfo(response.data);
     } catch (err) {
-      // Silent fail
+      // Silent fail: the legal text itself is the page's primary content.
     }
   };
 
@@ -45,25 +42,19 @@ const LegalPage = () => {
     setLoading(true);
     setError(null);
     try {
-      const API_URL = import.meta.env.VITE_API_URL;
-      if (!API_URL) {
-        throw new Error('VITE_API_URL not defined');
-      }
-      const response = await fetch(`${API_URL}/public/legal/${slug}`);
-      
-      if (!response.ok) {
-        if (response.status === 404) {
-          setError('Page not found');
-        } else {
-          setError('Failed to load page');
-        }
-        return;
-      }
-      
-      const data = await response.json();
-      setPage(data);
+      // Use the shared API client. Reading import.meta.env here made every legal
+      // page fail with "Failed to load page" on any build where VITE_API_URL is
+      // not inlined, even though api.js already resolves the correct base URL.
+      const response = await api.get(`/public/legal/${slug}`);
+      setPage(response.data);
     } catch (err) {
-      setError('Failed to load page. Please try again.');
+      if (err.response?.status === 404) {
+        setError('Page not found');
+      } else if (err.response) {
+        setError('Failed to load page');
+      } else {
+        setError('Failed to load page. Please try again.');
+      }
     } finally {
       setLoading(false);
     }
@@ -126,6 +117,16 @@ const LegalPage = () => {
       if (ADDRESS_HINT.test(marker)) return info.agencyAddress || '';
       return '';
     });
+
+    // The page header already renders the title. The seeded content opens with the
+    // same words as an <h1>/<h2>, which printed the title twice on every legal page.
+    content = content.replace(
+      /^\s*<h([12])[^>]*>([\s\S]*?)<\/h\1>/i,
+      (match, _level, heading) => (
+        heading.replace(/<[^>]+>/g, '').trim().toLowerCase()
+          === String(page?.title || '').trim().toLowerCase() ? '' : match
+      )
+    );
 
     for (let i = 0; i < 6; i += 1) {
       const next = content.replace(LEGAL_EMPTY_ELEMENT, '');
@@ -209,17 +210,9 @@ const LegalPage = () => {
           </div>
         )}
       </main>
-      
-      <footer style={styles.footer}>
-        <div style={styles.footerLinks}>
-          <span onClick={() => navigate('/legal/privacy-policy')} style={{ ...styles.footerLink, cursor: 'pointer' }}>Privacy Policy</span>
-          <span style={styles.footerSeparator}>•</span>
-          <span onClick={() => navigate('/legal/terms-of-service')} style={{ ...styles.footerLink, cursor: 'pointer' }}>Terms</span>
-          <span style={styles.footerSeparator}>•</span>
-          <span onClick={() => navigate('/legal/contact-us')} style={{ ...styles.footerLink, cursor: 'pointer' }}>Contact</span>
-        </div>
-        <p style={styles.footerCopyright}>© {new Date().getFullYear()} {agencyInfo?.agencyName || 'Go Viral Ads'}. All rights reserved.</p>
-      </footer>
+
+      {/* No footer here: the app shell renders the single shared SiteFooter for
+          /legal/* routes, so this page cannot drift out of sync with it. */}
     </div>
   );
 };
@@ -342,35 +335,6 @@ const styles = {
     fontSize: typography.fontSize.base,
     fontWeight: typography.fontWeight.semibold,
     cursor: 'pointer',
-    fontFamily: typography.fontFamily.sans,
-  },
-  footer: {
-    padding: spacing[6],
-    paddingBottom: `calc(${spacing[6]} + env(safe-area-inset-bottom))`,
-    textAlign: 'center',
-    background: colors.background.secondary,
-    borderTop: `1px solid ${colors.border.primary}`,
-  },
-  footerLinks: {
-    display: 'flex',
-    justifyContent: 'center',
-    alignItems: 'center',
-    gap: spacing[3],
-    marginBottom: spacing[3],
-  },
-  footerLink: {
-    color: colors.text.secondary,
-    textDecoration: 'none',
-    fontSize: typography.fontSize.sm,
-    fontFamily: typography.fontFamily.sans,
-  },
-  footerSeparator: {
-    color: colors.text.tertiary,
-  },
-  footerCopyright: {
-    margin: 0,
-    color: colors.text.tertiary,
-    fontSize: typography.fontSize.xs,
     fontFamily: typography.fontFamily.sans,
   },
 };

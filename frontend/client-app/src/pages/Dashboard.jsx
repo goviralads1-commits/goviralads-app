@@ -380,8 +380,10 @@ const Dashboard = () => {
         <div style={{ background: 'linear-gradient(135deg, #1e1b4b 0%, #312e81 50%, #4338ca 100%)', borderRadius: '20px', padding: '20px', marginTop: '20px', marginBottom: '24px', position: 'relative', overflow: 'hidden', boxShadow: '0 8px 24px rgba(49,46,129,0.18)' }}>
           <div style={{ position: 'absolute', top: '-40px', right: '-40px', width: '160px', height: '160px', borderRadius: '50%', background: 'rgba(99,102,241,0.2)' }} />
           <div style={{ position: 'absolute', bottom: '-20px', left: '-20px', width: '100px', height: '100px', borderRadius: '50%', background: 'rgba(139,92,246,0.15)' }} />
-          <p style={{ fontSize: '12.5px', color: 'rgba(255,255,255,0.7)', margin: '0 0 2px 0', position: 'relative', zIndex: 1 }}>Welcome back,</p>
-          <h1 style={{ fontSize: '20px', fontWeight: '800', color: '#fff', margin: 0, letterSpacing: '-0.3px', position: 'relative', zIndex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{getDisplayName()} 👋</h1>
+          {/* Office is publicly viewable. A guest is neither "back" nor a named client,
+              so the same card greets them as a visitor instead of showing a placeholder name. */}
+          <p style={{ fontSize: '12.5px', color: 'rgba(255,255,255,0.7)', margin: '0 0 2px 0', position: 'relative', zIndex: 1 }}>{isAuthenticated() ? 'Welcome back,' : 'Welcome to Go Viral Ads'}</p>
+          <h1 style={{ fontSize: '20px', fontWeight: '800', color: '#fff', margin: 0, letterSpacing: '-0.3px', position: 'relative', zIndex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{isAuthenticated() ? `${getDisplayName()} 👋` : 'Explore our campaigns'}</h1>
         </div>
 
         {/* OLD STATS STRIP REMOVED (presentation only): its Total/Active/Done/Pending numbers are
@@ -414,7 +416,12 @@ const Dashboard = () => {
             <div style={{ minWidth: 0 }}>
               <p style={{ fontSize: '10.5px', color: '#64748b', margin: 0, fontWeight: '600', textTransform: 'uppercase', letterSpacing: '0.4px' }}>Available Credits</p>
               {walletError ? (
-                <p style={{ fontSize: '13px', fontWeight: '600', color: '#b91c1c', margin: 0 }}>Couldn't load your credits</p>
+                isAuthenticated() ? (
+                  <p style={{ fontSize: '13px', fontWeight: '600', color: '#b91c1c', margin: 0 }}>Couldn't load your credits</p>
+                ) : (
+                  // A guest has no wallet to load — that is not an error, so it must not read as one.
+                  <p style={{ fontSize: '13px', fontWeight: '600', color: '#475569', margin: 0 }}>Sign in to view</p>
+                )
               ) : (
                 <p style={{ fontSize: '18px', fontWeight: '800', color: '#0f172a', margin: 0, letterSpacing: '-0.3px', lineHeight: 1.2 }}>
                   {/* Authoritative computed pools; the legacy balance mirror is never shown. */}
@@ -430,14 +437,14 @@ const Dashboard = () => {
                   {walletData.subscriptionExpiresAt && ` · valid until ${new Date(walletData.subscriptionExpiresAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}`}
                 </p>
               )}
-              {walletError && (
-                <p style={{ fontSize: '11px', color: '#94a3b8', margin: '1px 0 0 0' }}>{isAuthenticated() ? 'Check your connection and try again.' : 'Sign in to see your balance.'}</p>
+              {walletError && isAuthenticated() && (
+                <p style={{ fontSize: '11px', color: '#94a3b8', margin: '1px 0 0 0' }}>Check your connection and try again.</p>
               )}
             </div>
           </div>
           {walletError ? (
             <button onClick={retryWallet} style={{ padding: '7px 12px', background: '#eef2ff', border: '1px solid #e0e7ff', borderRadius: '9px', color: '#3730a3', fontSize: '11.5px', fontWeight: '700', cursor: 'pointer', whiteSpace: 'nowrap', flexShrink: 0 }}>
-              {isAuthenticated() ? '↻ Retry' : 'Open Wallet'}
+              {isAuthenticated() ? '↻ Retry' : 'Sign in'}
             </button>
           ) : (
             <button onClick={() => navigate('/wallet')} style={{ padding: '7px 12px', background: '#eef2ff', border: '1px solid #e0e7ff', borderRadius: '9px', color: '#3730a3', fontSize: '11.5px', fontWeight: '700', cursor: 'pointer', whiteSpace: 'nowrap', flexShrink: 0 }}>
@@ -668,8 +675,9 @@ const Dashboard = () => {
         </div>
         )}
 
-        {/* FEATURED PLANS */}
-        {featuredSection.isEnabled && (
+        {/* FEATURED PLANS — hidden when there is nothing to show, so a guest never
+            lands on an empty section header. */}
+        {featuredSection.isEnabled && featuredPlans.length > 0 && (
         <div style={{ marginBottom: '24px' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '12px' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
@@ -758,8 +766,10 @@ const Dashboard = () => {
 
         {/* RECENTLY COMPLETED moved above Featured Plans (position 12 in the approved sequence). */}
 
-        {/* UPDATES SECTION */}
-        {updatesSection.isEnabled && (
+        {/* UPDATES SECTION — client-scoped notices. A guest has no notices, so the
+            section is hidden rather than showing "no updates" for content they can
+            never receive. */}
+        {updatesSection.isEnabled && isAuthenticated() && (
         <div style={{ marginBottom: '24px' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '12px' }}>
             <div style={{ width: '28px', height: '28px', borderRadius: '8px', background: 'linear-gradient(135deg, #3b82f6, #2563eb)', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
@@ -810,7 +820,7 @@ const Dashboard = () => {
         )}
 
         {/* REQUIREMENTS SECTION */}
-        {requirementsSection.isEnabled && (
+        {requirementsSection.isEnabled && isAuthenticated() && (
         <div style={{ marginBottom: '24px' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '12px' }}>
             <div style={{ width: '28px', height: '28px', borderRadius: '8px', background: 'linear-gradient(135deg, #f59e0b, #ea580c)', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
@@ -863,7 +873,7 @@ const Dashboard = () => {
         )}
 
         {/* PROMOTIONS SECTION */}
-        {promotionsSection.isEnabled && (
+        {promotionsSection.isEnabled && isAuthenticated() && (
         <div style={{ marginBottom: '24px' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '12px' }}>
             <div style={{ width: '28px', height: '28px', borderRadius: '8px', background: 'linear-gradient(135deg, #ec4899, #db2777)', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>

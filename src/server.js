@@ -441,7 +441,7 @@ const { Task } = require('./models/Task');
 const User = require('./models/User');
 const LegalPage = require('./models/LegalPage');
 const Settings = require('./models/Settings');
-const { renderLegalPageHtml, normalizeLegalContent } = require('./services/legalContentService');
+const { renderLegalPageHtml, normalizeLegalContent, normalizeLegalText } = require('./services/legalContentService');
 const UserSubscription = require('./models/UserSubscription');
 const Notification = require('./models/Notification');
 const { Category } = require('./models/Category');
@@ -627,7 +627,9 @@ app.get('/public/legal/:slug', async (req, res) => {
       // leave the server through the public JSON API either.
       content: normalizeLegalContent(page.content),
       lastUpdated: page.lastUpdated,
-      metaDescription: page.metaDescription,
+      // metaDescription is a public field too: the legacy brand substitution must
+      // apply here, not only to the rendered body.
+      metaDescription: normalizeLegalText(page.metaDescription),
     });
   } catch (err) {
     res.status(500).json({ error: 'Failed to fetch page' });
