@@ -293,6 +293,36 @@ test('rendered document contains the policy body and last-updated date', () => {
   assert.match(html, /support@goviralads\.com/);
 });
 
+test('a stale stored last-updated line is replaced by the system date', () => {
+  const html = renderLegalPageHtml(
+    {
+      slug: 'terms-of-service',
+      title: 'Terms of Service',
+      content: '<h2>Terms of Service</h2><p>Last updated: 2/19/2026</p><h3>1. Acceptance</h3><p>Body.</p>',
+      lastUpdated: new Date('2026-12-12T13:39:09.791Z'),
+    },
+    {}
+  );
+  assert.equal((html.match(/Last updated:/gi) || []).length, 1);
+  assert.match(html, /Last updated: 2026-12-12/);
+  assert.doesNotMatch(html, /2\/19\/2026/);
+  assert.match(html, /1\. Acceptance/);
+});
+
+test('a stored last-updated line that matches the system date is left untouched', () => {
+  const html = renderLegalPageHtml(
+    {
+      slug: 'privacy-policy',
+      title: 'Privacy Policy',
+      content: '<h2>Privacy Policy</h2><p>Last updated: 2/19/2026</p><h3>1. Information We Collect</h3><p>Body.</p>',
+      lastUpdated: new Date(2026, 1, 19, 12, 0, 0),
+    },
+    {}
+  );
+  assert.match(html, /Last updated: 2\/19\/2026/);
+  assert.match(html, /1\. Information We Collect/);
+});
+
 test('rendered document links the sibling legal pages and the deletion page', () => {
   const html = renderLegalPageHtml(bySlug['privacy-policy'], {
     siblingPages: defaults.map((p) => ({ slug: p.slug, title: p.title })),

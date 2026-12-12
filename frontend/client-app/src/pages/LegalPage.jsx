@@ -16,6 +16,29 @@ const ADDRESS_HINT = /address|city|state|pin\s*code|postal|country|registered of
 const PHONE_HINT = /phone|mobile|call/i;
 const WHATSAPP_HINT = /whatsapp/i;
 
+// Seeded legal content carries its own "Last updated: <date>" line while the page
+// renders the system-managed date (LegalPage.lastUpdated, rewritten on publish).
+// When the stored line is stale the page showed two different dates, so drop it
+// only when it disagrees with the system date. Pages whose dates already agree
+// render exactly as before.
+const STORED_UPDATED_LINE = /<p\b[^>]*>\s*Last updated:\s*([^<]*?)\s*<\/p>/i;
+const STORED_UPDATED_WINDOW = 800;
+
+const withoutStaleContentDate = (content, systemDate) => {
+  if (!content || !systemDate) return content;
+  const match = content.slice(0, STORED_UPDATED_WINDOW).match(STORED_UPDATED_LINE);
+  if (!match) return content;
+  const stored = new Date(match[1]);
+  const system = new Date(systemDate);
+  if (Number.isNaN(stored.getTime()) || Number.isNaN(system.getTime())) return content;
+  const sameDay =
+    stored.getFullYear() === system.getFullYear() &&
+    stored.getMonth() === system.getMonth() &&
+    stored.getDate() === system.getDate();
+  if (sameDay) return content;
+  return content.replace(match[0], '');
+};
+
 const LegalPage = () => {
   const { slug } = useParams();
   const navigate = useNavigate();
@@ -127,6 +150,8 @@ const LegalPage = () => {
           === String(page?.title || '').trim().toLowerCase() ? '' : match
       )
     );
+
+    content = withoutStaleContentDate(content, page?.lastUpdated);
 
     for (let i = 0; i < 6; i += 1) {
       const next = content.replace(LEGAL_EMPTY_ELEMENT, '');

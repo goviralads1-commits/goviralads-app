@@ -82,6 +82,30 @@ function sanitize(html) {
     .replace(JS_URL, '$1="#"');
 }
 
+// Seeded/generated legal content carries its own "Last updated: <date>" line while
+// renderLegalPageHtml() prints the system-managed date above the body. When the
+// stored line is stale (for example after an Admin publish that only rewrote
+// lastUpdated) the page showed two different dates. Drop the stored line only when
+// it disagrees with the system date, so pages whose dates already agree render
+// exactly as before.
+const STORED_UPDATED_LINE = /<p\b[^>]*>\s*Last updated:\s*([^<]*?)\s*<\/p>/i;
+const STORED_UPDATED_WINDOW = 800;
+
+function stripStaleUpdatedLine(html, systemDate) {
+  if (!html || !systemDate) return html;
+  const match = html.slice(0, STORED_UPDATED_WINDOW).match(STORED_UPDATED_LINE);
+  if (!match) return html;
+  const stored = new Date(match[1]);
+  const system = new Date(systemDate);
+  if (Number.isNaN(stored.getTime()) || Number.isNaN(system.getTime())) return html;
+  const sameDay =
+    stored.getFullYear() === system.getFullYear() &&
+    stored.getMonth() === system.getMonth() &&
+    stored.getDate() === system.getDate();
+  if (sameDay) return html;
+  return html.replace(match[0], '');
+}
+
 /**
  * Clean legal page HTML for public display.
  *
@@ -245,7 +269,10 @@ function renderLegalPageHtml(page, options = {}) {
   const description = escapeHtml(
     normalizeLegalText(page.metaDescription, agencyInfo) || `${page.title || 'Legal'} for ${agencyName}`
   );
-  const body = normalizeLegalContent(page.content, agencyInfo);
+  const body = stripStaleUpdatedLine(
+    normalizeLegalContent(page.content, agencyInfo),
+    page.lastUpdated
+  );
   const canonical = `https://${SITE}/legal/${escapeHtml(page.slug || '')}`;
 
   const updatedLabel = page.lastUpdated
