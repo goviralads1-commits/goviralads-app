@@ -3,6 +3,7 @@ import { useParams, useNavigate } from 'react-router-dom';
 import Header from '../components/Header';
 import api from '../services/api';
 import PublicationPanel from '../components/PublicationPanel';
+import PlanBookingPanel from '../components/PlanBookingPanel';
 import ReactQuill from 'react-quill';
 import 'react-quill/dist/quill.snow.css';
 import MediaFrame, { planMediaFit, PLAN_MEDIA_HINT, PLAN_MEDIA_BACKGROUND } from '../components/MediaFrame';
@@ -571,6 +572,10 @@ const PlanDetail = () => {
             </button>
           </div>
         </div>
+
+        {/* Daily order capacity + manual open/closed control. Live operational
+            state: saved separately from the public-content draft below. */}
+        <PlanBookingPanel planId={planId} />
 
         {/* Form */}
         <div style={{ backgroundColor: '#fff', borderRadius: '24px', padding: '32px', boxShadow: '0 4px 20px rgba(0,0,0,0.08)' }}>

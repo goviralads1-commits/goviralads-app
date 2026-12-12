@@ -41,6 +41,8 @@ const { requirePermission, checkPermission, ALL_PERMISSIONS } = require('../midd
 const { stripHtmlTags } = require('../utils/validators');
 const DeviceToken = require('../models/DeviceToken');
 const pushNotificationService = require('../services/pushNotificationService');
+// Daily Task capacity / booking control (see utils/planBooking.js).
+const planBookingService = require('../services/planBookingService');
 const { computeCreditDelta } = require('../utils/transactionHelpers');
 const Notification = require('../models/Notification');
 const { ClientEmployeeAssignment } = require('../models/ClientEmployeeAssignment');
@@ -4572,6 +4574,16 @@ router.post('/orders/:orderId/approve', async (req, res) => {
   const _caller = await User.findById(req.user.id).populate('customRole');
   if (!_caller || _caller.customRole) return res.status(403).json({ error: 'Forbidden' });
 
+  // BOOKING CAPACITY PREPARATION: create today's per-plan counters before the
+  // transaction starts (creating a document inside it would make a concurrent
+  // first approval abort). Failures are logged; the transactional check then
+  // refuses to approve instead of approving on a missing counter.
+  try {
+    await planBookingService.prepareDayCountersForOrder(req.params.orderId);
+  } catch (prepErr) {
+    console.error('[ADMIN/ORDERS] Booking capacity preparation failed:', prepErr.message);
+  }
+
   const session = await mongoose.startSession();
   session.startTransaction();
   
@@ -4589,6 +4601,22 @@ router.post('/orders/:orderId/approve', async (req, res) => {
     if (order.orderStatus !== ORDER_STATUS.PENDING_APPROVAL) {
       await session.abortTransaction();
       return res.status(400).json({ error: `Cannot approve order with status: ${order.orderStatus}` });
+    }
+
+    // DAILY CAPACITY (Tasks): verify and consume this approval's Tasks inside
+    // this same transaction. reserveApprovalCapacity reads and writes with
+    // `session`, so the counter increment, the Tasks created below and this
+    // Order's status change either all commit or all roll back. If any plan in
+    // the order cannot take its whole share, nothing is consumed and nothing
+    // is created — there is never a partial approval.
+    const capacity = await planBookingService.reserveApprovalCapacity(order, session);
+    if (!capacity.ok) {
+      await session.abortTransaction();
+      return res.status(409).json({
+        error: capacity.reason,
+        code: 'BOOKING_CAPACITY_REACHED',
+        capacity: capacity.blocked || null,
+      });
     }
     
     // Create tasks for each item in the order
@@ -4812,6 +4840,16 @@ router.post('/orders/:orderId/approve', async (req, res) => {
   } catch (err) {
     await session.abortTransaction();
     console.error('[ADMIN/ORDERS] Approve error:', err);
+
+    // A concurrent approval modified the same plan counter: MongoDB aborted one
+    // of the two transactions. Nothing was approved or created, and the daily
+    // capacity was not exceeded.
+    if (err && (err.code === 112 || (Array.isArray(err.errorLabels) && err.errorLabels.includes('TransientTransactionError')))) {
+      return res.status(409).json({
+        error: 'Another approval changed this plan\'s daily capacity at the same moment. Nothing was approved. Please retry the approval.',
+        code: 'BOOKING_CAPACITY_CONFLICT',
+      });
+    }
     return res.status(500).json({ error: 'Failed to approve order' });
   } finally {
     session.endSession();

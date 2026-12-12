@@ -954,8 +954,31 @@ const Plans = () => {
                         );
                       })()}
 
-                      {/* Quantity Control or Add Button */}
-                      {isInCart(plan.id || plan._id) && getCartItemQuantity(plan.id || plan._id) > 0 ? (
+                      {/* Booking closed (daily capacity reached or Admin closed it):
+                          the card shows ONLY the Admin-configured status text —
+                          never the capacity, the order count or remaining slots. */}
+                      {plan.booking?.available === false ? (
+                        <div
+                          className="plan-booking-closed"
+                          role="status"
+                          aria-live="polite"
+                          style={{
+                            width: '100%', padding: '10px 8px', backgroundColor: '#f1f5f9',
+                            color: '#475569', fontSize: '12px', fontWeight: '600',
+                            borderRadius: '10px', border: '1px solid #e2e8f0',
+                            display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px',
+                            textAlign: 'center', lineHeight: 1.25
+                          }}
+                        >
+                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true" style={{ flexShrink: 0 }}>
+                            <circle cx="12" cy="12" r="9" />
+                            <path d="M12 7v5l3 2" strokeLinecap="round" strokeLinejoin="round" />
+                          </svg>
+                          <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                            {plan.booking.statusText || 'Slots Booked'}
+                          </span>
+                        </div>
+                      ) : isInCart(plan.id || plan._id) && getCartItemQuantity(plan.id || plan._id) > 0 ? (
                         <div className="plan-qty">
                           <button
                             onClick={(e) => { e.stopPropagation(); handleQuantityChange(plan.id || plan._id, getCartItemQuantity(plan.id || plan._id) - 1); }}

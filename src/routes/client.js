@@ -35,6 +35,8 @@ const CommissionLog = require('../models/CommissionLog');
 const { Employee } = require('../models/Employee');
 const { ClientEmployeeAssignment } = require('../models/ClientEmployeeAssignment');
 const pushNotificationService = require('../services/pushNotificationService');
+// Daily Task capacity / booking control (see services/planBookingService.js)
+const planBookingService = require('../services/planBookingService');
 const EarningsLedger = require('../models/EarningsLedger');
 const EarningsConfig = require('../models/EarningsConfig');
 const EarningsRedeemRequest = require('../models/EarningsRedeemRequest');
@@ -2796,7 +2798,12 @@ router.get('/plans', async (req, res) => {
     }
     
     console.log('Plans found:', filteredPlans.length);
-    
+
+    // Booking availability for this client. Only { available, statusText } is
+    // returned: the daily limit, today's count and the remaining slots are
+    // internal and must never reach a customer.
+    const bookingByPlan = await planBookingService.buildCustomerBookingMap(filteredPlans);
+
     return res.status(200).json({
       plans: filteredPlans.map((p) => ({
         id: p._id.toString(),
@@ -2829,6 +2836,7 @@ router.get('/plans', async (req, res) => {
         requireCustomInput: p.requireCustomInput || false,
         customInputLabel: p.customInputLabel || '',
         customInputPlaceholder: p.customInputPlaceholder || '',
+        booking: bookingByPlan.get(p._id.toString()) || { available: true, statusText: null },
       })),
     });
   } catch (err) {
@@ -2973,6 +2981,7 @@ router.get('/plans/:planId', async (req, res) => {
         requireCustomInput: plan.requireCustomInput || false,
         customInputLabel: plan.customInputLabel || '',
         customInputPlaceholder: plan.customInputPlaceholder || '',
+        booking: await planBookingService.getCustomerBooking(plan),
       },
     });
   } catch (err) {
@@ -5524,6 +5533,19 @@ router.post('/cart/payment-intent', async (req, res) => {
       return res.status(400).json({ error: 'This cart is not available for UPI payment' });
     }
 
+    // BOOKING CONTROL: never issue a payment window for a cart whose plans are
+    // closed (daily approved-Task capacity reached or manually closed). This is
+    // a read-only pre-check: no capacity is held here. A plan's Tasks are counted
+    // only when Admin approves the order. No UPI window, reference or admin alert
+    // is created for a purchase that cannot be accepted.
+    const bookingBlock = await planBookingService.assertBookingOpen(draft.orderItems);
+    if (bookingBlock) {
+      return res.status(409).json({
+        error: bookingBlock.statusText,
+        code: 'BOOKING_CLOSED',
+      });
+    }
+
     const now = new Date();
     const planLabel = draft.orderItems.length === 1
       ? draft.orderItems[0].planTitle
@@ -5806,6 +5828,14 @@ router.post('/purchase-cart', async (req, res) => {
       walletCredits: availableWalletCredits,
       subscriptionCredits: availableSubCredits
     });
+
+    // BOOKING CONTROL: a plan that is closed right now (approved-Task capacity
+    // reached or manually closed) cannot be ordered. This check is read-only:
+    // checkout never holds capacity, only an admin approval consumes it.
+    const bookingBlock = await planBookingService.assertBookingOpenForPlans(plans, new Date());
+    if (bookingBlock) {
+      return res.status(409).json({ error: bookingBlock.statusText, code: 'BOOKING_CLOSED' });
+    }
 
     // ============================================================
     // START ATOMIC TRANSACTION

@@ -299,6 +299,11 @@ const PlanDetail = () => {
   const activeSampleIndex = sampleMedia[sampleIdx] ? sampleIdx : 0;
   const activeSample = sampleMedia[activeSampleIndex] || null;
   const alreadyInCart = addedToCart || isInCart(plan._id || plan.id || planId);
+  // Booking control: when closed (daily capacity reached or Admin closed it)
+  // the customer sees ONLY the configured status text. No capacity number,
+  // order count or remaining-slot figure is ever rendered.
+  const bookingClosed = plan.booking?.available === false;
+  const bookingStatusText = bookingClosed ? (plan.booking.statusText || 'Slots Booked') : null;
 
   return (
     // Bottom spacing must clear BOTH fixed layers — the 64px bottom nav plus the
@@ -842,18 +847,28 @@ const PlanDetail = () => {
             Chat Now
           </button>
 
-          <button
-            type="button"
-            className="plan-bar-btn plan-bar-book"
-            onClick={alreadyInCart ? () => navigate('/cart') : handleAddToCart}
-          >
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" aria-hidden="true">
-              <circle cx="9" cy="21" r="1" />
-              <circle cx="20" cy="21" r="1" />
-              <path d="M1 1h4l2.68 13.39a2 2 0 002 1.61h9.72a2 2 0 002-1.61L23 6H6" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
-            Book Now
-          </button>
+          {bookingClosed ? (
+            <div className="plan-bar-btn plan-bar-closed" role="status" aria-live="polite">
+              <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                <circle cx="12" cy="12" r="9" />
+                <path d="M12 7v5l3 2" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+              <span className="plan-bar-closed-text">{bookingStatusText}</span>
+            </div>
+          ) : (
+            <button
+              type="button"
+              className="plan-bar-btn plan-bar-book"
+              onClick={alreadyInCart ? () => navigate('/cart') : handleAddToCart}
+            >
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" aria-hidden="true">
+                <circle cx="9" cy="21" r="1" />
+                <circle cx="20" cy="21" r="1" />
+                <path d="M1 1h4l2.68 13.39a2 2 0 002 1.61h9.72a2 2 0 002-1.61L23 6H6" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+              Book Now
+            </button>
+          )}
         </div>
       </div>
 
@@ -986,6 +1001,15 @@ const PlanDetail = () => {
           flex: 1; min-width: 0; border: none; color: #fff;
           background: linear-gradient(135deg, #22c55e, #16a34a);
           box-shadow: 0 6px 18px rgba(22,163,74,0.3);
+        }
+        /* Booking closed: same footprint as Book Now, no action available. */
+        .plan-bar-closed {
+          flex: 1; min-width: 0;
+          background: #f1f5f9; color: #475569; border: 1px solid #e2e8f0;
+          cursor: not-allowed; text-align: center;
+        }
+        .plan-bar-closed-text {
+          min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
         }
 
         @media (max-width: 640px) {

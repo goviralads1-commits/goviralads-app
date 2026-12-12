@@ -430,6 +430,8 @@ const adminEmployeeRoutes = require('./routes/adminEmployees');
 const adminClientDataRoutes = require('./routes/adminClientData');
 const adminAnalyticsRoutes = require('./routes/adminAnalytics');
 const adminNotificationStatusRoutes = require('./routes/adminNotificationStatus');
+const adminBookingRoutes = require('./routes/adminBooking');
+const planBookingService = require('./services/planBookingService');
 
 // Import task service for automatic progress updates
 const { updateTaskProgressAutomatically, calculateProgressFromTimeline } = require('./services/taskService');
@@ -503,6 +505,10 @@ app.use('/auth', authRoutes);
 app.use('/client', clientRoutes);
 // Client-scoped Business Analytics (read-only) — mounted before the generic /admin router
 app.use('/admin/analytics', adminAnalyticsRoutes);
+// Plan booking control (daily order capacity + manual open/closed) — mounted
+// before the generic /admin router so its operational routes stay isolated
+// from plan content editing and publication drafts.
+app.use('/admin/plan-booking', adminBookingRoutes);
 app.use('/admin', adminRoutes);
 app.use('/admin/subscriptions', adminSubscriptionRoutes);
 app.use('/admin/employees', adminEmployeeRoutes);
@@ -763,6 +769,11 @@ app.get('/public/plans', async (req, res) => {
       );
     }
 
+    // Booking availability for unauthenticated visitors. Only { available,
+    // statusText } is returned: never the daily limit, the used count or the
+    // remaining slots.
+    const bookingByPlan = await planBookingService.buildCustomerBookingMap(filteredPlans);
+
     return res.status(200).json({
       plans: filteredPlans.map((p) => ({
         id: p._id.toString(),
@@ -788,6 +799,7 @@ app.get('/public/plans', async (req, res) => {
         requireCustomInput: p.requireCustomInput || false,
         customInputLabel: p.customInputLabel || '',
         customInputPlaceholder: p.customInputPlaceholder || '',
+        booking: bookingByPlan.get(p._id.toString()) || { available: true, statusText: null },
       })),
     });
   } catch (err) {
@@ -856,6 +868,7 @@ app.get('/public/plans/:planId', async (req, res) => {
         requireCustomInput: plan.requireCustomInput || false,
         customInputLabel: plan.customInputLabel || '',
         customInputPlaceholder: plan.customInputPlaceholder || '',
+        booking: await planBookingService.getCustomerBooking(plan),
       },
     });
   } catch (err) {

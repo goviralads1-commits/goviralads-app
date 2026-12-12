@@ -136,4 +136,6 @@ module.exports = {
   BUSINESS_TZ_OFFSET_MIN,
   DEFAULT_WORKING_WEEK,
   calcWorkingDayDeadline,
+  // Shared so every calendar-day rule in the app uses the same business timezone.
+  toBusinessDayParts,
 };

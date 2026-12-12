@@ -304,6 +304,44 @@ const taskSchema = new mongoose.Schema(
       type: Boolean,
       default: true,
     },
+    // PLAN BOOKING CONTROL (additive; every default preserves existing plans).
+    // Capacity counts TASKS: approving an order for N videos creates N Tasks and
+    // therefore consumes N of that plan's day, shared by every client. Only
+    // dailyBookingLimit + bookingControlEnabled close a plan automatically; the
+    // customer only ever receives the status text.
+    bookingControlEnabled: {
+      type: Boolean,
+      default: false,
+    },
+    dailyBookingLimit: {
+      type: Number,
+      min: 1,
+      default: null,
+    },
+    bookingClosedMode: {
+      type: String,
+      enum: ['NONE', 'SLOTS_BOOKED', 'ALL_SLOTS_BOOKED'],
+      default: 'NONE',
+    },
+    bookingReopenAt: {
+      type: Date,
+      default: null,
+    },
+    bookingClosedAt: {
+      type: Date,
+      default: null,
+    },
+    bookingClosedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+    },
+    bookingStatusText: {
+      type: String,
+      trim: true,
+      maxlength: 60,
+      default: 'Slots Booked',
+    },
     visibility: {
       type: String,
       enum: ['PUBLIC', 'SELECTED', 'HIDDEN'],
