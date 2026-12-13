@@ -37,6 +37,7 @@ const Notification = require('../models/Notification');
 const { buildTimelineJourneyMap, findTimelineEventTaskIds, findTimelineTasks } = require('../utils/workflowTimeline');
 const { buildReportModel } = require('../services/workflowReportService');
 const { generateWorkflowReportPDF } = require('../services/workflowReportPdf');
+const { resolveAssignedClientIds } = require('../services/staffClientScope');
 
 router.use(authenticateJWT);
 router.use(requireAdmin);
@@ -103,11 +104,12 @@ async function resolveAuthorizedClient(req, options = {}) {
     if (!caller) return { status: 404, error: 'Client not found' };
     // Both assignment relationships are legitimate: the modern percentage split
     // in assignedUsers[].userId and the legacy single assignedTo reference.
-    const assignmentFilter = options.assignmentUnion
-      ? { $or: [{ assignedTo: caller._id }, { 'assignedUsers.userId': caller._id }] }
-      : { assignedTo: caller._id };
-    const visibleClientIds = await Task.distinct('clientId', assignmentFilter);
-    const allowed = new Set(visibleClientIds.filter(Boolean).map(String));
+    // The resolver keeps them distinct per caller and unions the assignment
+    // preserved before a Task purge, so this gate never widens or empties.
+    const visibleClientIds = await resolveAssignedClientIds(caller._id, {
+      includeSplit: options.assignmentUnion === true,
+    });
+    const allowed = new Set(visibleClientIds);
     if (ids.some(id => !allowed.has(id))) return { status: 404, error: 'Client not found' };
   }
 
@@ -445,7 +447,7 @@ router.get('/timeline', async (req, res) => {
     const isMainAdmin = caller && caller.role === 'ADMIN' && !caller.customRole;
     let clientScope = {};
     if (!isMainAdmin) {
-      const visibleIds = (await Task.distinct('clientId', { assignedTo: caller._id })).filter(Boolean);
+      const visibleIds = await resolveAssignedClientIds(caller._id);
       if (visibleIds.length === 0) {
         return res.json({ scope: { allClients: true }, range: { startDate: startDate || null, endDate: endDate || null }, orders: [], tasks: [] });
       }

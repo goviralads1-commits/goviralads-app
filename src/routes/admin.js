@@ -43,6 +43,7 @@ const DeviceToken = require('../models/DeviceToken');
 const pushNotificationService = require('../services/pushNotificationService');
 // Daily Task capacity / booking control (see utils/planBooking.js).
 const planBookingService = require('../services/planBookingService');
+const { resolveAssignedClientIds } = require('../services/staffClientScope');
 const { computeCreditDelta } = require('../utils/transactionHelpers');
 const Notification = require('../models/Notification');
 const { ClientEmployeeAssignment } = require('../models/ClientEmployeeAssignment');
@@ -117,8 +118,8 @@ router.get('/wallets', async (req, res) => {
     
     let filter = {};
     if (!isMainAdmin) {
-      // Manager: Only see wallets of clients assigned to them via tasks
-      const assignedClientIds = await Task.distinct('clientId', { assignedTo: adminUser._id });
+      // Manager: only clients assigned to them (Tasks plus preserved assignments)
+      const assignedClientIds = await resolveAssignedClientIds(adminUser._id);
       filter.clientId = { $in: assignedClientIds };
     }
     
@@ -162,13 +163,9 @@ router.get('/wallets/:clientId', async (req, res) => {
     const isMainAdmin = adminUser && adminUser.role === 'ADMIN' && !adminUser.customRole;
     
     if (!isMainAdmin) {
-      // Manager: Check if assigned to any task of this client
-      const assignedTask = await Task.findOne({ 
-        clientId: clientId, 
-        assignedTo: adminUser._id 
-      }).exec();
-      
-      if (!assignedTask) {
+      // Manager: only clients assigned to them (Tasks plus preserved assignments)
+      const assignedClientIds = await resolveAssignedClientIds(adminUser._id);
+      if (!assignedClientIds.includes(String(clientId))) {
         return res.status(403).json({ error: 'Access denied: You are not assigned to this client' });
       }
     }
@@ -385,8 +382,8 @@ router.get('/recharge-requests', async (req, res) => {
     const isMainAdmin = adminUser && adminUser.role === 'ADMIN' && !adminUser.customRole;
     
     if (!isMainAdmin) {
-      // Manager: Only see requests from clients assigned to them
-      const assignedClientIds = await Task.distinct('clientId', { assignedTo: adminUser._id });
+      // Manager: only clients assigned to them (Tasks plus preserved assignments)
+      const assignedClientIds = await resolveAssignedClientIds(adminUser._id);
       filter.clientId = { $in: assignedClientIds };
     }
 
@@ -689,8 +686,8 @@ router.get('/subscription-requests', async (req, res) => {
     const isMainAdmin = adminUser && adminUser.role === 'ADMIN' && !adminUser.customRole;
     
     if (!isMainAdmin) {
-      // Manager: Only see requests from clients assigned to them
-      const assignedClientIds = await Task.distinct('clientId', { assignedTo: adminUser._id });
+      // Manager: only clients assigned to them (Tasks plus preserved assignments)
+      const assignedClientIds = await resolveAssignedClientIds(adminUser._id);
       filter.clientId = { $in: assignedClientIds };
     }
 
@@ -5573,8 +5570,8 @@ router.get('/clients', async (req, res) => {
     let clientFilter = { role: ROLES.CLIENT, status: 'ACTIVE' };
     
     if (!isMainAdmin) {
-      // Manager: Only see clients assigned to them via tasks
-      const assignedClientIds = await Task.distinct('clientId', { assignedTo: adminUser._id });
+      // Manager: only clients assigned to them (Tasks plus preserved assignments)
+      const assignedClientIds = await resolveAssignedClientIds(adminUser._id);
       clientFilter._id = { $in: assignedClientIds };
     }
     

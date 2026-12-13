@@ -29,6 +29,7 @@ const MODEL_PATHS = {
   counter: path.join(ROOT, 'src', 'models', 'PlanBookingDay.js'),
   order: path.join(ROOT, 'src', 'models', 'Order.js'),
   task: path.join(ROOT, 'src', 'models', 'Task.js'),
+  masterService: path.join(ROOT, 'src', 'services', 'bookingMasterService.js'),
 };
 
 // ---------------------------------------------------------------------------
@@ -40,6 +41,9 @@ const state = {
   orders: [],
   calls: [],
   failUpdate: null,
+  // Global Bookings ON/OFF as seen by the service under test. ON by default so
+  // every capacity assertion below runs exactly as it did before the switch.
+  bookingMaster: { blocked: false, statusText: null, reopenAt: null },
 };
 
 function reset() {
@@ -48,6 +52,9 @@ function reset() {
   state.orders.length = 0;
   state.calls.length = 0;
   state.failUpdate = null;
+  state.bookingMaster.blocked = false;
+  state.bookingMaster.statusText = null;
+  state.bookingMaster.reopenAt = null;
 }
 
 function record(op, session, filter) {
@@ -290,6 +297,9 @@ Module._load = function load(request, parent, isMain) {
   if (resolved === MODEL_PATHS.counter) return PlanBookingDay;
   if (resolved === MODEL_PATHS.order) return { Order, ORDER_STATUS };
   if (resolved === MODEL_PATHS.task) return { Task };
+  if (resolved === MODEL_PATHS.masterService) {
+    return { getBookingMasterGate: async () => ({ ...state.bookingMaster }) };
+  }
   return originalLoad.call(this, request, parent, isMain);
 };
 
@@ -699,4 +709,68 @@ test('a counter from another day never counts against today', async () => {
 
   const { usedCountForDay } = require('../src/utils/planBooking');
   assert.equal(usedCountForDay(stale, DAY_TWO), 0);
+});
+
+// ---------------------------------------------------------------------------
+// 8. Global Bookings ON/OFF master switch
+// ---------------------------------------------------------------------------
+// The switch is an override IN FRONT of the per-plan capacity rules. The tests
+// above prove the capacity behaviour itself is unchanged while it is ON.
+test('master ON leaves the per-plan capacity rules in charge', async () => {
+  const plan = definePlan('plan-a', { limit: 4 });
+  await prepare('plan-a', DAY_TWO);
+
+  const block = await service.assertBookingOpenForPlans([plan], DAY_TWO);
+  assert.equal(block, null, 'daily capacity is still available');
+
+  assert.deepEqual(await service.getCustomerBooking(plan, DAY_TWO), { available: true, statusText: null });
+});
+
+test('master ON still blocks once the plan daily capacity is exhausted', async () => {
+  const plan = definePlan('plan-a', { limit: 2 });
+  await prepare('plan-a', DAY_TWO);
+  await approve(orderDoc('order-1', [line('plan-a', 2)]), DAY_TWO);
+
+  const block = await service.assertBookingOpenForPlans([plan], DAY_TWO);
+  assert.equal(block.closedBy, 'DAILY_CAPACITY');
+
+  assert.deepEqual(await service.getCustomerBooking(plan, DAY_TWO), {
+    available: false,
+    statusText: 'Slots Booked',
+  });
+});
+
+test('master OFF blocks booking even though daily capacity is available', async () => {
+  const plan = definePlan('plan-a', { limit: 4 });
+  await prepare('plan-a', DAY_TWO);
+  state.bookingMaster.blocked = true;
+  state.bookingMaster.statusText = 'Bookings Paused';
+
+  const block = await service.assertBookingOpenForPlans([plan], DAY_TWO);
+  assert.equal(block.closedBy, 'MASTER');
+  assert.equal(block.statusText, 'Bookings Paused');
+
+  assert.deepEqual(await service.getCustomerBooking(plan, DAY_TWO), {
+    available: false,
+    statusText: 'Bookings Paused',
+  });
+
+  const map = await service.buildCustomerBookingMap([plan], DAY_TWO);
+  assert.deepEqual(map.get('plan-a'), { available: false, statusText: 'Bookings Paused' });
+
+  // Nothing was consumed or released while the switch was OFF.
+  assert.equal(counterFor('plan-a', DAY_TWO).usedCount, 0);
+});
+
+test('turning the master switch back ON restores the existing capacity rules', async () => {
+  const plan = definePlan('plan-a', { limit: 4 });
+  await prepare('plan-a', DAY_TWO);
+
+  state.bookingMaster.blocked = true;
+  state.bookingMaster.statusText = 'Bookings Paused';
+  assert.equal((await service.getCustomerBooking(plan, DAY_TWO)).available, false);
+
+  state.bookingMaster.blocked = false;
+  state.bookingMaster.statusText = null;
+  assert.deepEqual(await service.getCustomerBooking(plan, DAY_TWO), { available: true, statusText: null });
 });

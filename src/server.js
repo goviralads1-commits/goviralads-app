@@ -431,6 +431,8 @@ const adminClientDataRoutes = require('./routes/adminClientData');
 const adminAnalyticsRoutes = require('./routes/adminAnalytics');
 const adminNotificationStatusRoutes = require('./routes/adminNotificationStatus');
 const adminBookingRoutes = require('./routes/adminBooking');
+const adminBookingMasterRoutes = require('./routes/adminBookingMaster');
+const adminMaintenanceRoutes = require('./routes/adminMaintenance');
 const planBookingService = require('./services/planBookingService');
 
 // Import task service for automatic progress updates
@@ -509,6 +511,12 @@ app.use('/admin/analytics', adminAnalyticsRoutes);
 // before the generic /admin router so its operational routes stay isolated
 // from plan content editing and publication drafts.
 app.use('/admin/plan-booking', adminBookingRoutes);
+// Global Bookings ON/OFF master switch — independent of the per-plan Daily Task
+// Limit. Mounted before the generic /admin router so toggling it never touches
+// plan content or publication drafts.
+app.use('/admin/booking-master', adminBookingMasterRoutes);
+// MAIN ADMIN ONLY one-off cleanups (backup-before-delete plan/task purges).
+app.use('/admin/maintenance', adminMaintenanceRoutes);
 app.use('/admin', adminRoutes);
 app.use('/admin/subscriptions', adminSubscriptionRoutes);
 app.use('/admin/employees', adminEmployeeRoutes);

@@ -251,6 +251,16 @@ function timelineHandler(mode, f, caller = { _id: 'admin', role: 'ADMIN' }) {
   return handler(mode.file, mode.route, { ...f,
     User: { ...f.User, findById: () => ({ populate: async () => caller }) },
     resolveAuthorizedClient: async () => ({ clientId: 'buyer' }),
+    // Thin stand-in for src/services/staffClientScope.js: only the option ->
+    // filter mapping, so the fixture Task.distinct still answers exactly as the
+    // database would. Guard clauses and the purge snapshot are covered by
+    // test/staffClientScope.test.js.
+    resolveAssignedClientIds: async (userId, options = {}) => {
+      const filter = options.includeSplit === true
+        ? { $or: [{ assignedTo: userId }, { 'assignedUsers.userId': userId }] }
+        : { assignedTo: userId };
+      return [...new Set((await f.Task.distinct('clientId', filter)).map(String))];
+    },
     buildDateFilters: () => ({}), buildTimelineTaskPayload,
   });
 }
@@ -475,8 +485,17 @@ test('multi-client resolver batches validation and rejects any unauthorized clie
     find(filter) { calls.push(filter); return { select() { return this; }, lean: async () => filter._id.$in.filter(id => id !== 'missing').map(_id => ({ _id })) }; },
     findById() { return { populate: async () => caller }; },
   };
+  const Task = { distinct: async (key, filter) => { assert.deepEqual(plain(filter), { assignedTo: 'staff' }); return ['one', 'two']; } };
   const resolve = vm.runInNewContext(body + '\nresolveAuthorizedClient;', {
-    User, Task: { distinct: async (key, filter) => { assert.deepEqual(plain(filter), { assignedTo: 'staff' }); return ['one', 'two']; } },
+    User, Task,
+    // Thin stand-in for src/services/staffClientScope.js: same mode -> filter
+    // mapping, so the literal Task.distinct assertion above stays meaningful.
+    resolveAssignedClientIds: async (userId, options = {}) => {
+      const filter = options.includeSplit === true
+        ? { $or: [{ assignedTo: userId }, { 'assignedUsers.userId': userId }] }
+        : { assignedTo: userId };
+      return [...new Set((await Task.distinct('clientId', filter)).map(String))];
+    },
     mongoose: { isValidObjectId: value => ['one', 'two', 'foreign', 'missing'].includes(value), Types: { ObjectId: class { constructor(value) { this.value = value; } toString() { return this.value; } } } },
   });
   const request = clientIds => ({ query: { clientIds }, user: { id: 'staff' } });

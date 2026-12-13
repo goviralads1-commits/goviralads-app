@@ -6,6 +6,7 @@ import ReactQuill from 'react-quill';
 import 'react-quill/dist/quill.snow.css';
 import DOMPurify from 'dompurify';
 import MediaUploader from '../components/MediaUploader';
+import BookingMasterCard from '../components/BookingMasterCard';
 
 // Plan content lists are edited as one item per line; blank lines are ignored.
 const parsePlanList = (value) => String(value || '')
@@ -518,6 +519,9 @@ const Plans = () => {
               Create Plan
             </button>
           </div>
+
+          {/* Global Bookings ON/OFF master switch (independent of any plan's Daily Task Limit) */}
+          <BookingMasterCard />
 
           {/* Search & Filters - Premium Style */}
           <div style={{ display: 'flex', gap: '12px', marginBottom: '24px', flexWrap: 'wrap', alignItems: 'center' }}>

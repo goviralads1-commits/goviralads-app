@@ -486,8 +486,12 @@ test('the report route reuses the existing authorization surface and never widen
   // Both assignment relationships authorize a staff caller for the report: the
   // legacy assignedTo reference and the assignedUsers[].userId percentage split.
   assert.match(source, /async function resolveAuthorizedClient\(req, options = \{\}\) \{/);
-  assert.match(source, /const assignmentFilter = options\.assignmentUnion\s*\r?\n\s*\? \{ \$or: \[\{ assignedTo: caller\._id \}, \{ 'assignedUsers\.userId': caller\._id \}\] \}\s*\r?\n\s*: \{ assignedTo: caller\._id \};/);
-  assert.match(source, /const visibleClientIds = await Task\.distinct\('clientId', assignmentFilter\);/);
+  // The assignment rule itself (assignedTo plus the assignedUsers[] split) now
+  // lives in one shared resolver, so a Task purge can no longer silently empty a
+  // custom-role Admin's client scope. The report opts into the split explicitly.
+  assert.match(source, /const \{ resolveAssignedClientIds \} = require\('\.\.\/services\/staffClientScope'\);/);
+  assert.match(source, /const visibleClientIds = await resolveAssignedClientIds\(caller\._id, \{\s*\r?\n\s*includeSplit: options\.assignmentUnion === true,\s*\r?\n\s*\}\);/);
+  assert.match(source, /const allowed = new Set\(visibleClientIds\);/);
   // The union is opt-in: every pre-existing endpoint still calls the resolver
   // with no options, so its behaviour is byte-identical.
   const optionFreeCalls = source.match(/resolveAuthorizedClient\(req\);/g) || [];
@@ -621,9 +625,20 @@ async function runReportRoute(caller, query) {
   };
   const Employee = { findOne: () => { calls.employee += 1; return chain(null); } };
 
+  // Thin stand-in for src/services/staffClientScope.js: it reproduces only the
+  // option -> filter mapping, so the literal query assertions stay exact. The
+  // real resolver's guard clauses and pre-purge snapshot are covered by
+  // test/staffClientScope.test.js.
+  const resolveAssignedClientIds = async (userId, options = {}) => {
+    const filter = options.includeSplit === true
+      ? { $or: [{ assignedTo: userId }, { 'assignedUsers.userId': userId }] }
+      : { assignedTo: userId };
+    return [...new Set((await Task.distinct('clientId', filter)).map(String))];
+  };
+
   let handler;
   const resolveAuthorizedClient = vm.runInNewContext(`${resolver}${route}\nresolveAuthorizedClient;`, {
-    User, Task, Order, Employee, Date,
+    User, Task, Order, Employee, Date, resolveAssignedClientIds,
     mongoose: {
       isValidObjectId: value => REPORT_CLIENT_IDS.includes(String(value)),
       Types: { ObjectId: class { constructor(value) { this.value = value; } toString() { return this.value; } toJSON() { return this.value; } } },

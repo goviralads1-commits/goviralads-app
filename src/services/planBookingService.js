@@ -42,6 +42,10 @@ const {
   toCustomerBooking,
 } = require('../utils/planBooking');
 
+// Global Bookings ON/OFF. Read-only here: this service never writes the master
+// switch, and the master switch never writes a limit or a daily counter.
+const bookingMasterService = require('./bookingMasterService');
+
 const BOOKING_FIELDS =
   'title bookingControlEnabled dailyBookingLimit bookingClosedMode bookingReopenAt bookingStatusText';
 
@@ -293,6 +297,13 @@ async function assertBookingOpenForPlans(plans, now = new Date()) {
   const list = (plans || []).filter(plan => plan && plan._id);
   if (list.length === 0) return null;
 
+  // MASTER SWITCH: when bookings are OFF nothing can be booked, whatever daily
+  // capacity remains. Existing per-plan rules are not consulted or changed.
+  const masterGate = await bookingMasterService.getBookingMasterGate(now);
+  if (masterGate.blocked) {
+    return { statusText: masterGate.statusText, planTitle: null, closedBy: 'MASTER' };
+  }
+
   const entries = list
     .map(plan => ({ plan, settings: normalizeBookingSettings(plan) }))
     .filter(entry => bookingApplies(entry.settings));
@@ -344,6 +355,11 @@ async function assertBookingOpen(items, now = new Date()) {
 
 // Customer-facing value for one plan. Never includes a number, and never writes.
 async function getCustomerBooking(plan, now = new Date()) {
+  const masterGate = await bookingMasterService.getBookingMasterGate(now);
+  if (masterGate.blocked) {
+    return { available: false, statusText: masterGate.statusText };
+  }
+
   const settings = normalizeBookingSettings(plan);
   if (!bookingApplies(settings)) {
     return { available: true, statusText: null };
@@ -365,6 +381,18 @@ async function getCustomerBooking(plan, now = new Date()) {
 async function buildCustomerBookingMap(plans, now = new Date()) {
   const map = new Map();
   if (!Array.isArray(plans) || plans.length === 0) return map;
+
+  // MASTER SWITCH: one read closes every plan on the page. The daily capacity
+  // counters are not loaded, read or modified on this path.
+  const masterGate = await bookingMasterService.getBookingMasterGate(now);
+  if (masterGate.blocked) {
+    plans.forEach((plan) => {
+      if (plan && plan._id) {
+        map.set(String(plan._id), { available: false, statusText: masterGate.statusText });
+      }
+    });
+    return map;
+  }
 
   const entries = plans.map(plan => ({
     plan,
@@ -435,6 +463,7 @@ async function getAdminBookingStatus(plan, now = new Date()) {
 
   const refreshed = normalizeBookingSettings(plan);
   const state = resolveBookingAvailability(refreshed, usedCount, now);
+  const masterGate = await bookingMasterService.getBookingMasterGate(now);
 
   return {
     planId: String(planId),
@@ -444,10 +473,14 @@ async function getAdminBookingStatus(plan, now = new Date()) {
     bookingClosedMode: refreshed.closedMode,
     bookingReopenAt: refreshed.reopenAt,
     bookingStatusText: refreshed.statusText,
-    available: state.available,
-    closedBy: state.closedBy,
+    available: state.available && !masterGate.blocked,
+    closedBy: masterGate.blocked ? 'MASTER' : state.closedBy,
     todayUsed: usedCount,
     todayRemaining: refreshed.limit > 0 ? Math.max(0, refreshed.limit - usedCount) : null,
+    // MASTER SWITCH is reported separately so the per-plan limit and today's
+    // numbers stay exactly what they are while it is ON.
+    masterBookingsEnabled: !masterGate.blocked,
+    masterReopenAt: masterGate.reopenAt || null,
   };
 }
 

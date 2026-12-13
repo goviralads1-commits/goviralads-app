@@ -19,10 +19,10 @@ const { authenticateJWT } = require('../middleware/auth');
 const { requireAdmin } = require('../middleware/authorization');
 
 const User = require('../models/User');
-const { Task } = require('../models/Task');
 const DeviceToken = require('../models/DeviceToken');
 const Notification = require('../models/Notification');
 const { createNotification, NOTIFICATION_TYPES } = require('../services/notificationService');
+const { resolveAssignedClientIds } = require('../services/staffClientScope');
 
 router.use(authenticateJWT);
 router.use(requireAdmin);
@@ -71,8 +71,8 @@ router.get('/client-push-status', async (req, res) => {
 
     const clientFilter = { role: 'CLIENT', isDeleted: { $ne: true } };
     if (!isMainAdmin) {
-      // Manager: only clients assigned to them via tasks (same scope as /admin/clients)
-      const assignedClientIds = await Task.distinct('clientId', { assignedTo: caller._id });
+      // Manager: only clients assigned to them (Tasks plus preserved assignments)
+      const assignedClientIds = await resolveAssignedClientIds(caller._id);
       clientFilter._id = { $in: assignedClientIds };
     }
 
@@ -145,12 +145,10 @@ router.post('/clients/:clientId/remind-enable-notifications', async (req, res) =
       return res.status(404).json({ error: 'Client not found' });
     }
 
-    // Manager scope check: only clients assigned to this manager via tasks
+    // Manager scope check: only clients assigned to this manager
     if (!isMainAdmin) {
-      const assigned = await Task.findOne({ clientId: client._id, assignedTo: caller._id })
-        .select('_id')
-        .exec();
-      if (!assigned) {
+      const assignedClientIds = await resolveAssignedClientIds(caller._id);
+      if (!assignedClientIds.includes(String(client._id))) {
         return res.status(403).json({ error: 'This client is not assigned to you' });
       }
     }
