@@ -80,6 +80,53 @@ const PlanDetail = () => {
   const [whatsappEnabled, setWhatsappEnabled] = useState(false);
   // Plan Support Chat modal (authenticated clients only).
   const [chatOpen, setChatOpen] = useState(false);
+  // Client-controlled availability alert for THIS plan. The server returns
+  // subscribed:true only while this client's own subscription is active.
+  const [alertSubscribed, setAlertSubscribed] = useState(false);
+  const [alertBusy, setAlertBusy] = useState(false);
+
+  useEffect(() => {
+    setAlertSubscribed(plan?.availabilitySubscription?.subscribed === true);
+  }, [plan?.availabilitySubscription?.subscribed]);
+
+  // ON saves this client's subscription for this plan; OFF cancels it. One
+  // request, one plan — subscribing here can never enroll another plan.
+  const handleToggleAvailabilityAlert = async () => {
+    if (!isAuthenticated()) {
+      sessionStorage.setItem('intendedUrl', `/plans/${planId}`);
+      navigate('/login');
+      return;
+    }
+    if (alertBusy) return;
+    const next = !alertSubscribed;
+    setAlertBusy(true);
+    try {
+      const response = await api.post(`/client/plans/${planId}/availability-subscription`, { enabled: next });
+      const subscribed = response.data?.subscription?.subscribed === true;
+      // The server reports whether the plan is bookable RIGHT NOW, so the client
+      // is told when the alert will actually fire instead of assuming it is
+      // immediate.
+      const planAvailableNow = response.data?.subscription?.planAvailableNow === true;
+      setAlertSubscribed(subscribed);
+      // The plan payload is cached per auth scope: drop it so a stale copy can
+      // never show the previous choice on the next visit.
+      invalidate(planDetailCacheKey(planId, true));
+      setToast({
+        type: 'success',
+        message: subscribed
+          ? (planAvailableNow
+              ? "Saved. This plan is bookable right now, so you'll only be alerted if it fills up and opens again."
+              : "You'll get one alert when this plan opens.")
+          : 'Availability alerts turned off for this plan.',
+      });
+      setTimeout(() => setToast(null), 3500);
+    } catch (err) {
+      setToast({ type: 'error', message: err.response?.data?.error || 'Could not update your notification setting.' });
+      setTimeout(() => setToast(null), 3500);
+    } finally {
+      setAlertBusy(false);
+    }
+  };
 
   // Open Plan Chat: authenticated clients open the modal directly; logged-out
   // visitors are sent to login and returned to this same plan (with ?chat=1) so
@@ -570,6 +617,58 @@ const PlanDetail = () => {
             )}
           </div>
 
+          {/* NOTIFY ME WHEN AVAILABLE — client-controlled, per plan. Shown
+              while this plan is not bookable, and also when this client
+              already has an alert saved so they can see or undo it.
+              Alerts are TRANSITION based: a subscription taken while the plan
+              is bookable stays silent until it fills up and opens again. */}
+          {(bookingClosed || alertSubscribed) && (
+            <div
+              style={{
+                marginTop: '18px', padding: '16px 18px', backgroundColor: '#fff',
+                border: alertSubscribed ? '1px solid #86efac' : '1px solid #e2e8f0',
+                borderRadius: '18px', boxShadow: '0 2px 10px rgba(15,23,42,0.04)',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: '14px' }}>
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '15px', fontWeight: '800', color: '#1a1a2e' }}>
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke={alertSubscribed ? '#16a34a' : '#475569'} strokeWidth="2" aria-hidden="true" style={{ flexShrink: 0 }}>
+                      <path d="M18 8a6 6 0 10-12 0c0 7-3 9-3 9h18s-3-2-3-9" strokeLinecap="round" strokeLinejoin="round" />
+                      <path d="M13.7 21a2 2 0 01-3.4 0" strokeLinecap="round" strokeLinejoin="round" />
+                    </svg>
+                    Notify Me When Available
+                  </div>
+                  <p style={{ margin: '7px 0 0', fontSize: '13px', color: '#64748b', lineHeight: 1.55 }}>
+                    {bookingClosed
+                      ? <>This plan is full right now. We will send you <strong>one</strong> alert when a booking slot opens. No repeated reminders.</>
+                      : <>This plan is bookable right now. Your alert only fires after it fills up and opens again — <strong>no</strong> alert is sent while it stays available.</>}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={alertSubscribed}
+                  aria-label="Notify me when this plan is available"
+                  disabled={alertBusy}
+                  onClick={handleToggleAvailabilityAlert}
+                  className={`plan-alert-switch${alertSubscribed ? ' is-on' : ''}`}
+                >
+                  <span className="plan-alert-knob" />
+                </button>
+              </div>
+              <div style={{ marginTop: '10px', fontSize: '12px', fontWeight: '700', color: alertSubscribed ? '#16a34a' : '#94a3b8' }}>
+                {alertBusy
+                  ? 'Saving…'
+                  : alertSubscribed
+                    ? (bookingClosed
+                        ? "On — we'll alert you once"
+                        : 'On — waiting for this plan to fill up and reopen')
+                    : 'Off'}
+              </div>
+            </div>
+          )}
+
           <PlanTerms plan={plan} />
           {/* Legacy public notes stay visible without duplicating the structured list */}
           {plan.publicNotes && (
@@ -1046,6 +1145,19 @@ const PlanDetail = () => {
         .plan-bar-closed-text {
           min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
         }
+        /* Notify Me When Available switch (plan is full) */
+        .plan-alert-switch {
+          flex-shrink: 0; width: 52px; height: 30px; padding: 3px; margin-top: 2px;
+          border: none; border-radius: 999px; background: #cbd5e1; cursor: pointer;
+          display: flex; align-items: center; transition: background 0.2s;
+        }
+        .plan-alert-switch.is-on { background: #16a34a; }
+        .plan-alert-switch:disabled { opacity: 0.6; cursor: progress; }
+        .plan-alert-knob {
+          width: 24px; height: 24px; border-radius: 50%; background: #fff;
+          box-shadow: 0 1px 4px rgba(15,23,42,0.25); transition: transform 0.2s;
+        }
+        .plan-alert-switch.is-on .plan-alert-knob { transform: translateX(22px); }
 
         @media (max-width: 640px) {
           .how-it-works { grid-template-columns: 1fr; gap: 18px; }

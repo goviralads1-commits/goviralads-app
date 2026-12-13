@@ -1094,6 +1094,16 @@ function startDeviceTokenCleanupJob() {
   startBackgroundInterval('DEVICE CLEANUP', runCleanup, 24 * 60 * 60 * 1000);
 }
 
+// Client-controlled plan availability alerts. Every pass reuses the SAME booking
+// rules the customer endpoints return (Booking Master + per-plan daily Task
+// limit + manual closures) and compares them with the last observed value, so
+// only a real unavailable -> available transition notifies that plan's
+// subscribers. It never writes a limit, a counter, a closure or an order.
+function startPlanAvailabilityNotificationJob() {
+  const { runAvailabilityPass } = require('./services/planAvailabilityNotificationService');
+  startBackgroundInterval('PLAN AVAILABILITY', () => runAvailabilityPass(), 60 * 1000);
+}
+
 const PORT = process.env.PORT || 3000;
 
 async function start() {
@@ -1124,6 +1134,9 @@ async function start() {
 
     // Deactivate stale device tokens (30 days unused) — keeps push delivery reliable
     startDeviceTokenCleanupJob();
+
+    // Notify subscribed clients when a full plan becomes bookable again
+    startPlanAvailabilityNotificationJob();
     
     app.listen(PORT, () => {
       console.log('Backend live');

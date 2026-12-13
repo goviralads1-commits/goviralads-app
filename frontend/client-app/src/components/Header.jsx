@@ -16,6 +16,8 @@ const Header = ({ title }) => {
   const [showNotifications, setShowNotifications] = useState(false);
   const [notifications, setNotifications] = useState([]);
   const [unreadCount, setUnreadCount] = useState(0);
+  // Plan availability alerts opted out from the bell dropdown.
+  const [mutedAlertIds, setMutedAlertIds] = useState([]);
   const [branding, setBranding] = useState({ appName: 'Client Portal', logoUrl: '', accentColor: '#22c55e' });
   const [dropdownPosition, setDropdownPosition] = useState({ top: 0, right: 0 });
   const profileRef = useRef(null);
@@ -350,6 +352,9 @@ const Header = ({ title }) => {
     } else if (entityType === 'PLAN_INQUIRY') {
       // Plan Support Chat: open the exact plan and auto-open its chat modal.
       navigate(entityId ? `/plans/${encodeURIComponent(entityId)}?chat=1` : '/plans');
+    } else if (entityType === 'PLAN') {
+      // Availability alert: open the exact plan (the only place to subscribe again).
+      navigate(entityId ? `/plans/${encodeURIComponent(entityId)}` : '/plans');
     } else if (entityType === 'RECHARGE_REQUEST' || notif.type?.includes('RECHARGE')) {
       navigate(`/wallet`);
     } else if (entityType === 'WALLET') {
@@ -365,6 +370,20 @@ const Header = ({ title }) => {
       }
     } else {
       navigate('/dashboard');
+    }
+  };
+
+  // "Don't Notify" on a plan availability alert: cancels this client's
+  // subscription for THAT plan only, without leaving the bell.
+  const handleDontNotify = async (event, notif) => {
+    event.stopPropagation();
+    const planId = notif.relatedEntity?.entityId;
+    if (!planId || mutedAlertIds.includes(notif.id)) return;
+    try {
+      await api.post(`/client/plans/${planId}/availability-subscription`, { enabled: false });
+      setMutedAlertIds(prev => [...prev, notif.id]);
+    } catch (err) {
+      console.log('[NOTIFICATION] Availability opt-out error:', err.message);
     }
   };
 
@@ -603,6 +622,21 @@ const Header = ({ title }) => {
                           <div style={{ flex: 1, minWidth: 0 }}>
                             <p style={{ fontSize: '13px', fontWeight: '600', color: '#0f172a', margin: '0 0 2px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{notif.title}</p>
                             <p style={{ fontSize: '12px', color: '#64748b', margin: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{notif.subtitle}</p>
+                            {notif.type === 'PLAN_AVAILABLE' && (
+                              <button
+                                type="button"
+                                disabled={mutedAlertIds.includes(notif.id)}
+                                onClick={(e) => handleDontNotify(e, notif)}
+                                style={{
+                                  marginTop: '6px', padding: 0, border: 'none', background: 'none',
+                                  color: mutedAlertIds.includes(notif.id) ? '#94a3b8' : '#475569',
+                                  fontSize: '11px', fontWeight: '700',
+                                  cursor: mutedAlertIds.includes(notif.id) ? 'default' : 'pointer'
+                                }}
+                              >
+                                {mutedAlertIds.includes(notif.id) ? 'Notifications off' : "Don't Notify"}
+                              </button>
+                            )}
                           </div>
                           <span style={{ fontSize: '11px', color: '#94a3b8', flexShrink: 0 }}>{formatTime(notif.time)}</span>
                         </div>

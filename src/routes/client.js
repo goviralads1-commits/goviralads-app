@@ -37,6 +37,8 @@ const { ClientEmployeeAssignment } = require('../models/ClientEmployeeAssignment
 const pushNotificationService = require('../services/pushNotificationService');
 // Daily Task capacity / booking control (see services/planBookingService.js)
 const planBookingService = require('../services/planBookingService');
+// Client-controlled plan availability alerts (per client, per plan).
+const planAvailabilityNotifications = require('../services/planAvailabilityNotificationService');
 const EarningsLedger = require('../models/EarningsLedger');
 const EarningsConfig = require('../models/EarningsConfig');
 const EarningsRedeemRequest = require('../models/EarningsRedeemRequest');
@@ -2949,6 +2951,9 @@ router.get('/plans/:planId', async (req, res) => {
       }
     }
     
+    const booking = await planBookingService.getCustomerBooking(plan);
+    const availabilitySubscription = await planAvailabilityNotifications.getSubscription(clientId, plan._id);
+
     return res.status(200).json({
       plan: {
         id: plan._id.toString(),
@@ -2983,12 +2988,99 @@ router.get('/plans/:planId', async (req, res) => {
         requireCustomInput: plan.requireCustomInput || false,
         customInputLabel: plan.customInputLabel || '',
         customInputPlaceholder: plan.customInputPlaceholder || '',
-        booking: await planBookingService.getCustomerBooking(plan),
+        booking,
+        availabilitySubscription,
       },
     });
   } catch (err) {
     console.error('Plan detail error:', err);
     return res.status(500).json({ error: 'Failed to retrieve plan' });
+  }
+});
+
+// ===== Client-controlled plan availability notifications =====
+// A client may ask to be alerted when ONE full plan opens again. The plan must
+// be one this client can actually see, using the same visibility gate as the
+// plan detail route above.
+async function loadPlanForClientAlert(planId, clientId) {
+  if (!mongoose.Types.ObjectId.isValid(planId)) {
+    return { error: 'Plan not found', status: 404 };
+  }
+  const plan = await Task.findById(planId).exec();
+  if (!plan || !plan.isListedInPlans || plan.clientId !== null || !plan.isActivePlan) {
+    return { error: 'Plan not found', status: 404 };
+  }
+  const visibility = plan.visibility || 'PUBLIC';
+  if (visibility === 'HIDDEN') {
+    return { error: 'Plan not found', status: 404 };
+  }
+  if (visibility === 'SELECTED') {
+    const isAllowed = (plan.allowedClients || []).some(id => id.toString() === clientId);
+    if (!isAllowed) return { error: 'Plan not found', status: 404 };
+  }
+  if (plan.targetClients && plan.targetClients.length > 0) {
+    const isTargeted = plan.targetClients.some(targetId => targetId.toString() === clientId);
+    if (!isTargeted) return { error: 'You are not eligible for this plan', status: 403 };
+  }
+  return { plan };
+}
+
+// POST /client/plans/:planId/availability-subscription
+// Body: { enabled: true | false }
+// ON  -> save this client's subscription for THIS plan only.
+// OFF -> cancel this client's pending subscription for THIS plan.
+// The client identity always comes from the authenticated token, never from the
+// request body, so subscriptions stay private to each client.
+router.post('/plans/:planId/availability-subscription', async (req, res) => {
+  try {
+    // Identity ALWAYS comes from the authenticated token, never the body.
+    const clientId = req.user.id;
+    const { enabled } = req.body || {};
+    if (typeof enabled !== 'boolean') {
+      return res.status(400).json({ error: 'enabled must be true or false' });
+    }
+    if (!mongoose.Types.ObjectId.isValid(req.params.planId)) {
+      return res.status(404).json({ error: 'Plan not found' });
+    }
+
+    if (enabled === false) {
+      // Turning an alert OFF must always work for the authenticated client, even
+      // when the plan has since been hidden, delisted or closed: otherwise the
+      // client could never clear their own pending alert. It only touches this
+      // caller's (clientId, planId) row, so it cannot affect anyone else, and no
+      // availability verdict is returned for a plan they may no longer see.
+      const subscription = await planAvailabilityNotifications.setSubscription(clientId, req.params.planId, false);
+      console.log(
+        `[AVAILABILITY] client ${clientId} unsubscribed from plan ${req.params.planId}`
+      );
+      return res.status(200).json({
+        subscription: {
+          planId: req.params.planId,
+          subscribed: subscription.subscribed,
+          planAvailableNow: null,
+        },
+      });
+    }
+
+    const { plan, error, status } = await loadPlanForClientAlert(req.params.planId, clientId);
+    if (error) return res.status(status).json({ error });
+
+    const subscription = await planAvailabilityNotifications.setSubscription(clientId, plan._id, true);
+    console.log(`[AVAILABILITY] client ${clientId} subscribed to plan ${plan._id}`);
+    // Report the CURRENT booking verdict so the client is told the truth: a
+    // subscription taken while the plan is bookable only fires after the plan
+    // becomes unavailable and opens again.
+    const booking = await planBookingService.getCustomerBooking(plan);
+    return res.status(200).json({
+      subscription: {
+        planId: plan._id.toString(),
+        subscribed: subscription.subscribed,
+        planAvailableNow: booking.available !== false,
+      },
+    });
+  } catch (err) {
+    console.error('Availability subscription error:', err);
+    return res.status(500).json({ error: 'Failed to update availability notification' });
   }
 });
 

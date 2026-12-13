@@ -10,6 +10,9 @@ const Notifications = () => {
   const [error, setError] = useState('');
   const [filter, setFilter] = useState('all');
   const [toast, setToast] = useState(null);
+  // Plan availability alerts muted from here, so the button reflects the choice
+  // immediately without refetching the whole list.
+  const [mutedNotificationIds, setMutedNotificationIds] = useState([]);
 
   useEffect(() => {
     if (toast) {
@@ -82,6 +85,9 @@ const Notifications = () => {
     } else if (entityType === 'PLAN_INQUIRY') {
       // Plan Support Chat: open the exact plan and auto-open its chat modal.
       navigate(entityId ? `/plans/${encodeURIComponent(entityId)}?chat=1` : '/plans');
+    } else if (entityType === 'PLAN') {
+      // Availability alert: open the exact plan (the only place to subscribe again).
+      navigate(entityId ? `/plans/${encodeURIComponent(entityId)}` : '/plans');
     } else if (entityType === 'WALLET' || notif.type?.includes('WALLET') || notif.type?.includes('RECHARGE')) {
       navigate('/wallet');
     } else if (notif.type?.includes('TASK')) {
@@ -90,6 +96,23 @@ const Notifications = () => {
       navigate(entityId ? `/dashboard?noticeId=${encodeURIComponent(entityId)}` : '/dashboard');
     } else {
       navigate('/dashboard');
+    }
+  };
+
+  // "Don't Notify" on an availability alert cancels this client's subscription
+  // for THAT plan only. The subscription is already deactivated after a
+  // successful send, so this records an explicit opt-out.
+  const handleDontNotify = async (event, notif) => {
+    event.stopPropagation();
+    const planId = notif.relatedEntity?.entityId;
+    if (!planId || mutedNotificationIds.includes(notif.id)) return;
+    try {
+      await api.post(`/client/plans/${planId}/availability-subscription`, { enabled: false });
+      setMutedNotificationIds((prev) => [...prev, notif.id]);
+      setToast({ type: 'success', message: "You won't be notified about this plan." });
+    } catch (err) {
+      console.error('Failed to turn off availability notification:', err);
+      setToast({ type: 'error', message: 'Failed to update notification setting' });
     }
   };
 
@@ -108,6 +131,7 @@ const Notifications = () => {
   };
 
   const getNotificationIcon = (type) => {
+    if (type === 'PLAN_AVAILABLE') return '🎯';
     if (type?.includes('ORDER')) return '📦';
     if (type?.includes('TASK')) return '📋';
     if (type?.includes('WALLET') || type?.includes('RECHARGE')) return '💰';
@@ -117,6 +141,7 @@ const Notifications = () => {
   };
 
   const getNotificationColor = (type) => {
+    if (type === 'PLAN_AVAILABLE') return '#16a34a';
     if (type?.includes('ORDER')) return '#6366f1';
     if (type?.includes('TASK')) return '#3b82f6';
     if (type?.includes('WALLET') || type?.includes('RECHARGE')) return '#22c55e';
@@ -126,6 +151,7 @@ const Notifications = () => {
   };
 
   const getTypeLabel = (type) => {
+    if (type === 'PLAN_AVAILABLE') return 'PLAN';
     if (type?.includes('ORDER')) return 'ORDER';
     if (type?.includes('TASK')) return 'TASK';
     if (type?.includes('WALLET') || type?.includes('RECHARGE')) return 'WALLET';
@@ -219,6 +245,8 @@ const Notifications = () => {
           ) : (
             notifications.map((notif, idx) => {
               const color = getNotificationColor(notif.type);
+              const isAvailabilityAlert = notif.type === 'PLAN_AVAILABLE';
+              const alertsMuted = isAvailabilityAlert && mutedNotificationIds.includes(notif.id);
               return (
                 <div
                   key={notif.id || idx}
@@ -277,6 +305,36 @@ const Notifications = () => {
                           }}>
                             NEW
                           </span>
+                        )}
+                        {isAvailabilityAlert && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={(e) => { e.stopPropagation(); handleNotificationClick(notif); }}
+                              style={{
+                                marginLeft: 'auto', padding: '4px 12px', borderRadius: '8px',
+                                border: 'none', backgroundColor: '#ecfdf5', color: '#15803d',
+                                fontSize: '11px', fontWeight: '700', cursor: 'pointer'
+                              }}
+                            >
+                              View Plan
+                            </button>
+                            <button
+                              type="button"
+                              disabled={alertsMuted}
+                              onClick={(e) => handleDontNotify(e, notif)}
+                              title="Stop availability alerts for this plan"
+                              style={{
+                                padding: '4px 12px', borderRadius: '8px',
+                                border: '1px solid #e2e8f0', backgroundColor: '#f8fafc',
+                                color: alertsMuted ? '#94a3b8' : '#475569',
+                                fontSize: '11px', fontWeight: '700',
+                                cursor: alertsMuted ? 'default' : 'pointer'
+                              }}
+                            >
+                              {alertsMuted ? 'Notifications off' : "Don't Notify"}
+                            </button>
+                          </>
                         )}
                       </div>
                     </div>

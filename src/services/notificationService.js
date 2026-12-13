@@ -50,6 +50,10 @@ const NOTIFICATION_TYPES = Object.freeze({
   // Push delivery health events
   CLIENT_NOTIFICATIONS_DISABLED: 'CLIENT_NOTIFICATIONS_DISABLED',
   ENABLE_NOTIFICATIONS_REMINDER: 'ENABLE_NOTIFICATIONS_REMINDER',
+  // Client-controlled plan availability alert (sent once, per plan, only on a
+  // real unavailable -> available transition, and only to that plan's
+  // subscribers).
+  PLAN_AVAILABLE: 'PLAN_AVAILABLE',
 });
 
 const ENTITY_TYPES = Object.freeze({
@@ -63,6 +67,8 @@ const ENTITY_TYPES = Object.freeze({
   NOTICE: 'NOTICE',
   ORDER: 'ORDER',
   SUBSCRIPTION: 'SUBSCRIPTION',
+  // A marketplace Plan. The client notification deep-links this to /plans/:id.
+  PLAN: 'PLAN',
 });
 
 async function getNotificationsForUser(userId, options = {}) {
@@ -117,6 +123,7 @@ const getClientPushUrl = (relatedEntity, explicitPushUrl) => {
     case ENTITY_TYPES.NOTICE: return '/dashboard';
     case ENTITY_TYPES.ORDER: return '/orders';
     case ENTITY_TYPES.SUBSCRIPTION: return '/wallet?scrollToSubscription=true';
+    case ENTITY_TYPES.PLAN: return entityId ? `/plans/${entityId}` : '/plans';
     default: return '/notifications';
   }
 };
