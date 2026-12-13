@@ -1684,6 +1684,17 @@ router.patch('/tasks/:taskId', async (req, res) => {
       return res.status(404).json({ error: 'TASK NOT FOUND: Cannot update a non-existent task.' });
     }
 
+    // MARKETPLACE GATE: Hide/Publish now writes the live flag immediately, so
+    // activating a Plan must still pass the same service-completeness rules the
+    // publication step enforces. Deactivating never needs the gate.
+    if (updates.isActivePlan === true && task.isListedInPlans && !task.clientId && task.isActivePlan !== true) {
+      try {
+        validateContent('plan', { ...pickContent('plan', { ...task.toObject(), ...updates }), isActivePlan: true }, true);
+      } catch (err) {
+        return res.status(400).json({ error: err.message });
+      }
+    }
+
     // Safety: block financial/assignment field edits on completed tasks
     if (task.status === 'COMPLETED') {
       const blockedFields = ['assignedUsers', 'assignedTo', 'commissionValue', 'commissionType', 'commissionBaseAmount', 'defaultCommissionRoles', 'costBreakdown'];

@@ -7,7 +7,6 @@ import api from '../services/api';
 const planLabels = {
   title: 'Plan title',
   description: 'Description',
-  categoryId: 'Category',
   creditCost: 'Base price (credits)',
   offerPrice: 'Offer price (credits)',
   originalPrice: 'Strike-through reference',
@@ -21,7 +20,6 @@ const planLabels = {
   planIncluded: 'Included items',
   planExcluded: 'Excluded items',
   planRevisions: 'Revisions',
-  isActivePlan: 'Live on Marketplace',
   visibility: 'Visibility',
   publicNotes: 'Extra plan notes',
   quantity: 'Quantity',
@@ -112,7 +110,7 @@ export default function PublicationPanel({ kind, id }) {
     {data && <>
       {kind === 'plan' && <>
         <p style={hintStyle}>
-          Prices, campaign details, service terms, visibility and media are edited in the plan form below. Saving the form stores public edits as a draft; review them here, then publish.
+          Prices, campaign details, service terms, visibility and media are edited in the plan form below. Saving the form stores public edits as a draft; review them here, then publish. Category and live status apply immediately when the form is saved.
         </p>
         <p style={{ margin: '0 0 10px', fontSize: 13 }}>
           <strong>Published status:</strong> {data.published?.isActivePlan ? 'Live on Marketplace' : 'Not live'}

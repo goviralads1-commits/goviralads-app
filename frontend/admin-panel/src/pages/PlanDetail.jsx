@@ -511,7 +511,7 @@ const PlanDetail = () => {
       await api.patch(`/admin/tasks/${planId}`, payload);
       
       window.dispatchEvent(new Event('content-draft-saved'));
-      setToast({ type: 'success', message: 'Public changes saved as draft. Review and publish separately.' });
+      setToast({ type: 'success', message: 'Plan saved. Category and live status apply immediately; other public edits are saved as a draft to review and publish below.' });
       setTimeout(() => setToast(null), 3000);
       setHasChanges(false);
       setMediaChanged(false);

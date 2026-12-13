@@ -29,7 +29,11 @@ router.get('/publication/:kind/:id', mainAdmin, async (req, res) => {
     const doc = await Model.findOne(filter).select('+contentDraft');
     if (!doc) return res.status(404).json({ error: 'Content not found' });
     const suggested = kind === 'legal' ? LegalPage.getDefaults().find(page => page.slug === id) : null;
-    return res.json({ published: pickContent(kind, doc.toObject()), draft: doc.contentDraft || null, version: doc.updatedAt?.toISOString(), suggested });
+    // Availability is applied directly to the live record, so it is reported
+    // alongside the publishable content for the review panel's status line.
+    const published = pickContent(kind, doc.toObject());
+    if (kind === 'plan') published.isActivePlan = doc.isActivePlan === true;
+    return res.json({ published, draft: doc.contentDraft || null, version: doc.updatedAt?.toISOString(), suggested });
   } catch (err) { return fail(res, err); }
 });
 router.patch('/publication/:kind/:id', mainAdmin, async (req, res) => {
@@ -46,6 +50,19 @@ router.post('/publication/:kind/:id/publish', mainAdmin, async (req, res) => {
     const [Model, filter] = target(kind, id);
     await publishContent(Model, filter, kind, req.body?.revision, req.user.id);
     return res.json({ success: true });
+  } catch (err) { return fail(res, err); }
+});
+// Abandons a saved draft without touching the live record, so a stale edit
+// (for example an unfinished visibility change) can be cleared safely.
+router.delete('/publication/:kind/:id/draft', mainAdmin, async (req, res) => {
+  try {
+    const { kind, id } = req.params;
+    const [Model, filter] = target(kind, id);
+    const query = { ...filter };
+    if (req.query.revision) query['contentDraft.revision'] = req.query.revision;
+    const doc = await Model.findOneAndUpdate(query, { $set: { contentDraft: null } }, { new: true }).select('+contentDraft');
+    if (!doc) return res.status(404).json({ error: 'Content not found' });
+    return res.json({ success: true, draft: doc.contentDraft || null });
   } catch (err) { return fail(res, err); }
 });
 

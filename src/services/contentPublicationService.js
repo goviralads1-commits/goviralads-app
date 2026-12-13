@@ -1,7 +1,12 @@
 const { randomUUID } = require('node:crypto');
 
+// Marketplace availability (isActivePlan) and the assigned category are
+// operational controls, not public copy. They are applied to the live record
+// immediately, so Hide/Publish and the Category selector take effect on the
+// client site as soon as an Admin saves them. Everything else remains a draft
+// until it is reviewed and published.
 const FIELDS = Object.freeze({
-  plan: ['title', 'description', 'creditCost', 'offerPrice', 'originalPrice', 'upiPrice', 'estimatedResults', 'campaignDurationDays', 'allInclusive', 'serviceConditions', 'shortfallPolicy', 'deliveryDuration', 'deliveryDurationUnit', 'planIncluded', 'planExcluded', 'planRevisions', 'isActivePlan', 'visibility', 'allowedClients', 'targetClients', 'publicNotes', 'featureImage', 'planMedia', 'countdownEndDate', 'categoryId', 'quantity', 'showQuantityToClient', 'showCreditsToClient', 'progressTarget', 'milestones', 'requireLink', 'requireCustomInput', 'customInputLabel', 'customInputPlaceholder', 'isFeatured', 'isPopular', 'isNew'],
+  plan: ['title', 'description', 'creditCost', 'offerPrice', 'originalPrice', 'upiPrice', 'estimatedResults', 'campaignDurationDays', 'allInclusive', 'serviceConditions', 'shortfallPolicy', 'deliveryDuration', 'deliveryDurationUnit', 'planIncluded', 'planExcluded', 'planRevisions', 'visibility', 'allowedClients', 'targetClients', 'publicNotes', 'featureImage', 'planMedia', 'countdownEndDate', 'quantity', 'showQuantityToClient', 'showCreditsToClient', 'progressTarget', 'milestones', 'requireLink', 'requireCustomInput', 'customInputLabel', 'customInputPlaceholder', 'isFeatured', 'isPopular', 'isNew'],
   identity: ['agencyName', 'agencyAddress', 'supportEmail', 'phoneNumber', 'websiteUrl', 'whatsappNumber', 'logoUrl', 'socialLinks', 'planInquiryWhatsApp', 'planInquiryWhatsAppEnabled', 'downloadApp'],
   legal: ['title', 'content', 'metaDescription', 'isPublished'],
   creditPlan: ['name', 'price', 'credits', 'bonusCredits', 'type', 'description', 'displayOrder', 'isActive', 'validityDays', 'visibility', 'visibleToUsers'],
@@ -91,7 +96,10 @@ async function publishContent(Model, filter, kind, revision, actor) {
   const doc = await Model.findOne(filter).select('+contentDraft');
   if (!doc?.contentDraft || doc.contentDraft.revision !== revision) throw publicationError('Draft changed or is missing. Review the latest saved draft.', 409);
   const values = pickContent(kind, doc.contentDraft.values);
-  validateContent(kind, values, true);
+  // isActivePlan is no longer part of the draft payload. The gate still uses
+  // the live flag so a deliberately hidden plan can publish unfinished content
+  // exactly as before.
+  validateContent(kind, kind === 'plan' ? { ...values, isActivePlan: doc.isActivePlan } : values, true);
   const now = new Date();
   const result = await Model.findOneAndUpdate(
     { ...filter, 'contentDraft.revision': revision, updatedAt: doc.updatedAt },

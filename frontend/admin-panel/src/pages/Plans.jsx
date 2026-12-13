@@ -287,7 +287,7 @@ const Plans = () => {
   const handleToggleStatus = async (planId, currentStatus) => {
     try {
       await api.patch(`/admin/tasks/${planId}`, { isActivePlan: !currentStatus });
-      setToast({ type: 'success', message: 'Visibility change saved as draft. Open the plan to review and publish.' });
+      setToast({ type: 'success', message: currentStatus ? 'Plan hidden. Clients can no longer see it.' : 'Plan published. Clients can see it now.' });
       setTimeout(() => setToast(null), 3000);
       fetchData();
     } catch (err) {
