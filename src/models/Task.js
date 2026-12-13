@@ -281,6 +281,14 @@ const taskSchema = new mongoose.Schema(
     allInclusive: { type: Boolean, default: null },
     serviceConditions: { type: String, default: '', maxlength: 5000 },
     shortfallPolicy: { type: String, default: '', maxlength: 5000 },
+    // DIRECT = normal online checkout. EXTERNAL_BILLING = invoiced outside the
+    // app (Maintenance Plans). The checkout guards refuse every non-DIRECT Plan,
+    // whatever price it carries.
+    purchaseMode: {
+      type: String,
+      enum: ['DIRECT', 'EXTERNAL_BILLING'],
+      default: 'DIRECT',
+    },
     // PLAN SYSTEM EXTENSIONS (BACKWARD COMPATIBLE)
     quantity: {
       type: Number,

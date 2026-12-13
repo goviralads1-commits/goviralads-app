@@ -82,9 +82,10 @@ const Plans = () => {
   const [formData, setFormData] = useState({
     title: '',
     description: '',
-    creditCost: '',
+    // Two independent denominations: Base Price (INR) -> upiPrice,
+    // Offer Price (Credits) -> offerPrice. Never converted between each other.
+    basePrice: '',
     offerPrice: '',
-    originalPrice: '',
     categoryId: '',
     progressTarget: 100,
     quantity: '',
@@ -173,7 +174,7 @@ const Plans = () => {
 
   const resetForm = () => {
     setFormData({
-      title: '', description: '', creditCost: '', offerPrice: '', originalPrice: '',
+      title: '', description: '', basePrice: '', offerPrice: '',
       categoryId: '', progressTarget: 100, quantity: '', deliveryDuration: '', allowAssignedMilestoneEdit: false, showQuantityToClient: true,
       showCreditsToClient: true, isActivePlan: true, publicNotes: '', planMedia: [],
       planIncludedText: '', planExcludedText: '', planRevisions: '',
@@ -201,8 +202,14 @@ const Plans = () => {
       setTimeout(() => setToast(null), 3000);
       return;
     }
-    if (!formData.creditCost || formData.creditCost <= 0) {
-      setToast({ type: 'error', message: 'Base price is required' });
+    if (!formData.basePrice || !(Number(formData.basePrice) >= 1)
+      || Math.abs(Number(formData.basePrice) * 100 - Math.round(Number(formData.basePrice) * 100)) > 0.000001) {
+      setToast({ type: 'error', message: 'Base Price (INR) is required: at least ₹1 with at most two decimals' });
+      setTimeout(() => setToast(null), 3000);
+      return;
+    }
+    if (!formData.offerPrice || !(Number(formData.offerPrice) > 0)) {
+      setToast({ type: 'error', message: 'Offer Price (Credits) is required' });
       setTimeout(() => setToast(null), 3000);
       return;
     }
@@ -226,7 +233,12 @@ const Plans = () => {
         isListedInPlans: true,
         title: formData.title.trim(),
         description: formData.description,
-        creditCost: Number(formData.creditCost),
+        // Offer Price is the Credits price; a newly created Plan also stores it
+        // as creditCost so the credits checkout keeps working unchanged.
+        creditCost: Number(formData.offerPrice),
+        offerPrice: Number(formData.offerPrice),
+        // Base Price is the INR price consumed by the UPI checkout only.
+        upiPrice: Number(formData.basePrice),
         progressTarget: Number(formData.progressTarget) || 100,
         categoryId: formData.categoryId || null,
         quantity: formData.quantity ? Number(formData.quantity) : undefined,
@@ -255,9 +267,6 @@ const Plans = () => {
         defaultCostBreakdown: defaultCostBreakdown
       };
       
-      if (formData.offerPrice) payload.offerPrice = Number(formData.offerPrice);
-      if (formData.originalPrice) payload.originalPrice = Number(formData.originalPrice);
-
       const response = await api.post('/admin/tasks/assign', payload);
       
       if (response.data.mode === 'PLAN') {
@@ -775,15 +784,22 @@ const Plans = () => {
                         />
                       )}
                       
-                      {/* Pricing */}
-                      <div style={{ marginBottom: '14px' }}>
-                        {plan.offerPrice ? (
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                            <span style={{ fontSize: '20px', fontWeight: '700', color: '#0f172a', letterSpacing: '-0.02em' }}>{plan.offerPrice} credits</span>
-                            <span style={{ fontSize: '14px', color: '#94a3b8', textDecoration: 'line-through', fontWeight: '500' }}>{plan.creditCost} credits</span>
+                      {/* Prices — two independent options, each in its own unit.
+                          No strike-through or cross-denomination discount is shown. */}
+                      <div style={{ marginBottom: '14px', display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                        <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: '10px' }}>
+                          <span style={{ fontSize: '11px', fontWeight: '600', color: '#94a3b8', textTransform: 'uppercase', letterSpacing: '0.04em' }}>Credits</span>
+                          <span style={{ fontSize: '17px', fontWeight: '700', color: '#0f172a', letterSpacing: '-0.02em' }}>
+                            {(plan.offerPrice ?? plan.creditCost ?? 0).toLocaleString('en-IN')} credits
+                          </span>
+                        </div>
+                        {typeof plan.upiPrice === 'number' && plan.upiPrice >= 1 && (
+                          <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: '10px' }}>
+                            <span style={{ fontSize: '11px', fontWeight: '600', color: '#94a3b8', textTransform: 'uppercase', letterSpacing: '0.04em' }}>UPI</span>
+                            <span style={{ fontSize: '15px', fontWeight: '700', color: '#334155' }}>
+                              ₹{plan.upiPrice.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                            </span>
                           </div>
-                        ) : (
-                          <span style={{ fontSize: '20px', fontWeight: '700', color: '#0f172a', letterSpacing: '-0.02em' }}>{plan.creditCost || 0} credits</span>
                         )}
                       </div>
                       
@@ -916,17 +932,20 @@ const Plans = () => {
                 })()}
               </div>
 
-              {/* Pricing */}
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '12px', marginBottom: '20px' }}>
+              {/* Pricing: two independent payment options, no conversion */}
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '12px', marginBottom: '8px' }}>
                 <div>
-                  <label style={{ display: 'block', fontSize: '14px', fontWeight: '600', color: '#0f172a', marginBottom: '8px' }}>Base Price (Credits) *</label>
-                  <input type="number" value={formData.creditCost} onChange={(e) => handleInputChange('creditCost', e.target.value)} placeholder="0" style={{ width: '100%', padding: '14px 16px', fontSize: '15px', border: '2px solid #e2e8f0', borderRadius: '12px', outline: 'none' }} />
+                  <label style={{ display: 'block', fontSize: '14px', fontWeight: '600', color: '#0f172a', marginBottom: '8px' }}>Base Price (INR) *</label>
+                  <input type="number" min="1" step="0.01" value={formData.basePrice} onChange={(e) => handleInputChange('basePrice', e.target.value)} placeholder="e.g. 600" style={{ width: '100%', padding: '14px 16px', fontSize: '15px', border: '2px solid #e2e8f0', borderRadius: '12px', outline: 'none' }} />
                 </div>
                 <div>
-                  <label style={{ display: 'block', fontSize: '14px', fontWeight: '600', color: '#0f172a', marginBottom: '8px' }}>Offer Price (Credits)</label>
-                  <input type="number" value={formData.offerPrice} onChange={(e) => handleInputChange('offerPrice', e.target.value)} placeholder="Sale price" style={{ width: '100%', padding: '14px 16px', fontSize: '15px', border: '2px solid #e2e8f0', borderRadius: '12px', outline: 'none' }} />
+                  <label style={{ display: 'block', fontSize: '14px', fontWeight: '600', color: '#0f172a', marginBottom: '8px' }}>Offer Price (Credits) *</label>
+                  <input type="number" min="1" step="1" value={formData.offerPrice} onChange={(e) => handleInputChange('offerPrice', e.target.value)} placeholder="e.g. 500" style={{ width: '100%', padding: '14px 16px', fontSize: '15px', border: '2px solid #e2e8f0', borderRadius: '12px', outline: 'none' }} />
                 </div>
               </div>
+              <p style={{ fontSize: '12px', color: '#94a3b8', margin: '0 0 20px', lineHeight: 1.5 }}>
+                UPI Payment charges the Base Price in INR. Credits Payment deducts the Offer Price in Credits. These are independent options — no conversion, discount or savings is calculated between them.
+              </p>
 
               {/* Target (Internal - hidden from client) */}
               <div style={{ marginBottom: '20px' }}>
@@ -1210,10 +1229,11 @@ const Plans = () => {
 
               {/* Preview */}
               <div style={{ backgroundColor: '#f8fafc', borderRadius: '16px', padding: '18px', marginBottom: '24px' }}>
-                <p style={{ fontSize: '12px', color: '#64748b', margin: '0 0 12px', fontWeight: '600', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Button Preview</p>
-                <button disabled style={{ width: '100%', padding: '16px', background: 'linear-gradient(135deg, #3b82f6 0%, #2563eb 100%)', color: '#fff', fontSize: '15px', fontWeight: '600', borderRadius: '14px', border: 'none' }}>
-                  Buy Now • {formData.offerPrice || formData.creditCost || 0} credits
-                </button>
+                <p style={{ fontSize: '12px', color: '#64748b', margin: '0 0 12px', fontWeight: '600', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Payment Options Preview</p>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', fontSize: '13px', color: '#0f172a' }}>
+                  <div>UPI Payment: ₹{formData.basePrice || 0}</div>
+                  <div>Credits Payment: {formData.offerPrice || 0} Credits</div>
+                </div>
               </div>
 
               {/* Submit */}

@@ -66,9 +66,10 @@ const PlanDetail = () => {
   const [formData, setFormData] = useState({
     title: '',
     description: '',
-    creditCost: 0,
+    // Exactly two pricing inputs: Base Price (INR) -> upiPrice and
+    // Offer Price (Credits) -> offerPrice. creditCost/originalPrice are legacy
+    // fields and are never shown or rewritten by this editor.
     offerPrice: '',
-    originalPrice: '',
     commissionBaseAmount: '',
     categoryId: '',
     progressTarget: 100,
@@ -152,9 +153,7 @@ const PlanDetail = () => {
       setFormData({
         title: planData.title || '',
         description: planData.description || '',
-        creditCost: planData.creditCost || 0,
         offerPrice: planData.offerPrice ?? '',
-        originalPrice: planData.originalPrice ?? '',
         commissionBaseAmount: planData.commissionBaseAmount || '',
         categoryId: planData.categoryId || '',
         progressTarget: planData.progressTarget || 100,
@@ -439,6 +438,17 @@ const PlanDetail = () => {
       setTimeout(() => setToast(null), 3000);
       return;
     }
+    if (formData.upiPrice !== '' && (!Number.isFinite(Number(formData.upiPrice)) || Number(formData.upiPrice) < 1
+      || Math.abs(Number(formData.upiPrice) * 100 - Math.round(Number(formData.upiPrice) * 100)) > 0.000001)) {
+      setToast({ type: 'error', message: 'Base Price (INR) must be at least ₹1 with at most two decimals' });
+      setTimeout(() => setToast(null), 3000);
+      return;
+    }
+    if (formData.offerPrice !== '' && (!Number.isFinite(Number(formData.offerPrice)) || Number(formData.offerPrice) <= 0)) {
+      setToast({ type: 'error', message: 'Offer Price (Credits) must be a positive number' });
+      setTimeout(() => setToast(null), 3000);
+      return;
+    }
 
     setSaving(true);
     try {
@@ -447,9 +457,9 @@ const PlanDetail = () => {
         _contentVersion: contentVersion,
         title: formData.title.trim(),
         description: formData.description,
-        creditCost: Number(formData.creditCost) || 0,
+        // Legacy creditCost and originalPrice are deliberately NOT sent: existing
+        // plans keep their stored values and the empty-offer fallback keeps working.
         offerPrice: formData.offerPrice === '' ? null : Number(formData.offerPrice),
-        originalPrice: formData.originalPrice === '' ? null : Number(formData.originalPrice),
         commissionBaseAmount: formData.commissionBaseAmount ? Number(formData.commissionBaseAmount) : null,
         categoryId: formData.categoryId || null,
         progressTarget: Number(formData.progressTarget) || 100,
@@ -823,37 +833,22 @@ const PlanDetail = () => {
             </select>
           </div>
 
-          {/* Pricing & payment — credits (wallet) and direct UPI (INR) are separate methods */}
+          {/* Pricing & payment — two independent denominations */}
           <GroupHeading
             title="Pricing & payment"
-            description="Credits are deducted from the client's wallet. The direct UPI price is a separate payment in rupees. Setting one does not change the other."
+            description="Base Price is charged in INR for UPI orders. Offer Price is deducted in Credits for credits orders. They are independent: nothing is converted, discounted or compared between them."
           />
 
           <div style={{ padding: '14px 16px', backgroundColor: '#eff6ff', border: '1px solid #bfdbfe', borderRadius: '12px', marginBottom: '18px' }}>
             <p style={{ fontSize: '12.5px', color: '#1e3a8a', margin: 0, lineHeight: 1.6 }}>
-              <strong>Base price</strong> — the regular credit price, also used as the crossed-out price on the Marketplace card.
-              <br /><strong>Offer price</strong> — optional; the credits actually deducted. When empty, the base price is charged.
-              <br /><strong>Strike-through reference</strong> — optional; only changes the crossed-out amount in the cart and task view, never what is charged.
+              <strong>Base Price (INR)</strong> — the UPI price. Leave empty to disable UPI checkout for this plan; the format is at least ₹1 with up to two decimals.
+              <br /><strong>Offer Price (Credits)</strong> — the credits deducted at checkout. When empty, the plan's existing credit price is charged.
+              {plan?.creditCost ? <><br /><strong>Existing credit price:</strong> {plan.creditCost} credits (unchanged by this editor).</> : null}
             </p>
           </div>
 
-          <div className="gva-plan-grid gva-plan-grid--3" style={{ marginBottom: '16px' }}>
-            <Field label="Base price (credits) *" help="Regular price in credits. Also the crossed-out reference when an offer price is set.">
-              <input type="number" inputMode="numeric" value={formData.creditCost} onChange={(e) => handleInputChange('creditCost', e.target.value)} style={fieldInputStyle} />
-            </Field>
-            <Field label="Offer price (credits)" help="Optional sale price in credits — this is the amount actually charged.">
-              <input type="number" inputMode="numeric" value={formData.offerPrice} onChange={(e) => handleInputChange('offerPrice', e.target.value)} placeholder="Same as base price" style={fieldInputStyle} />
-            </Field>
-            <Field label="Strike-through reference (credits)" help="Optional. Shown crossed out in the cart and task view when higher than the charged price.">
-              <input type="number" inputMode="numeric" value={formData.originalPrice} onChange={(e) => handleInputChange('originalPrice', e.target.value)} placeholder="Not shown" style={fieldInputStyle} />
-            </Field>
-          </div>
-
-          <div style={{ padding: '16px', backgroundColor: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '14px', marginBottom: '8px' }}>
-            <Field
-              label="Direct UPI price (INR)"
-              help="A separate payment method charged in rupees, outside the credit wallet. Leave empty to disable direct UPI checkout for this plan."
-            >
+          <div className="gva-plan-grid gva-plan-grid--2" style={{ marginBottom: '16px' }}>
+            <Field label="Base Price (INR)" help="Charged in rupees for UPI orders. Not converted from credits. Leave empty to disable UPI checkout.">
               <div style={{ position: 'relative' }}>
                 <span style={{ position: 'absolute', left: '15px', top: '50%', transform: 'translateY(-50%)', fontSize: '15px', fontWeight: '700', color: '#64748b', pointerEvents: 'none' }}>₹</span>
                 <input
@@ -863,13 +858,19 @@ const PlanDetail = () => {
                   step="0.01"
                   value={formData.upiPrice}
                   onChange={(e) => handleInputChange('upiPrice', e.target.value)}
-                  placeholder="e.g. 2499"
+                  placeholder="e.g. 600"
                   style={{ ...fieldInputStyle, paddingLeft: '36px' }}
                 />
               </div>
             </Field>
-            <p style={fieldHelpStyle}>Minimum ₹1, up to 2 decimals. Paying by UPI does not deduct credits.</p>
+            <Field label="Offer Price (Credits)" help="Deducted in credits at checkout. Not converted from rupees. Leave empty to use the existing credit price.">
+              <input type="number" inputMode="numeric" min="1" step="1" value={formData.offerPrice} onChange={(e) => handleInputChange('offerPrice', e.target.value)} placeholder="e.g. 500" style={fieldInputStyle} />
+            </Field>
           </div>
+
+          <p style={{ ...fieldHelpStyle, marginBottom: '16px' }}>
+            Minimum ₹1, up to 2 decimals for Base Price. Paying by UPI does not deduct credits. Pricing changes stay in draft until you publish.
+          </p>
 
           {/* Campaign details — customer-facing estimate vs internal progress target */}
           <GroupHeading

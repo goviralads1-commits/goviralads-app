@@ -2638,6 +2638,7 @@ router.post('/tasks/assign', async (req, res) => {
       featureImage, 
       offerPrice, 
       originalPrice, 
+      upiPrice,
       countdownEndDate,
       planMedia,
       progressTarget,
@@ -2678,7 +2679,35 @@ router.post('/tasks/assign', async (req, res) => {
       
       // 1. Plan Required Fields
       if (!title || title.trim().length === 0) return res.status(400).json({ error: 'PLAN VALIDATION FAILED: Title is required for marketplace listings.' });
-      if (creditCost === undefined || creditCost === null) return res.status(400).json({ error: 'PLAN VALIDATION FAILED: Base Credit Cost is required for marketplace listings.' });
+      // PRICING: two independent denominations.
+      //   Base Price (INR)      -> upiPrice    (optional; no conversion)
+      //   Offer Price (Credits) -> offerPrice  (also becomes creditCost on new plans)
+      // Never derive one from the other.
+      let planUpiPrice = null;
+      if (upiPrice !== undefined && upiPrice !== null && upiPrice !== '') {
+        const parsedUpiPrice = Number(upiPrice);
+        if (!Number.isFinite(parsedUpiPrice) || parsedUpiPrice < 1
+          || Math.abs(parsedUpiPrice * 100 - Math.round(parsedUpiPrice * 100)) > 0.000001) {
+          return res.status(400).json({ error: 'PLAN VALIDATION FAILED: Base Price must be at least ₹1 with no more than two decimal places.' });
+        }
+        planUpiPrice = parsedUpiPrice;
+      }
+
+      let planOfferPrice;
+      if (offerPrice !== undefined && offerPrice !== null && offerPrice !== '') {
+        const parsedOfferPrice = Number(offerPrice);
+        if (!Number.isFinite(parsedOfferPrice) || parsedOfferPrice <= 0) {
+          return res.status(400).json({ error: 'PLAN VALIDATION FAILED: Offer Price must be a positive number of credits.' });
+        }
+        planOfferPrice = parsedOfferPrice;
+      }
+
+      // New plans take creditCost from the validated Offer Price. Existing plans
+      // are untouched by this branch because it only runs on create.
+      const planCreditCost = planOfferPrice !== undefined ? planOfferPrice : Number(creditCost);
+      if (!Number.isFinite(planCreditCost) || planCreditCost < 0) {
+        return res.status(400).json({ error: 'PLAN VALIDATION FAILED: Offer Price (credits) is required for marketplace listings.' });
+      }
       if (!progressTarget || progressTarget <= 0) return res.status(400).json({ error: 'PLAN VALIDATION FAILED: Progress Target Goal is required for marketplace listings.' });
 
       // 2. Plan Forbidden Fields
@@ -2746,7 +2775,7 @@ router.post('/tasks/assign', async (req, res) => {
         clientId: null,
         title: title.trim(),
         description: description || '',
-        creditCost: Number(creditCost) || 0,
+        creditCost: planCreditCost,
         creditsUsed: 0, 
         priority: priority || 'Medium',
         startDate: null, 
@@ -2766,7 +2795,8 @@ router.post('/tasks/assign', async (req, res) => {
         targetClients: (Array.isArray(targetClients) && targetClients.length > 0) ? targetClients : null,
         featureImage: featureImage || undefined,
         planMedia: planMedia || undefined,
-        offerPrice: offerPrice !== undefined && offerPrice !== '' ? Number(offerPrice) : undefined,
+        offerPrice: planOfferPrice,
+        upiPrice: planUpiPrice,
         originalPrice: originalPrice !== undefined && originalPrice !== '' ? Number(originalPrice) : undefined,
         countdownEndDate: countdownEndDate ? new Date(countdownEndDate) : undefined,
         progressTarget: Number(progressTarget) || 100,
@@ -3613,6 +3643,7 @@ router.get('/plans', async (req, res) => {
         isActivePlan: p.isActivePlan,
         originalPrice: p.originalPrice,
         offerPrice: p.offerPrice,
+        upiPrice: p.upiPrice,
         visibility: p.visibility || 'PUBLIC',
         allowedClients: (p.allowedClients || []).map(c => ({
           id: c._id.toString(),

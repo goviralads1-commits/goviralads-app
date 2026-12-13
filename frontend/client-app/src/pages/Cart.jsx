@@ -9,6 +9,14 @@ import { invalidate } from '../services/smartCache';
 import { useOrderNotifications } from '../context/OrderNotificationsContext';
 import { notifyOrdersChanged } from '../services/orderNotifications';
 
+// A payment method is only offered when its price is a real payable amount.
+// These mirror the backend guards exactly (validCreditPrice: any positive
+// number; upiPrice: at least ₹1 with at most two decimals) and never
+// recalculate or substitute a price.
+const hasPayableCredits = (value) => typeof value === 'number' && Number.isFinite(value) && value > 0;
+const hasPayableUpi = (value) => typeof value === 'number' && Number.isFinite(value) && value >= 1
+  && Math.abs(value * 100 - Math.round(value * 100)) < 0.000001;
+
 const Cart = () => {
   const navigate = useNavigate();
   const { pausePopups, getOrderPaymentWindow, orders, presented } = useOrderNotifications();
@@ -108,13 +116,23 @@ const Cart = () => {
       const mergedItems = cartItems.map(item => {
         const plan = plansMap[item.id];
         if (!plan) throw new Error(`${item.title} is no longer available. Remove it before checkout.`);
+        // Quote-only and externally billed Plans never reach the cart. A stale
+        // entry from an older build is refused here instead of showing a
+        // zero-credit total that the server would reject anyway.
+        if (plan.purchaseMode && plan.purchaseMode !== 'DIRECT') {
+          throw new Error(`${item.title} is not available for online checkout. Remove it from your cart to continue.`);
+        }
         return { ...item, ...plan, id: item.id, quantity: item.quantity,
           price: plan.offerPrice ?? plan.creditCost ?? 0, upiPrice: plan.upiPrice ?? null };
       });
 
       setModalItems(mergedItems);
       refreshCartPlans(plans);
-      setPaymentMethod('WALLET');
+      // Open on a method that can actually be paid, so a plan without a Credits
+      // price never starts on a disabled option.
+      const creditsPayable = mergedItems.every(item => hasPayableCredits(item.price));
+      const upiPayable = mergedItems.every(item => hasPayableUpi(item.upiPrice));
+      setPaymentMethod(creditsPayable ? 'WALLET' : (upiPayable ? 'UPI' : 'WALLET'));
       
       // Open only if data exists
       if (mergedItems.length > 0) {
@@ -309,13 +327,20 @@ const Cart = () => {
   };
 
   const creditTotal = modalItems.reduce((sum, item) => sum + item.price * item.quantity, 0);
-  const upiAvailable = modalItems.length > 0 && modalItems.every(item => typeof item.upiPrice === 'number' && item.upiPrice > 0);
+  // Each method is offered only when every item carries a real payable price
+  // for it. These checks only gate visibility; creditTotal/upiTotal below keep
+  // the existing amounts untouched.
+  const creditsAvailable = modalItems.length > 0 && modalItems.every(item => hasPayableCredits(item.price));
+  const upiAvailable = modalItems.length > 0 && modalItems.every(item => hasPayableUpi(item.upiPrice));
   const upiTotal = upiAvailable ? Math.round(modalItems.reduce((sum, item) => sum + item.upiPrice * item.quantity, 0) * 100) / 100 : null;
   const formatSelected = value => value == null ? 'Unavailable' : paymentMethod === 'UPI'
     ? `₹${value.toLocaleString('en-IN', { maximumFractionDigits: 2 })}` : `${value.toLocaleString()} credits`;
-  const selectedTotal = paymentMethod === 'UPI' ? upiTotal : creditTotal;
+  const selectedTotal = paymentMethod === 'UPI' ? upiTotal : (creditsAvailable ? creditTotal : null);
   const payableCredits = showConfirmModal ? creditTotal : cartTotal;
   const insufficientBalance = walletBalance !== null && walletBalance < payableCredits;
+  // Page-level mirror of the checkout gate: a Credits figure is only meaningful
+  // when every cart line has a payable Credits price. Display only.
+  const cartCreditsAvailable = cartItems.length > 0 && cartItems.every(item => hasPayableCredits(item.price));
 
   const closeConfirmModal = () => {
     if (purchasing) return;
@@ -329,11 +354,13 @@ const Cart = () => {
   // non-empty cart. Links, instructions and files are shared in the Task View
   // chat once the order is approved.
   const isFormValid = modalItems.length > 0 && (paymentMethod === 'UPI'
-    ? upiAvailable : !balanceLoading && !balanceError && walletBalance !== null && !insufficientBalance);
+    ? upiAvailable : creditsAvailable && !balanceLoading && !balanceError && walletBalance !== null && !insufficientBalance);
 
   const formHint = (() => {
     if (modalItems.length === 0) return 'Add at least one plan to checkout.';
+    if (!creditsAvailable && !upiAvailable) return 'No payment method is configured for this plan yet. Please contact support before ordering.';
     if (paymentMethod === 'UPI' && !upiAvailable) return 'Direct UPI prices are awaiting Admin configuration.';
+    if (paymentMethod === 'WALLET' && !creditsAvailable) return 'Credits payment is not configured for this plan. Pay via UPI instead.';
     if (paymentMethod === 'WALLET' && balanceError) return balanceError;
     if (paymentMethod === 'WALLET' && balanceLoading) return 'Checking your available credits…';
     if (paymentMethod === 'WALLET' && insufficientBalance) {
@@ -423,14 +450,13 @@ const Cart = () => {
                       <span style={{ fontSize: '12px', color: '#6c757d' }}>{item.categoryName}</span>
                     )}
                     <div style={{ marginTop: '8px', display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '0' }}>
-                        {item.originalPrice && item.originalPrice > item.price && (
-                          <span style={{ fontSize: '13px', color: '#adb5bd', textDecoration: 'line-through', marginRight: '8px' }}>
-                            {item.originalPrice} credits
-                          </span>
-                        )}
-                        <span style={{ fontSize: '16px', fontWeight: '700', color: '#28a745' }}>
-                          {item.price} credits
+                      <div style={{ display: 'flex', alignItems: 'baseline', gap: '6px' }}>
+                        {/* Credits is one independent payment option; the UPI amount is
+                            rendered separately below in rupees. No strike-through or
+                            discount is shown between the two denominations. */}
+                        <span style={{ fontSize: '12px', fontWeight: '600', color: '#6c757d' }}>Credits Payment</span>
+                        <span style={{ fontSize: '16px', fontWeight: '700', color: hasPayableCredits(item.price) ? '#28a745' : '#6c757d' }}>
+                          {hasPayableCredits(item.price) ? `${item.price} credits` : 'Unavailable'}
                         </span>
                       </div>
                       {/* Quantity Controls */}
@@ -463,7 +489,7 @@ const Cart = () => {
                     </div>
                     <DirectUpiPrice plan={item} />
                     {/* Per-item subtotal */}
-                    {(item.quantity || 1) > 1 && (
+                    {(item.quantity || 1) > 1 && hasPayableCredits(item.price) && (
                       <p style={{ fontSize: '13px', fontWeight: '600', color: '#6c757d', margin: '6px 0 0 0' }}>
                         Subtotal: {((item.price || 0) * (item.quantity || 1)).toLocaleString()} credits
                       </p>
@@ -488,7 +514,7 @@ const Cart = () => {
             </div>
 
             {/* Wallet Balance Warning */}
-            {insufficientBalance && (
+            {cartCreditsAvailable && insufficientBalance && (
               <div style={{ 
                 padding: '16px 20px', backgroundColor: '#fef2f2', borderRadius: '14px', 
                 border: '1px solid #fecaca', marginBottom: '20px'
@@ -518,10 +544,12 @@ const Cart = () => {
               
               <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '12px' }}>
                 <span style={{ color: '#6c757d' }}>Items ({cartItems.reduce((sum, i) => sum + (i.quantity || 1), 0)})</span>
-                <span style={{ fontWeight: '600', color: '#1a1a2e' }}>{cartTotal.toLocaleString()} credits</span>
+                <span style={{ fontWeight: '600', color: cartCreditsAvailable ? '#1a1a2e' : '#6c757d' }}>
+                  {cartCreditsAvailable ? `${cartTotal.toLocaleString()} credits` : 'Credits unavailable'}
+                </span>
               </div>
               
-              {walletBalance !== null && (
+              {cartCreditsAvailable && walletBalance !== null && (
                 <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '12px' }}>
                   <span style={{ color: '#6c757d' }}>Available Credits</span>
                   <span style={{ fontWeight: '600', color: walletBalance >= cartTotal ? '#28a745' : '#dc3545' }}>
@@ -532,7 +560,9 @@ const Cart = () => {
 
               <div style={{ borderTop: '2px solid #f1f3f5', paddingTop: '16px', marginTop: '16px', display: 'flex', justifyContent: 'space-between' }}>
                 <span style={{ fontSize: '18px', fontWeight: '700', color: '#1a1a2e' }}>Total</span>
-                <span style={{ fontSize: '24px', fontWeight: '800', color: '#28a745' }}>{cartTotal.toLocaleString()} credits</span>
+                <span style={{ fontSize: '24px', fontWeight: '800', color: cartCreditsAvailable ? '#28a745' : '#6c757d' }}>
+                  {cartCreditsAvailable ? `${cartTotal.toLocaleString()} credits` : 'Credits unavailable'}
+                </span>
               </div>
             </div>
           </>
@@ -550,7 +580,9 @@ const Cart = () => {
           <div style={{ maxWidth: '680px', margin: '0 auto', display: 'flex', alignItems: 'center', gap: '16px' }}>
             <div style={{ flex: 1 }}>
               <div style={{ fontSize: '13px', color: '#6c757d', marginBottom: '2px' }}>Total ({cartItems.reduce((sum, i) => sum + (i.quantity || 1), 0)} items)</div>
-              <div style={{ fontSize: '24px', fontWeight: '800', color: '#28a745' }}>{cartTotal.toLocaleString()} credits</div>
+              <div style={{ fontSize: '24px', fontWeight: '800', color: cartCreditsAvailable ? '#28a745' : '#6c757d' }}>
+                {cartCreditsAvailable ? `${cartTotal.toLocaleString()} credits` : 'Credits unavailable'}
+              </div>
             </div>
             <button
               onClick={handleProceedToCheckout}
@@ -619,7 +651,9 @@ const Cart = () => {
                     {modalItems.map(item => (
                       <div key={item.id} className="cart-summary-row">
                         <span>{item.title}{(item.quantity || 1) > 1 ? ` ×${item.quantity}` : ''}</span>
-                        <span>{formatSelected(paymentMethod === 'UPI' ? (item.upiPrice == null ? null : Math.round(item.upiPrice * item.quantity * 100) / 100) : item.price * item.quantity)}</span>
+                        <span>{formatSelected(paymentMethod === 'UPI'
+                          ? (item.upiPrice == null ? null : Math.round(item.upiPrice * item.quantity * 100) / 100)
+                          : (hasPayableCredits(item.price) ? item.price * item.quantity : null))}</span>
                       </div>
                     ))}
                     <div className="cart-summary-total">
@@ -633,7 +667,9 @@ const Cart = () => {
                   <details key={item.id} style={{ marginBottom: 12 }}>
                     <summary>{item.title} — scope and conditions</summary>
                     <DirectUpiPrice plan={item} />
-                    <p>Credit price: {item.price.toLocaleString()} credits per package</p>
+                    <p>{hasPayableCredits(item.price)
+                      ? `Credits Payment: ${item.price.toLocaleString()} credits per package`
+                      : 'Credits Payment: not configured for this plan'}</p>
                     <PlanTerms plan={item} showScope />
                   </details>
                 ))}
@@ -650,20 +686,23 @@ const Cart = () => {
                     <button
                       type="button"
                       role="radio"
-                      aria-checked={paymentMethod === 'WALLET'}
-                      onClick={() => { setPaymentMethod('WALLET'); setSubmitError(''); }}
-                      disabled={purchasing || planUpi.loading}
-                      className={`cart-pay${paymentMethod === 'WALLET' ? ' cart-pay--on' : ''}`}
+                      aria-checked={paymentMethod === 'WALLET' && creditsAvailable}
+                      aria-disabled={!creditsAvailable}
+                      onClick={() => { if (!creditsAvailable) return; setPaymentMethod('WALLET'); setSubmitError(''); }}
+                      disabled={purchasing || planUpi.loading || !creditsAvailable}
+                      className={`cart-pay${paymentMethod === 'WALLET' && creditsAvailable ? ' cart-pay--on' : ''}${!creditsAvailable ? ' cart-pay--off' : ''}`}
                     >
                       <span className="cart-pay-icon" aria-hidden="true">💳</span>
                       <span className="cart-pay-body">
                         <span className="cart-pay-title">Pay via Wallet</span>
                         <span className="cart-pay-sub">
-                          {balanceLoading
-                            ? 'Checking your balance…'
-                            : walletBalance === null
-                              ? 'Subscription and wallet credits'
-                              : `${walletBalance.toLocaleString()} credits available`}
+                          {!creditsAvailable
+                            ? 'Credits price is not configured for this plan'
+                            : balanceLoading
+                              ? 'Checking your balance…'
+                              : walletBalance === null
+                                ? 'Subscription and wallet credits'
+                                : `${walletBalance.toLocaleString()} credits available`}
                         </span>
                         {(walletParts.subscriptionCredits > 0 || walletParts.walletCredits > 0) && (
                           <span className="cart-pay-meta">
@@ -671,14 +710,14 @@ const Cart = () => {
                           </span>
                         )}
                         <span className="cart-pay-meta">Subscription credits are used first, then wallet credits.</span>
-                        {insufficientBalance && (
+                        {creditsAvailable && insufficientBalance && (
                           <span className="cart-pay-warn">
                             Need {(payableCredits - walletBalance).toLocaleString()} more credits for this order.
                           </span>
                         )}
                         {balanceError && <span className="cart-pay-warn">{balanceError}</span>}
                       </span>
-                      <span className="cart-pay-flag">{paymentMethod === 'WALLET' ? 'Selected' : ''}</span>
+                      <span className="cart-pay-flag">{paymentMethod === 'WALLET' && creditsAvailable ? 'Selected' : ''}</span>
                     </button>
 
                     {balanceError && (
@@ -690,10 +729,11 @@ const Cart = () => {
                     <button
                       type="button"
                       role="radio"
-                      aria-checked={paymentMethod === 'UPI'}
-                      onClick={() => { setPaymentMethod('UPI'); setSubmitError(''); }}
+                      aria-checked={paymentMethod === 'UPI' && upiAvailable}
+                      aria-disabled={!upiAvailable}
+                      onClick={() => { if (!upiAvailable) return; setPaymentMethod('UPI'); setSubmitError(''); }}
                       disabled={purchasing || planUpi.loading || !upiAvailable}
-                      className={`cart-pay${paymentMethod === 'UPI' ? ' cart-pay--on' : ''}`}
+                      className={`cart-pay${paymentMethod === 'UPI' && upiAvailable ? ' cart-pay--on' : ''}${!upiAvailable ? ' cart-pay--off' : ''}`}
                     >
                       <span className="cart-pay-icon" aria-hidden="true">📲</span>
                       <span className="cart-pay-body">
@@ -705,7 +745,7 @@ const Cart = () => {
                           Nothing is deducted now. Tasks are created only after an admin verifies the payment.
                         </span>
                       </span>
-                      <span className="cart-pay-flag">{paymentMethod === 'UPI' ? 'Selected' : ''}</span>
+                      <span className="cart-pay-flag">{paymentMethod === 'UPI' && upiAvailable ? 'Selected' : ''}</span>
                     </button>
 
                     <button

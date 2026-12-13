@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
 import Header from '../components/Header';
-import PlanTerms, { DirectUpiPrice } from '../components/PlanTerms';
+import PlanTerms from '../components/PlanTerms';
 import api from '../services/api';
 import DOMPurify from 'dompurify';
 import { useCart } from '../context/CartContext';
@@ -274,10 +274,26 @@ const PlanDetail = () => {
   const currentMedia = orderedMedia[currentMediaIdx];
   const currentVideoFailed = currentMedia?.type === 'video' && failedVideoUrl && currentMedia.url === failedVideoUrl;
   const countdown = formatCountdown(plan.countdownEndDate);
-  const hasDiscount = plan.offerPrice != null && plan.creditCost > 0 && plan.offerPrice < plan.creditCost;
-  const discountPercent = hasDiscount ? Math.round((1 - plan.offerPrice / plan.creditCost) * 100) : 0;
-  const saveAmount = hasDiscount ? (plan.creditCost - plan.offerPrice) : 0;
-  const displayPrice = plan.offerPrice ?? plan.creditCost ?? 0;
+  // Two independent price denominations. The credit price comes from the plan's
+  // credit fields; the UPI price is its own configured rupee amount. Neither is
+  // converted into the other, so no strike-through, discount percentage or savings
+  // comparison is derived between them.
+  const creditsPrice = plan.offerPrice != null
+    ? plan.offerPrice
+    : (plan.showCreditsToClient !== false ? (plan.creditCost ?? 0) : null);
+  const hasUpiPrice = typeof plan.upiPrice === 'number' && plan.upiPrice >= 1;
+  // Purchase mode decides whether this Plan can be checked out at all. A
+  // monthly EXTERNAL_BILLING Plan stays visible but is invoiced outside the
+  // app, so it never enters the cart; every other Plan is a normal checkout.
+  const purchaseMode = plan.purchaseMode === 'EXTERNAL_BILLING'
+    ? 'EXTERNAL_BILLING'
+    : 'DIRECT';
+  const canCheckoutOnline = purchaseMode === 'DIRECT';
+  const enquiryOnlyCopy = {
+    label: 'Monthly Service',
+    cta: 'Contact Us',
+    message: 'This Plan is billed monthly outside the app. There is no online checkout, subscription or automatic renewal for it.',
+  };
 
   // Admin-configured plan content. Empty values hide their sections entirely;
   // nothing is defaulted or invented for legacy plans.
@@ -509,48 +525,51 @@ const PlanDetail = () => {
             />
           )}
 
-          {/* Pricing Block */}
+          {/* Pricing Block — two independent payment options. Each amount is
+              charged in its own unit; nothing here is converted, struck through or
+              discounted against the other option. */}
           <div style={{ 
             padding: '20px 22px', backgroundColor: '#f8fafc', border: '1px solid #eef2f7', 
-            borderRadius: '18px', display: 'flex', alignItems: 'flex-end', justifyContent: 'space-between', 
-            flexWrap: 'wrap', gap: '12px' 
+            borderRadius: '18px' 
           }}>
-            <div>
-              <div style={{ fontSize: '12px', color: '#6c757d', marginBottom: '8px', fontWeight: '700', textTransform: 'uppercase', letterSpacing: '0.06em' }}>
-                Price
-              </div>
-              {plan.offerPrice != null ? (
-                <>
-                  <div style={{ display: 'flex', alignItems: 'baseline', gap: '10px', flexWrap: 'wrap' }}>
-                    <span style={{ fontSize: 'clamp(26px, 7vw, 36px)', fontWeight: '800', color: '#16a34a', lineHeight: 1.1 }}>
-                      {plan.offerPrice} <span style={{ fontSize: '15px', fontWeight: '600', color: '#15803d' }}>credits</span>
-                    </span>
-                    {plan.creditCost && plan.offerPrice < plan.creditCost && (
-                      <span style={{ fontSize: '16px', color: '#94a3b8', textDecoration: 'line-through', fontWeight: '500' }}>
-                        {plan.creditCost}
-                      </span>
-                    )}
-                  </div>
-                  {saveAmount > 0 && (
-                    <div style={{ fontSize: '13px', color: '#16a34a', fontWeight: '600', marginTop: '6px' }}>
-                      You save {saveAmount} credits
-                    </div>
-                  )}
-                </>
-              ) : plan.showCreditsToClient !== false ? (
-                <span style={{ fontSize: 'clamp(26px, 7vw, 36px)', fontWeight: '800', color: '#16a34a' }}>
-                  {plan.creditCost || 0} <span style={{ fontSize: '15px', fontWeight: '600', color: '#15803d' }}>credits</span>
-                </span>
-              ) : null}
+            <div style={{ fontSize: '12px', color: '#6c757d', marginBottom: '12px', fontWeight: '700', textTransform: 'uppercase', letterSpacing: '0.06em' }}>
+              {canCheckoutOnline ? 'Payment Options' : enquiryOnlyCopy.label}
             </div>
-            {hasDiscount && (
-              <div style={{ padding: '8px 14px', backgroundColor: '#fee2e2', color: '#b91c1c', borderRadius: '12px', fontSize: '13px', fontWeight: '800' }}>
-                {discountPercent}% OFF
-              </div>
+            {!canCheckoutOnline && (
+              <p style={{ margin: 0, fontSize: 14, color: '#475569', lineHeight: 1.6 }}>
+                {enquiryOnlyCopy.message}
+              </p>
+            )}
+            {canCheckoutOnline && (
+            <>
+            <div style={{ display: 'grid', gap: '12px' }}>
+              {creditsPrice != null && (
+                <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }}>
+                  <span style={{ fontSize: '13px', fontWeight: '700', color: '#475569' }}>Credits Payment</span>
+                  <span style={{ fontSize: 'clamp(22px, 6vw, 30px)', fontWeight: '800', color: '#16a34a', lineHeight: 1.1 }}>
+                    {creditsPrice.toLocaleString('en-IN')} <span style={{ fontSize: '14px', fontWeight: '600', color: '#15803d' }}>Credits</span>
+                  </span>
+                </div>
+              )}
+              {hasUpiPrice && (
+                <div style={{ 
+                  display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap',
+                  borderTop: creditsPrice != null ? '1px solid #e2e8f0' : 'none', paddingTop: creditsPrice != null ? '12px' : 0
+                }}>
+                  <span style={{ fontSize: '13px', fontWeight: '700', color: '#475569' }}>UPI Payment</span>
+                  <span style={{ fontSize: 'clamp(22px, 6vw, 30px)', fontWeight: '800', color: '#0f172a', lineHeight: 1.1 }}>
+                    ₹{plan.upiPrice.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                  </span>
+                </div>
+              )}
+            </div>
+            <p style={{ margin: '12px 0 0', fontSize: 12, color: '#94a3b8', lineHeight: 1.5 }}>
+              Two independent payment options — credits and rupees are never converted into each other.
+            </p>
+            </>
             )}
           </div>
 
-          <DirectUpiPrice plan={plan} />
           <PlanTerms plan={plan} />
           {/* Legacy public notes stay visible without duplicating the structured list */}
           {plan.publicNotes && (
@@ -817,25 +836,53 @@ const PlanDetail = () => {
       <div className="plan-sticky-bar">
         <div className="plan-sticky-inner">
           <div className="plan-bar-price">
-            <div style={{ fontSize: '11px', color: '#64748b', fontWeight: '600', marginBottom: '2px' }}>Total Price</div>
-            <div style={{ fontSize: '20px', fontWeight: '800', color: '#16a34a', lineHeight: 1.1, whiteSpace: 'nowrap' }}>
-              {displayPrice} <span style={{ fontSize: '12px', fontWeight: '600', color: '#15803d' }}>credits</span>
+            <div style={{ fontSize: '11px', color: '#64748b', fontWeight: '600', marginBottom: '2px' }}>
+              {canCheckoutOnline ? 'Payment Options' : enquiryOnlyCopy.label}
             </div>
+            {!canCheckoutOnline && (
+              <div style={{ fontSize: '12px', fontWeight: '700', color: '#0f172a', lineHeight: 1.3, maxWidth: '190px' }}>
+                Invoiced monthly
+              </div>
+            )}
+            {canCheckoutOnline && creditsPrice != null && (
+              <div style={{ fontSize: '15px', fontWeight: '800', color: '#16a34a', lineHeight: 1.2, whiteSpace: 'nowrap' }}>
+                {creditsPrice.toLocaleString('en-IN')} <span style={{ fontSize: '11px', fontWeight: '600', color: '#15803d' }}>credits</span>
+              </div>
+            )}
+            {canCheckoutOnline && hasUpiPrice && (
+              <div style={{ fontSize: '13px', fontWeight: '800', color: '#0f172a', lineHeight: 1.2, whiteSpace: 'nowrap' }}>
+                ₹{plan.upiPrice.toLocaleString('en-IN', { maximumFractionDigits: 2 })} <span style={{ fontSize: '10px', fontWeight: '600', color: '#64748b' }}>UPI</span>
+              </div>
+            )}
           </div>
 
-          <button
-            type="button"
-            className="plan-bar-btn plan-bar-chat"
-            onClick={handleOpenChat}
-            title="Chat with us about this plan"
-          >
-            <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-              <path d="M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2z" />
-            </svg>
-            Chat Now
-          </button>
+          {canCheckoutOnline && (
+            <button
+              type="button"
+              className="plan-bar-btn plan-bar-chat"
+              onClick={handleOpenChat}
+              title="Chat with us about this plan"
+            >
+              <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2z" />
+              </svg>
+              Chat Now
+            </button>
+          )}
 
-          {bookingClosed ? (
+          {!canCheckoutOnline ? (
+            <button
+              type="button"
+              className="plan-bar-btn plan-bar-book"
+              onClick={handleOpenChat}
+              title="Contact us about monthly billing"
+            >
+              <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2z" />
+              </svg>
+              {enquiryOnlyCopy.cta}
+            </button>
+          ) : bookingClosed ? (
             <div className="plan-bar-btn plan-bar-closed" role="status" aria-live="polite">
               <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
                 <circle cx="12" cy="12" r="9" />

@@ -1,5 +1,5 @@
 const express = require('express');
-const { creditPrice, upiPrice, publicCommerce, serviceSnapshot, clientOrderItems } = require('../utils/planCommerce');
+const { validCreditPrice, upiPrice, nonDirectPurchaseError, publicCommerce, serviceSnapshot, clientOrderItems } = require('../utils/planCommerce');
 const mongoose = require('mongoose');
 const crypto = require('crypto');
 const Wallet = require('../models/Wallet');
@@ -291,6 +291,8 @@ async function buildPlanPurchaseDraft(rawItems, clientId) {
     if (!plan.isListedInPlans) return { error: `${plan.title} is not a purchasable plan`, status: 400 };
     if (plan.clientId !== null) return { error: `${plan.title} is no longer available`, status: 400 };
     if (!plan.isActivePlan) return { error: `${plan.title} is not active`, status: 400 };
+    const modeError = nonDirectPurchaseError(plan);
+    if (modeError) return { ...modeError, status: 400 };
     if (upiPrice(plan) === null) return { error: `Direct UPI pricing for ${plan.title} is awaiting Admin configuration. Credit purchase remains available.`, status: 400 };
 
     const visibility = plan.visibility || 'PUBLIC';
@@ -5524,7 +5526,10 @@ router.post('/cart/payment-intent', async (req, res) => {
 
     const draft = await buildPlanPurchaseDraft(items, clientId);
     if (draft.error) {
-      return res.status(draft.status || 400).json({ error: draft.error });
+      return res.status(draft.status || 400).json({
+        error: draft.error,
+        ...(draft.code ? { code: draft.code } : {}),
+      });
     }
     if (req.body.expectedTotal !== undefined && req.body.expectedTotal !== draft.totalPrice) {
       return res.status(409).json({ error: 'UPI pricing changed. Reload your cart and review the current price.' });
@@ -5688,6 +5693,10 @@ router.post('/purchase-cart', async (req, res) => {
       if (!plan.isActivePlan) {
         return res.status(400).json({ error: `${plan.title} is not active` });
       }
+      const modeError = nonDirectPurchaseError(plan);
+      if (modeError) {
+        return res.status(400).json(modeError);
+      }
       const visibility = plan.visibility || 'PUBLIC';
       if (visibility === 'HIDDEN') {
         return res.status(400).json({ error: `${plan.title} is not available` });
@@ -5723,7 +5732,18 @@ router.post('/purchase-cart', async (req, res) => {
       }
 
       const quantity = Math.max(1, parseInt(item.quantity) || 1);
-      const unitPrice = creditPrice(plan);
+      // CREDITS CHECKOUT GUARD: this endpoint spends credits, so the Plan must
+      // carry a real credit price. Hiding the Credits option in the client is a
+      // display concern only; a crafted request must be refused here. UPI is a
+      // separate endpoint (POST /cart/payment-intent) priced by upiPrice and is
+      // deliberately unaffected.
+      const unitPrice = validCreditPrice(plan);
+      if (unitPrice === null) {
+        return res.status(400).json({
+          error: `${plan.title} is not available for credit checkout because it has no credit price.`,
+          code: 'PLAN_CREDITS_PRICE_MISSING',
+        });
+      }
       const itemTotalPrice = unitPrice * quantity;
       totalPrice += itemTotalPrice;
 

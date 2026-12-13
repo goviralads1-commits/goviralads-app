@@ -1,7 +1,6 @@
 import React, { useState, useEffect, useLayoutEffect, useCallback, useRef } from 'react';
 import { useNavigate, useLocation, useSearchParams } from 'react-router-dom';
 import Header from '../components/Header';
-import { DirectUpiPrice } from '../components/PlanTerms';
 import api from '../services/api';
 import DOMPurify from 'dompurify';
 import { useCart } from '../context/CartContext';
@@ -628,9 +627,20 @@ const Plans = () => {
               // Use thumbnail for videos, direct URL for images; fall back to featureImage
               // when a video thumbnail cannot be derived (never renders a broken cover)
               const displayUrl = coverMedia ? (getMediaDisplayUrl(coverMedia) || plan.featureImage || null) : (plan.featureImage || null);
-              const hasDiscount = plan.offerPrice != null && plan.creditCost > 0 && plan.offerPrice < plan.creditCost;
-              const discountPercent = hasDiscount ? Math.round((1 - plan.offerPrice / plan.creditCost) * 100) : 0;
-              const saveAmount = hasDiscount ? (plan.creditCost - plan.offerPrice) : 0;
+              // Two independent price denominations. The credit price and the UPI rupee
+              // price are each shown in their own unit — never converted, struck
+              // through or discounted against each other.
+              const creditsPrice = plan.offerPrice != null
+                ? plan.offerPrice
+                : (plan.showCreditsToClient !== false ? (plan.creditCost ?? 0) : null);
+              const hasUpiPrice = typeof plan.upiPrice === 'number' && plan.upiPrice >= 1;
+              // Monthly EXTERNAL_BILLING Plans are never checked out; the card
+              // offers the Plan Support conversation instead of Add. Every other
+              // Plan is a normal fixed-price checkout.
+              const purchaseMode = plan.purchaseMode === 'EXTERNAL_BILLING'
+                ? 'EXTERNAL_BILLING'
+                : 'DIRECT';
+              const canCheckoutOnline = purchaseMode === 'DIRECT';
               
               // Premium gradient backgrounds for no-image fallback
               const premiumGradients = [
@@ -787,8 +797,8 @@ const Plans = () => {
 
                   {/* Content Section - Compact Typography */}
                   <div style={{ padding: viewMode === 'list' ? '14px 16px' : '12px 14px 14px', flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' }}>
-                    {/* Row 1 — category on the left, countdown and offer badge on the right. */}
-                    {(plan.categoryName || hasDiscount || countdown) && (
+                    {/* Row 1 — category on the left, countdown on the right. */}
+                    {(plan.categoryName || countdown) && (
                       <div style={{
                         display: 'flex', alignItems: 'center', justifyContent: 'space-between',
                         gap: '8px', marginBottom: '6px'
@@ -824,17 +834,6 @@ const Plans = () => {
                               {countdown}
                             </span>
                           )}
-                          {hasDiscount && (
-                            <span className="plan-offer" style={{
-                              display: 'inline-flex', alignItems: 'center',
-                              padding: '2px 8px', borderRadius: '999px',
-                              background: 'linear-gradient(135deg, #ef4444 0%, #dc2626 100%)',
-                              color: '#fff', fontSize: '10px', fontWeight: '700',
-                              letterSpacing: '0.02em', lineHeight: 1.6
-                            }}>
-                              {discountPercent}% OFF
-                            </span>
-                          )}
                         </div>
                       </div>
                     )}
@@ -865,7 +864,6 @@ const Plans = () => {
                       />
                     )}
 
-                    <DirectUpiPrice plan={plan} />
                     {(plan.estimatedResults || plan.campaignDurationDays || plan.allInclusive === true) && (
                       <p style={{ fontSize: 12, color: '#64748b', margin: '4px 0' }}>
                         {plan.campaignDurationDays ? `${plan.campaignDurationDays}-day campaign. ` : ''}
@@ -873,29 +871,37 @@ const Plans = () => {
                         {plan.allInclusive === true ? 'All-inclusive for the stated scope.' : ''}
                       </p>
                     )}
-                    {/* Row 3 — original price struck through, final price beside it. */}
-                    {(plan.offerPrice != null || plan.showCreditsToClient !== false) && (
-                      <div className="plan-prices" style={{ display: 'flex', alignItems: 'baseline', flexWrap: 'wrap', gap: '8px', marginBottom: '8px' }}>
-                        {hasDiscount && (
-                          <span className="plan-price-old" style={{ fontSize: '12.5px', color: '#94a3b8', textDecoration: 'line-through', fontWeight: '500' }}>
-                            {plan.creditCost} credits
-                          </span>
+                    {/* Two independent payment options, each shown in its own unit.
+                        No strike-through, discount percentage or savings comparison. */}
+                    {!canCheckoutOnline && (
+                      <div style={{ fontSize: 11.5, fontWeight: 700, color: '#6d28d9', marginBottom: '8px' }}>
+                        Monthly — billed outside the app
+                      </div>
+                    )}
+                    {(canCheckoutOnline && (creditsPrice != null || hasUpiPrice)) && (
+                      <div className="plan-prices" style={{ display: 'flex', flexDirection: 'column', gap: '2px', marginBottom: '8px' }}>
+                        {creditsPrice != null && (
+                          <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: '8px' }}>
+                            <span style={{ fontSize: '11.5px', fontWeight: '600', color: '#64748b' }}>Credits Payment</span>
+                            <span className="plan-price-final" style={{ fontSize: '16px', fontWeight: '800', color: '#0f172a', letterSpacing: '-0.02em', lineHeight: 1.2, whiteSpace: 'nowrap' }}>
+                              {creditsPrice.toLocaleString('en-IN')} credits
+                            </span>
+                          </div>
                         )}
-                        <span className="plan-price-final" style={{ fontSize: '18px', fontWeight: '800', color: '#0f172a', letterSpacing: '-0.02em', lineHeight: 1.2 }}>
-                          {plan.offerPrice ?? plan.creditCost ?? 0} credits
-                        </span>
+                        {hasUpiPrice && (
+                          <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: '8px' }}>
+                            <span style={{ fontSize: '11.5px', fontWeight: '600', color: '#64748b' }}>UPI Payment</span>
+                            <span style={{ fontSize: '15px', fontWeight: '800', color: '#0f172a', lineHeight: 1.2, whiteSpace: 'nowrap' }}>
+                              ₹{plan.upiPrice.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                            </span>
+                          </div>
+                        )}
                       </div>
                     )}
 
-                    {/* Row 4 — savings on the left, Details on the right. */}
+                    {/* Row 4 — Details on the right. */}
                     <div className="plan-save-row" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', marginBottom: '10px' }}>
-                      <div style={{ flex: 1, minWidth: 0 }}>
-                        {saveAmount > 0 && (
-                          <span className="plan-save" style={{ fontSize: '11.5px', color: '#16a34a', fontWeight: '700' }}>
-                            Save {saveAmount} credits
-                          </span>
-                        )}
-                      </div>
+                      <div style={{ flex: 1, minWidth: 0 }} />
                       <button
                         className="plan-details-btn"
                         onClick={(e) => { e.stopPropagation(); sessionStorage.setItem('plans_category', selectedCategory); sessionStorage.setItem('plans_scrollY', String(window.scrollY)); navigate(`/plans/${plan.id}`, { state: { category: selectedCategory, scrollY: window.scrollY } }); }}
@@ -979,7 +985,7 @@ const Plans = () => {
                             {plan.booking.statusText || 'Slots Booked'}
                           </span>
                         </div>
-                      ) : isInCart(plan.id || plan._id) && getCartItemQuantity(plan.id || plan._id) > 0 ? (
+                      ) : canCheckoutOnline && isInCart(plan.id || plan._id) && getCartItemQuantity(plan.id || plan._id) > 0 ? (
                         <div className="plan-qty">
                           <button
                             onClick={(e) => { e.stopPropagation(); handleQuantityChange(plan.id || plan._id, getCartItemQuantity(plan.id || plan._id) - 1); }}
@@ -1009,6 +1015,27 @@ const Plans = () => {
                             +
                           </button>
                         </div>
+                      ) : !canCheckoutOnline ? (
+                        <button
+                          onClick={(e) => { e.stopPropagation(); handleOpenChat(plan); }}
+                          className="plan-quote-btn"
+                          title="Contact us about monthly billing"
+                          style={{
+                            width: '100%', padding: '10px 8px',
+                            background: 'linear-gradient(135deg, #0f766e 0%, #115e59 100%)',
+                            color: '#fff',
+                            fontSize: '12px', fontWeight: '600', borderRadius: '10px', border: 'none',
+                            cursor: 'pointer',
+                            display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '4px',
+                            boxShadow: '0 4px 12px rgba(15, 118, 110, 0.3)',
+                            transition: 'all 0.2s', whiteSpace: 'nowrap'
+                          }}
+                        >
+                          <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                            <path d="M20 2H4c-1.1 0-2 .9-2 2v18l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2z" />
+                          </svg>
+                          Contact Us
+                        </button>
                       ) : (
                         <button
                           onClick={(e) => handleAddToCart(plan, e)}

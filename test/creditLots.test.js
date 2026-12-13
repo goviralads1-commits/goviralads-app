@@ -129,6 +129,9 @@ async function routeFixture(kind, { failIssue = false, failCommit = false } = {}
     NOTIFICATION_TYPES: {}, ENTITY_TYPES: {}, resolveApprovedRechargeCommission: () => null,
     billingService: { createInvoiceForRecharge: sideEffect }, createNotification: sideEffect,
     pushNotificationService: { sendToRole: sideEffect },
+    // Booking control is a read-only pre-check owned by its own service. These
+    // tests cover the accounting path, so it reports "open" and writes nothing.
+    planBookingService: { assertBookingOpenForPlans: async () => null },
   };
   const source = read(`src/routes/${kind === 'cart' ? 'client' : 'admin'}.js`);
   const route = kind === 'cart' ? '/purchase-cart' : '/recharge-requests/:id/approve';

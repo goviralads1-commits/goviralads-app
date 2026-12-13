@@ -1,13 +1,16 @@
 import React from 'react';
 
-// Direct UPI is an optional second denomination. When Admin has not configured a
-// final UPI price there is nothing to advertise, so the line is omitted instead of
+// UPI is an optional second payment option. When Admin has not configured a final
+// UPI price there is nothing to advertise, so the line is omitted instead of
 // repeating "awaiting confirmation" on every plan.
+// Credits and rupees are independent: the UPI amount is its own configured rupee
+// price and is never converted from, compared with or discounted against credits.
 export const DirectUpiPrice = ({ plan }) => {
   if (typeof plan.upiPrice !== 'number' || !(plan.upiPrice >= 1)) return null;
   return (
     <p style={{ fontSize: 13, color: '#475569', margin: '8px 0' }}>
-      {`Direct UPI: ₹${plan.upiPrice.toLocaleString('en-IN', { maximumFractionDigits: 2 })} final price`}
+      <strong style={{ color: '#0f172a' }}>UPI Payment:</strong>{' '}
+      {`₹${plan.upiPrice.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`}
     </p>
   );
 };
