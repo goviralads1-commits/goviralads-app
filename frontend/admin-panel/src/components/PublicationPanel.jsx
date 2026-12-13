@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import DOMPurify from 'dompurify';
 import api from '../services/api';
+import { getPermissions } from '../services/authService';
 
 // Human-readable names for every field a plan draft can contain. The plan form
 // owns these inputs; this panel only reviews and publishes what was saved.
@@ -60,6 +61,10 @@ export default function PublicationPanel({ kind, id }) {
   const [dirty, setDirty] = useState(false);
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
+  // The publish permission notice must not be shown to a Main Admin, who can
+  // publish. Permissions live in localStorage and are refreshed by the header,
+  // so re-read them after mount instead of snapshotting them once.
+  const [isMainAdmin, setIsMainAdmin] = useState(() => getPermissions()?.isMainAdmin === true);
   const base = `/admin/publication/${kind}/${id}`;
   const load = async () => {
     setReviewed(false);
@@ -70,6 +75,12 @@ export default function PublicationPanel({ kind, id }) {
       setDirty(false);
     } catch (err) { setMessage(err.response?.data?.error || 'Could not load publication review.'); }
   };
+  useEffect(() => {
+    const syncRole = () => setIsMainAdmin(getPermissions()?.isMainAdmin === true);
+    syncRole();
+    window.addEventListener('focus', syncRole);
+    return () => window.removeEventListener('focus', syncRole);
+  }, []);
   useEffect(() => {
     setData(null);
     setMessage('');
@@ -105,7 +116,7 @@ export default function PublicationPanel({ kind, id }) {
   return <section style={{ maxWidth: 1000, margin: '20px auto', padding: 20, border: '1px solid #c7d2fe', borderRadius: 12, background: '#fff', boxSizing: 'border-box' }}>
     <h3>Draft, review and publish</h3>
     {kind === 'legal' && id === 'about' && <p>This published content supplies the public homepage introduction, services, process and genuine work samples. Review claims and permissions before publishing.</p>}
-    <p>Only a Main Admin can publish. Saving public content does not update the website. Operational settings and internal commission settings use their existing save behavior.</p>
+    <p>{isMainAdmin ? '' : 'Only a Main Admin can publish. '}Saving public content does not update the website. Operational settings and internal commission settings use their existing save behavior.</p>
     {message && <p role="status">{message}</p>}
     {data && <>
       {kind === 'plan' && <>

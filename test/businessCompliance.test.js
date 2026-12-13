@@ -373,7 +373,7 @@ test('publication blocks legacy names, unresolved policy claims and incomplete a
 });
 function publicationRouter(user) {
   const routes = [];
-  const router = Object.fromEntries(['get', 'patch', 'post'].map(method => [method, (route, ...handlers) => routes.push({ method, route, handlers })]));
+  const router = Object.fromEntries(['get', 'patch', 'post', 'delete'].map(method => [method, (route, ...handlers) => routes.push({ method, route, handlers })]));
   const exports = evaluate('src/routes/adminPublication.js', {
     express: { Router: () => router }, mongoose, '../models/User': { findById: () => query(user) },
     '../models/Task': { Task: { findById: () => query({ _id: planId, isListedInPlans: true, clientId: null }) } }, '../models/Settings': {}, '../models/LegalPage': {}, '../models/CreditPlan': {},

@@ -47,3 +47,10 @@ test('4. the plan form still sends categoryId so the move applies on save', () =
   const detail = read('frontend/admin-panel/src/pages/PlanDetail.jsx');
   assert.match(detail, /categoryId: formData\.categoryId \|\| null,/);
 });
+
+test('5. a Main Admin is not told that only a Main Admin can publish', () => {
+  const panel = read('frontend/admin-panel/src/components/PublicationPanel.jsx');
+  assert.match(panel, /import \{ getPermissions \} from '\.\.\/services\/authService'/);
+  assert.doesNotMatch(panel, /<p>Only a Main Admin can publish\./, 'the notice must not render unconditionally');
+  assert.match(panel, /isMainAdmin \? '' : 'Only a Main Admin can publish\. '/);
+});
