@@ -750,7 +750,7 @@ const Plans = () => {
                         </h4>
                         
                         {/* Price badge on fallback */}
-                        {(plan.offerPrice ?? plan.creditCost) != null && (
+                        {plan.showCreditsToClient !== false && (plan.offerPrice ?? plan.creditCost) > 0 && (
                           <div style={{ 
                             marginTop: '12px', padding: '8px 16px', backgroundColor: 'rgba(255,255,255,0.2)',
                             borderRadius: '20px', backdropFilter: 'blur(8px)', position: 'relative', zIndex: 2
