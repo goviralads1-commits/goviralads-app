@@ -8,6 +8,8 @@ import { useCart } from '../context/CartContext';
 import { isAuthenticated } from '../services/authService';
 import { readCache, readCacheEntry, cachedFetch, invalidate } from '../services/smartCache';
 import { planDetailCacheKey, PLAN_DETAIL_FRESH_MS } from '../services/planCache';
+import { usePlanAlerts, hydratePlanAlert, setPlanAlertSubscribed } from '../services/planAlerts';
+import { bookingUnavailableLabel } from '../utils/bookingLabel';
 import { buildPlanInquiryLink } from '../utils/whatsappInquiry';
 import PlanChatModal from '../components/PlanChatModal';
 import MediaFrame, { planMediaFit } from '../components/MediaFrame';
@@ -80,14 +82,14 @@ const PlanDetail = () => {
   const [whatsappEnabled, setWhatsappEnabled] = useState(false);
   // Plan Support Chat modal (authenticated clients only).
   const [chatOpen, setChatOpen] = useState(false);
-  // Client-controlled availability alert for THIS plan. The server returns
-  // subscribed:true only while this client's own subscription is active.
-  const [alertSubscribed, setAlertSubscribed] = useState(false);
+  // Client-controlled availability alert for THIS plan. The value lives in one
+  // shared, client-scoped store, so a choice made on the Plan Listing card is
+  // already visible here and vice versa. The server remains the source of
+  // truth: it returns subscribed:true only while this client's own
+  // subscription for this exact plan is active.
+  const { isSubscribed: isPlanAlertSubscribed } = usePlanAlerts();
+  const alertSubscribed = isPlanAlertSubscribed(planId);
   const [alertBusy, setAlertBusy] = useState(false);
-
-  useEffect(() => {
-    setAlertSubscribed(plan?.availabilitySubscription?.subscribed === true);
-  }, [plan?.availabilitySubscription?.subscribed]);
 
   // ON saves this client's subscription for this plan; OFF cancels it. One
   // request, one plan — subscribing here can never enroll another plan.
@@ -107,7 +109,7 @@ const PlanDetail = () => {
       // is told when the alert will actually fire instead of assuming it is
       // immediate.
       const planAvailableNow = response.data?.subscription?.planAvailableNow === true;
-      setAlertSubscribed(subscribed);
+      setPlanAlertSubscribed(planId, subscribed);
       // The plan payload is cached per auth scope: drop it so a stale copy can
       // never show the previous choice on the next visit.
       invalidate(planDetailCacheKey(planId, true));
@@ -152,14 +154,18 @@ const PlanDetail = () => {
       const response = await api.get(endpoint);
       return { plan: response.data.plan };
     };
-    const applyPlanPayload = (p) => {
+    // A cached payload seeds the shared alert store only when the plan's state
+    // is still unknown; a freshly fetched payload is authoritative and always
+    // updates it.
+    const applyPlanPayload = (p, options) => {
       if (!p) return;
       setPlan(p.plan);
       setError(null);
+      hydratePlanAlert(planId, p.plan, options);
     };
 
     const cached = readCache(key);
-    if (cached) { applyPlanPayload(cached); setLoading(false); }
+    if (cached) { applyPlanPayload(cached, { onlyIfUnknown: true }); setLoading(false); }
     // A prefetch from the listing may have just produced this entry. Serving it
     // avoids an immediate duplicate request; older entries still revalidate.
     const entry = readCacheEntry(key);
@@ -360,7 +366,8 @@ const PlanDetail = () => {
   // the customer sees ONLY the configured status text. No capacity number,
   // order count or remaining-slot figure is ever rendered.
   const bookingClosed = plan.booking?.available === false;
-  const bookingStatusText = bookingClosed ? (plan.booking.statusText || 'Slots Booked') : null;
+  // Display-only label: the booking verdict above is untouched.
+  const bookingStatusText = bookingClosed ? bookingUnavailableLabel(plan.booking.statusText) : null;
 
   return (
     // Bottom spacing must clear BOTH fixed layers — the 64px bottom nav plus the
@@ -624,26 +631,27 @@ const PlanDetail = () => {
               is bookable stays silent until it fills up and opens again. */}
           {(bookingClosed || alertSubscribed) && (
             <div
+              className="plan-alert-card"
               style={{
-                marginTop: '18px', padding: '16px 18px', backgroundColor: '#fff',
+                marginTop: '14px', padding: '13px 14px', backgroundColor: '#fff',
                 border: alertSubscribed ? '1px solid #86efac' : '1px solid #e2e8f0',
-                borderRadius: '18px', boxShadow: '0 2px 10px rgba(15,23,42,0.04)',
+                borderRadius: '16px', boxShadow: '0 2px 10px rgba(15,23,42,0.04)',
               }}
             >
-              <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: '14px' }}>
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '15px', fontWeight: '800', color: '#1a1a2e' }}>
-                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke={alertSubscribed ? '#16a34a' : '#475569'} strokeWidth="2" aria-hidden="true" style={{ flexShrink: 0 }}>
-                      <path d="M18 8a6 6 0 10-12 0c0 7-3 9-3 9h18s-3-2-3-9" strokeLinecap="round" strokeLinejoin="round" />
-                      <path d="M13.7 21a2 2 0 01-3.4 0" strokeLinecap="round" strokeLinejoin="round" />
-                    </svg>
-                    Notify Me When Available
-                  </div>
-                  <p style={{ margin: '7px 0 0', fontSize: '13px', color: '#64748b', lineHeight: 1.55 }}>
-                    {bookingClosed
-                      ? <>This plan is full right now. We will send you <strong>one</strong> alert when a booking slot opens. No repeated reminders.</>
-                      : <>This plan is bookable right now. Your alert only fires after it fills up and opens again — <strong>no</strong> alert is sent while it stays available.</>}
-                  </p>
+              <div className="plan-alert-head">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke={alertSubscribed ? '#16a34a' : '#475569'} strokeWidth="2" aria-hidden="true" style={{ flexShrink: 0 }}>
+                  <path d="M18 8a6 6 0 10-12 0c0 7-3 9-3 9h18s-3-2-3-9" strokeLinecap="round" strokeLinejoin="round" />
+                  <path d="M13.7 21a2 2 0 01-3.4 0" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+                <div className="plan-alert-heading">
+                  <span className="plan-alert-title">Notify Me When Available</span>
+                  <span className={`plan-alert-status${alertSubscribed ? ' is-on' : ''}`}>
+                    {alertBusy
+                      ? 'Saving…'
+                      : alertSubscribed
+                        ? (bookingClosed ? "On — we'll alert you once" : 'On — fires only after it reopens')
+                        : 'Off'}
+                  </span>
                 </div>
                 <button
                   type="button"
@@ -654,18 +662,16 @@ const PlanDetail = () => {
                   onClick={handleToggleAvailabilityAlert}
                   className={`plan-alert-switch${alertSubscribed ? ' is-on' : ''}`}
                 >
-                  <span className="plan-alert-knob" />
+                  <span className="plan-alert-knob">
+                    {alertBusy && <span className="plan-alert-spin" aria-hidden="true" />}
+                  </span>
                 </button>
               </div>
-              <div style={{ marginTop: '10px', fontSize: '12px', fontWeight: '700', color: alertSubscribed ? '#16a34a' : '#94a3b8' }}>
-                {alertBusy
-                  ? 'Saving…'
-                  : alertSubscribed
-                    ? (bookingClosed
-                        ? "On — we'll alert you once"
-                        : 'On — waiting for this plan to fill up and reopen')
-                    : 'Off'}
-              </div>
+              <p className="plan-alert-copy">
+                {bookingClosed
+                  ? <>This plan is full right now. We will send you <strong>one</strong> alert when a booking slot opens. No repeated reminders.</>
+                  : <>This plan is bookable right now. Your alert only fires after it fills up and opens again — <strong>no</strong> alert is sent while it stays available.</>}
+              </p>
             </div>
           )}
 
@@ -1115,19 +1121,22 @@ const PlanDetail = () => {
         .plan-sticky-bar {
           position: fixed; left: 0; right: 0;
           bottom: calc(64px + env(safe-area-inset-bottom));
-          z-index: 100; padding: 12px 16px;
+          z-index: 100; padding: 10px 14px;
           background: rgba(255,255,255,0.98);
           backdrop-filter: blur(16px);
           -webkit-backdrop-filter: blur(16px);
           border-top: 1px solid rgba(15,23,42,0.08);
           box-shadow: 0 -8px 28px rgba(15,23,42,0.12);
         }
-        .plan-sticky-inner { max-width: 680px; margin: 0 auto; display: flex; align-items: center; gap: 10px; }
+        .plan-sticky-inner { max-width: 680px; margin: 0 auto; display: flex; align-items: center; gap: 8px; }
         .plan-bar-price { flex-shrink: 0; padding-right: 4px; }
+        /* Chat Now and Book Now / Slot Full share one height and radius so the
+           bar reads as a single, balanced action row. */
         .plan-bar-btn {
-          display: flex; align-items: center; justify-content: center; gap: 8px;
-          min-height: 52px; padding: 0 18px; border-radius: 16px;
-          font-size: 15px; font-weight: 700; cursor: pointer; transition: transform 0.15s, box-shadow 0.2s;
+          box-sizing: border-box;
+          display: flex; align-items: center; justify-content: center; gap: 7px;
+          min-height: 48px; padding: 0 16px; border-radius: 14px;
+          font-size: 14.5px; font-weight: 700; cursor: pointer; transition: transform 0.15s, box-shadow 0.2s;
         }
         .plan-bar-btn:active { transform: scale(0.98); }
         .plan-bar-chat { flex: 0 0 auto; background: #eef2ff; color: #4338ca; border: 1px solid #c7d2fe; }
@@ -1136,28 +1145,54 @@ const PlanDetail = () => {
           background: linear-gradient(135deg, #22c55e, #16a34a);
           box-shadow: 0 6px 18px rgba(22,163,74,0.3);
         }
-        /* Booking closed: same footprint as Book Now, no action available. */
+        /* Booking unavailable: same footprint as Book Now, warning-toned so the
+           status reads as a state instead of a disabled purchase button. */
         .plan-bar-closed {
-          flex: 1; min-width: 0;
-          background: #f1f5f9; color: #475569; border: 1px solid #e2e8f0;
-          cursor: not-allowed; text-align: center;
+          flex: 1; min-width: 0; padding: 0 12px;
+          background: #fff7ed; color: #b45309; border: 1px solid #fed7aa;
+          font-weight: 700; cursor: not-allowed; text-align: center;
         }
         .plan-bar-closed-text {
           min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
         }
-        /* Notify Me When Available switch (plan is full) */
+        /* Notify Me When Available — compact card, switch centred with the copy */
+        .plan-alert-card { min-width: 0; }
+        .plan-alert-head {
+          display: flex; align-items: center; gap: 10px; min-width: 0;
+        }
+        .plan-alert-heading {
+          flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px;
+        }
+        .plan-alert-title {
+          font-size: 13.5px; font-weight: 800; color: #1a1a2e; line-height: 1.35;
+          overflow-wrap: anywhere;
+        }
+        .plan-alert-status {
+          font-size: 11.5px; font-weight: 700; color: #94a3b8; line-height: 1.3;
+        }
+        .plan-alert-status.is-on { color: #16a34a; }
+        .plan-alert-copy {
+          margin: 7px 0 0; font-size: 12.5px; color: #64748b; line-height: 1.5;
+        }
         .plan-alert-switch {
-          flex-shrink: 0; width: 52px; height: 30px; padding: 3px; margin-top: 2px;
+          flex-shrink: 0; box-sizing: border-box; width: 44px; height: 26px; padding: 3px;
           border: none; border-radius: 999px; background: #cbd5e1; cursor: pointer;
           display: flex; align-items: center; transition: background 0.2s;
+          -webkit-tap-highlight-color: transparent;
         }
         .plan-alert-switch.is-on { background: #16a34a; }
-        .plan-alert-switch:disabled { opacity: 0.6; cursor: progress; }
+        .plan-alert-switch:disabled { opacity: 0.75; cursor: progress; }
         .plan-alert-knob {
-          width: 24px; height: 24px; border-radius: 50%; background: #fff;
+          width: 20px; height: 20px; border-radius: 50%; background: #fff;
           box-shadow: 0 1px 4px rgba(15,23,42,0.25); transition: transform 0.2s;
+          display: flex; align-items: center; justify-content: center;
         }
-        .plan-alert-switch.is-on .plan-alert-knob { transform: translateX(22px); }
+        .plan-alert-switch.is-on .plan-alert-knob { transform: translateX(18px); }
+        .plan-alert-spin {
+          width: 10px; height: 10px; border-radius: 50%;
+          border: 2px solid #94a3b8; border-top-color: transparent;
+          animation: spin 0.7s linear infinite;
+        }
 
         @media (max-width: 640px) {
           .how-it-works { grid-template-columns: 1fr; gap: 18px; }
@@ -1168,8 +1203,9 @@ const PlanDetail = () => {
         }
         @media (max-width: 420px) {
           .plan-bar-price { display: none; }
-          .plan-bar-btn { font-size: 14px; padding: 0 14px; }
+          .plan-bar-btn { font-size: 13.5px; padding: 0 12px; }
           .plan-bar-chat { flex: 1; }
+          .plan-alert-card { padding: 12px 12px !important; }
         }
         
         /* Rich Text Description Styling */

@@ -5,8 +5,10 @@ import api from '../services/api';
 import DOMPurify from 'dompurify';
 import { useCart } from '../context/CartContext';
 import { isAuthenticated } from '../services/authService';
-import { readCache, cachedFetch } from '../services/smartCache';
-import { prefetchPlan } from '../services/planCache';
+import { readCache, readCacheEntry, cachedFetch, invalidate } from '../services/smartCache';
+import { prefetchPlan, planDetailCacheKey, PLAN_DETAIL_FRESH_MS } from '../services/planCache';
+import { usePlanAlerts, hydratePlanAlert, setPlanAlertSubscribed, hasPlanAlertState } from '../services/planAlerts';
+import { bookingUnavailableLabel } from '../utils/bookingLabel';
 import { buildPlanInquiryLink } from '../utils/whatsappInquiry';
 import PlanChatModal from '../components/PlanChatModal';
 import MediaFrame, { planMediaFit, PLAN_MEDIA_BACKGROUND } from '../components/MediaFrame';
@@ -90,6 +92,14 @@ const Plans = () => {
   const [whatsappEnabled, setWhatsappEnabled] = useState(false);
   // Plan Support Chat modal target (authenticated clients only).
   const [chatPlan, setChatPlan] = useState(null);
+  // Notify Me state for the EXISTING availability subscription. It lives in one
+  // shared, client-scoped store, so the card and the Plan Detail always agree.
+  const { isSubscribed: isPlanAlertSubscribed } = usePlanAlerts();
+  const [alertBusyId, setAlertBusyId] = useState(null);
+  // Full plans whose Notify Me state is still being read from the existing
+  // detail endpoint. While a plan is in here the card must not claim OFF —
+  // an unknown state is not the same as an unsubscribed one.
+  const [resolvingAlertIds, setResolvingAlertIds] = useState(() => new Set());
   useEffect(() => {
     let active = true;
     api.get('/public/agency-info')
@@ -115,6 +125,44 @@ const Plans = () => {
       sessionStorage.setItem('plans_category', selectedCategory);
       sessionStorage.setItem('intendedUrl', `/plans/${id}?chat=1`);
       navigate('/login');
+    }
+  };
+
+  // ON/OFF for this exact plan through the existing availability-subscription
+  // API. The subscription is always resolved server-side from the token, so a
+  // card can never enroll another client or another plan.
+  const handleTogglePlanAlert = async (plan, event) => {
+    event?.stopPropagation();
+    const planId = plan?.id || plan?._id;
+    if (!planId) return;
+    if (!isAuthenticated()) {
+      sessionStorage.setItem('plans_category', selectedCategory);
+      sessionStorage.setItem('plans_scrollY', String(window.scrollY));
+      sessionStorage.setItem('intendedUrl', `/plans/${planId}`);
+      navigate('/login');
+      return;
+    }
+    if (alertBusyId) return;
+    const next = !isPlanAlertSubscribed(planId);
+    setAlertBusyId(planId);
+    try {
+      const response = await api.post(`/client/plans/${planId}/availability-subscription`, { enabled: next });
+      const subscribed = response.data?.subscription?.subscribed === true;
+      setPlanAlertSubscribed(planId, subscribed);
+      // The Plan Detail reads the cached plan payload: drop it so the new
+      // choice is visible there immediately instead of after a refresh.
+      invalidate(planDetailCacheKey(planId, true));
+      setToast({
+        type: 'success',
+        message: subscribed
+          ? "You'll get one alert when a slot opens for this plan."
+          : 'Availability alerts turned off for this plan.',
+      });
+    } catch (err) {
+      setToast({ type: 'error', message: err.response?.data?.error || 'Could not update your notification setting.' });
+    } finally {
+      setAlertBusyId(null);
+      setTimeout(() => setToast(null), 3500);
     }
   };
 
@@ -206,6 +254,59 @@ const Plans = () => {
     const timer = setTimeout(warm, 1200);
     return () => clearTimeout(timer);
   }, [loading, plans]);
+
+  // The marketplace payload does not carry the Notify Me flag, so resolve it for
+  // EVERY full plan from the SAME detail cache/endpoint the Plan Detail uses
+  // (already deduped and retried by the SWR layer). There is no cap: a full plan
+  // whose state was not read would otherwise show OFF to a client who is in fact
+  // subscribed. Requests run three at a time so a long list cannot flood the API,
+  // and a resolved choice is never overwritten by this background pass.
+  useEffect(() => {
+    if (!isAuthenticated()) return undefined;
+    const pending = plans
+      .filter((p) => p.booking?.available === false && !hasPlanAlertState(p.id || p._id))
+      .map((p) => p.id || p._id)
+      .filter(Boolean);
+    if (!pending.length) return undefined;
+    let cancelled = false;
+    setResolvingAlertIds(new Set(pending));
+    const settled = (planId) => {
+      if (cancelled) return;
+      setResolvingAlertIds((prev) => {
+        if (!prev.has(planId)) return prev;
+        const next = new Set(prev);
+        next.delete(planId);
+        return next;
+      });
+    };
+    const queue = [...pending];
+    const resolveOne = async () => {
+      while (!cancelled && queue.length) {
+        const planId = queue.shift();
+        try {
+          const key = planDetailCacheKey(planId, true);
+          const entry = readCacheEntry(key);
+          if (entry?.value?.plan) hydratePlanAlert(planId, entry.value.plan, { onlyIfUnknown: true });
+          if (entry && Date.now() - entry.ts < PLAN_DETAIL_FRESH_MS) {
+            settled(planId);
+            continue;
+          }
+          const fresh = await cachedFetch(key, async () => {
+            const response = await api.get(`/client/plans/${planId}`);
+            return { plan: response.data.plan };
+          });
+          if (cancelled) return;
+          hydratePlanAlert(planId, fresh?.plan, { onlyIfUnknown: true });
+        } catch {
+          // The read failed: fall back to OFF, where an ON toggle still POSTs the
+          // choice and the server becomes the authority again.
+        }
+        settled(planId);
+      }
+    };
+    Promise.all(Array.from({ length: Math.min(3, queue.length) }, resolveOne));
+    return () => { cancelled = true; };
+  }, [plans]);
 
   // Restore scroll position after plans load (from back navigation)
   const scrollRestored = useRef(false);
@@ -641,6 +742,15 @@ const Plans = () => {
                 ? 'EXTERNAL_BILLING'
                 : 'DIRECT';
               const canCheckoutOnline = purchaseMode === 'DIRECT';
+              const planKey = plan.id || plan._id;
+              // Booking verdict comes from the server unchanged; only the
+              // default label is presented as "Slot Full".
+              const isFull = plan.booking?.available === false;
+              const slotFullLabel = bookingUnavailableLabel(plan.booking?.statusText);
+              const authed = isAuthenticated();
+              const alertOn = isPlanAlertSubscribed(planKey);
+              // A full plan whose state has not been read yet is PENDING, never OFF.
+              const alertResolving = authed && isFull && !hasPlanAlertState(planKey) && resolvingAlertIds.has(planKey);
               
               // Premium gradient backgrounds for no-image fallback
               const premiumGradients = [
@@ -725,41 +835,57 @@ const Plans = () => {
                       </>
                     ) : (
                       /* PREMIUM FALLBACK - No grey empty boxes */
-                      <div style={{ 
+                      <div style={{
                         width: '100%', height: '100%', display: 'flex', flexDirection: 'column',
-                        alignItems: 'center', justifyContent: 'center', padding: '24px',
+                        alignItems: 'center', justifyContent: 'center', textAlign: 'center',
+                        boxSizing: 'border-box',
+                        padding: viewMode === 'list' ? '18px 24px' : 'clamp(14px, 6%, 20px)',
                         position: 'relative', overflow: 'hidden'
                       }}>
                         {/* Noise texture overlay */}
                         <div style={{ position: 'absolute', inset: 0, opacity: 0.08, backgroundImage: 'url("data:image/svg+xml,%3Csvg viewBox=%270 0 200 200%27 xmlns=%27http://www.w3.org/2000/svg%27%3E%3Cfilter id=%27noise%27%3E%3CfeTurbulence type=%27fractalNoise%27 baseFrequency=%270.8%27 stitchTiles=%27stitch%27/%3E%3C/filter%3E%3Crect width=%27100%25%27 height=%27100%25%27 filter=%27url(%23noise)%27/%3E%3C/svg%3E")', backgroundSize: 'cover' }} />
                         
-                        {/* Category icon watermark */}
-                        <div style={{ position: 'absolute', bottom: '-20px', right: '-20px', fontSize: '120px', opacity: 0.1, transform: 'rotate(-15deg)' }}>
+                        {/* Category icon watermark — decorative only, kept behind the copy */}
+                        <div aria-hidden="true" style={{ position: 'absolute', bottom: '-18px', right: '-18px', fontSize: '104px', lineHeight: 1, opacity: 0.08, transform: 'rotate(-15deg)', pointerEvents: 'none' }}>
                           {plan.categoryIcon || '📦'}
                         </div>
-                        
-                        {/* Title on fallback card */}
-                        <h4 style={{ 
-                          fontSize: viewMode === 'list' ? '14px' : '16px', fontWeight: '700', color: '#ffffff', 
-                          textAlign: 'center', margin: 0, lineHeight: 1.3,
-                          textShadow: '0 2px 8px rgba(0,0,0,0.3)',
-                          display: '-webkit-box', WebkitLineClamp: 3, WebkitBoxOrient: 'vertical', overflow: 'hidden',
-                          position: 'relative', zIndex: 2
+
+                        {/* Centred title block: balanced padding and line height so
+                            long names wrap cleanly on the narrowest phone cards. */}
+                        <div style={{
+                          position: 'relative', zIndex: 2, display: 'flex', flexDirection: 'column',
+                          alignItems: 'center', gap: '8px', width: '100%', maxWidth: '100%', minWidth: 0
                         }}>
-                          {plan.title}
-                        </h4>
-                        
-                        {/* Price badge on fallback */}
-                        {creditsPrice != null && creditsPrice > 0 && (
-                          <div style={{ 
-                            marginTop: '12px', padding: '8px 16px', backgroundColor: 'rgba(255,255,255,0.2)',
-                            borderRadius: '20px', backdropFilter: 'blur(8px)', position: 'relative', zIndex: 2
+                          <h4 style={{
+                            fontSize: viewMode === 'list' ? '13.5px' : 'clamp(12.5px, 3.6vw, 14px)',
+                            fontWeight: '700', color: '#ffffff', margin: 0,
+                            textAlign: 'center', lineHeight: 1.35, letterSpacing: '0.01em',
+                            textShadow: '0 2px 8px rgba(0,0,0,0.35)',
+                            textWrap: 'balance', overflowWrap: 'anywhere', wordBreak: 'break-word',
+                            display: '-webkit-box', WebkitLineClamp: 3, WebkitBoxOrient: 'vertical',
+                            overflow: 'hidden', width: '100%'
                           }}>
-                            <span style={{ fontSize: '16px', fontWeight: '800', color: '#ffffff' }}>
-                              {plan.offerPrice ?? plan.creditCost} credits
-                            </span>
-                          </div>
-                        )}
+                            {plan.title}
+                          </h4>
+
+                          {creditsPrice != null && creditsPrice > 0 && (
+                            <div style={{
+                              maxWidth: '100%', padding: '5px 12px',
+                              backgroundColor: 'rgba(255,255,255,0.2)',
+                              border: '1px solid rgba(255,255,255,0.25)',
+                              borderRadius: '999px', backdropFilter: 'blur(8px)',
+                              overflow: 'hidden'
+                            }}>
+                              <span style={{
+                                display: 'block', fontSize: 'clamp(11.5px, 3.2vw, 13px)',
+                                fontWeight: '800', color: '#ffffff', whiteSpace: 'nowrap',
+                                overflow: 'hidden', textOverflow: 'ellipsis'
+                              }}>
+                                {plan.offerPrice ?? plan.creditCost} credits
+                              </span>
+                            </div>
+                          )}
+                        </div>
                       </div>
                     )}
                     
@@ -961,29 +1087,22 @@ const Plans = () => {
                         );
                       })()}
 
-                      {/* Booking closed (daily capacity reached or Admin closed it):
-                          the card shows ONLY the Admin-configured status text —
-                          never the capacity, the order count or remaining slots. */}
-                      {plan.booking?.available === false ? (
+                      {/* Booking unavailable (daily capacity reached or Admin
+                          closed it). The verdict is unchanged; only the default
+                          label reads "Slot Full". Capacity, order count and
+                          remaining slots are never rendered. */}
+                      {isFull ? (
                         <div
-                          className="plan-booking-closed"
+                          className="plan-slot-full"
                           role="status"
                           aria-live="polite"
-                          style={{
-                            width: '100%', padding: '10px 8px', backgroundColor: '#f1f5f9',
-                            color: '#475569', fontSize: '12px', fontWeight: '600',
-                            borderRadius: '10px', border: '1px solid #e2e8f0',
-                            display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px',
-                            textAlign: 'center', lineHeight: 1.25
-                          }}
+                          title={slotFullLabel}
                         >
-                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true" style={{ flexShrink: 0 }}>
+                          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" aria-hidden="true" style={{ flexShrink: 0 }}>
                             <circle cx="12" cy="12" r="9" />
                             <path d="M12 7v5l3 2" strokeLinecap="round" strokeLinejoin="round" />
                           </svg>
-                          <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                            {plan.booking.statusText || 'Slots Booked'}
-                          </span>
+                          <span className="plan-slot-full-text">{slotFullLabel}</span>
                         </div>
                       ) : canCheckoutOnline && isInCart(plan.id || plan._id) && getCartItemQuantity(plan.id || plan._id) > 0 ? (
                         <div className="plan-qty">
@@ -1057,7 +1176,50 @@ const Plans = () => {
                           Add
                         </button>
                       )}
-                      
+
+                      {/* Notify Me — the EXISTING Plan Availability Subscription.
+                          Shown while this plan is full, and when this client
+                          already has an alert saved so it can be undone right
+                          here instead of opening the Plan Detail. */}
+                      {(isFull || alertOn) && (
+                        <div className="plan-notify-row" onClick={(e) => e.stopPropagation()}>
+                          <div className="plan-notify-copy">
+                            <span className="plan-notify-title">Notify Me</span>
+                            <span className="plan-notify-sub">
+                              {!authed
+                                ? 'Sign in to get alerted'
+                                : alertResolving
+                                  ? 'Checking alert status…'
+                                  : (alertOn ? 'One alert when a slot opens' : 'Get one alert when it opens')}
+                            </span>
+                          </div>
+                          {authed ? (
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-checked={alertOn}
+                              aria-busy={alertResolving || undefined}
+                              aria-label={alertOn ? `Turn off the availability alert for ${plan.title}` : `Notify me when ${plan.title} is available`}
+                              disabled={alertResolving || alertBusyId === planKey}
+                              onClick={(e) => handleTogglePlanAlert(plan, e)}
+                              className={`plan-notify-switch${alertOn ? ' is-on' : ''}${alertResolving ? ' is-resolving' : ''}`}
+                            >
+                              <span className="plan-notify-knob">
+                                {(alertResolving || alertBusyId === planKey) && <span className="plan-notify-spin" aria-hidden="true" />}
+                              </span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="plan-notify-cta"
+                              onClick={(e) => handleTogglePlanAlert(plan, e)}
+                            >
+                              Sign In
+                            </button>
+                          )}
+                        </div>
+                      )}
+
                       {/* View Cart Button - Visible when cart has items */}
                       {cartCount > 0 && (
                         <button
@@ -1111,9 +1273,127 @@ const Plans = () => {
         }
         .plan-actions > .plan-chat-btn { grid-column: 1; grid-row: 1; }
         .plan-actions > .plan-add-btn { grid-column: 2; grid-row: 1; }
+        .plan-actions > .plan-slot-full { grid-column: 2; grid-row: 1; }
+        .plan-actions > .plan-notify-row { grid-column: 1 / -1; grid-row: 2; }
         .plan-actions > .wa-inquiry-btn,
         .plan-actions > .plan-viewcart { grid-column: 1 / -1; }
         .plan-actions > button { height: 36px; }
+
+        /* Booking-unavailable status — compact warning chip instead of a large
+           static grey button, so it balances Chat on the same row. */
+        .plan-slot-full {
+          box-sizing: border-box;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          gap: 5px;
+          height: 36px;
+          min-width: 0;
+          padding: 0 8px;
+          border-radius: 10px;
+          background-color: #fff7ed;
+          border: 1px solid #fed7aa;
+          color: #b45309;
+          font-size: 12px;
+          font-weight: 700;
+          line-height: 1.15;
+          text-align: center;
+        }
+        .plan-slot-full-text {
+          min-width: 0;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
+
+        /* Notify Me row — the existing availability subscription, one per card */
+        .plan-notify-row {
+          box-sizing: border-box;
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+          min-height: 36px;
+          padding: 4px 8px;
+          border-radius: 10px;
+          background-color: #f8fafc;
+          border: 1px solid #eef2f6;
+        }
+        .plan-notify-copy {
+          display: flex;
+          flex-direction: column;
+          gap: 1px;
+          min-width: 0;
+        }
+        .plan-notify-title {
+          font-size: 11.5px;
+          font-weight: 700;
+          color: #334155;
+          line-height: 1.3;
+        }
+        .plan-notify-sub {
+          font-size: 10px;
+          font-weight: 500;
+          color: #94a3b8;
+          line-height: 1.3;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
+        .plan-notify-switch {
+          flex-shrink: 0;
+          box-sizing: border-box;
+          width: 40px;
+          height: 24px;
+          padding: 3px;
+          border: none;
+          border-radius: 999px;
+          background: #cbd5e1;
+          cursor: pointer;
+          display: flex;
+          align-items: center;
+          transition: background 0.2s;
+          -webkit-tap-highlight-color: transparent;
+        }
+        .plan-notify-switch.is-on { background: #16a34a; }
+        .plan-notify-switch:disabled { cursor: progress; opacity: 0.75; }
+        /* Unknown state (still being read): neutral, spinner in the knob — it
+           must never look like an OFF switch the client can trust. */
+        .plan-notify-switch.is-resolving { background: #e2e8f0; }
+        .plan-notify-knob {
+          width: 18px;
+          height: 18px;
+          border-radius: 50%;
+          background: #fff;
+          box-shadow: 0 1px 3px rgba(15,23,42,0.25);
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          transition: transform 0.2s;
+        }
+        .plan-notify-switch.is-on .plan-notify-knob { transform: translateX(16px); }
+        .plan-notify-spin {
+          width: 9px;
+          height: 9px;
+          border-radius: 50%;
+          border: 2px solid #94a3b8;
+          border-top-color: transparent;
+          animation: spin 0.7s linear infinite;
+        }
+        .plan-notify-cta {
+          flex-shrink: 0;
+          height: 26px;
+          padding: 0 10px;
+          border: 1px solid #ddd6fe;
+          border-radius: 8px;
+          background: #f5f3ff;
+          color: #6d28d9;
+          font-size: 10.5px;
+          font-weight: 700;
+          cursor: pointer;
+          white-space: nowrap;
+        }
+        .plan-notify-cta:active { transform: scale(0.97); }
         .plan-actions > .plan-qty {
           grid-column: 2;
           grid-row: 1;
@@ -1314,6 +1594,47 @@ const Plans = () => {
             border-radius: 8px !important;
             gap: 4px !important;
           }
+
+          /* Keep the two-column cards compact: same row heights as the
+             Chat/Add row, no stacked sub-copy. */
+          .plans-grid .plan-card:not(.plan-card-list) .plan-slot-full {
+            height: 30px !important;
+            padding: 0 5px !important;
+            gap: 3px !important;
+            border-radius: 8px !important;
+            font-size: clamp(9.5px, 2.5vw, 10.5px) !important;
+          }
+          .plans-grid .plan-card:not(.plan-card-list) .plan-notify-row {
+            min-height: 30px !important;
+            padding: 2px 6px !important;
+            gap: 6px !important;
+            border-radius: 8px !important;
+          }
+          .plans-grid .plan-card:not(.plan-card-list) .plan-notify-title {
+            font-size: 10px !important;
+            line-height: 1.2 !important;
+          }
+          .plans-grid .plan-card:not(.plan-card-list) .plan-notify-sub {
+            display: none !important;
+          }
+          .plans-grid .plan-card:not(.plan-card-list) .plan-notify-switch {
+            width: 34px !important;
+            height: 20px !important;
+            padding: 2px !important;
+          }
+          .plans-grid .plan-card:not(.plan-card-list) .plan-notify-knob {
+            width: 16px !important;
+            height: 16px !important;
+          }
+          .plans-grid .plan-card:not(.plan-card-list) .plan-notify-switch.is-on .plan-notify-knob {
+            transform: translateX(14px) !important;
+          }
+          .plans-grid .plan-card:not(.plan-card-list) .plan-notify-cta {
+            height: 22px !important;
+            padding: 0 8px !important;
+            font-size: 10px !important;
+            border-radius: 7px !important;
+          }
           
           .plans-grid .plan-card:not(.plan-card-list) .plan-actions svg {
             width: 12px !important;
@@ -1340,6 +1661,13 @@ const Plans = () => {
           }
         }
         
+        /* Smallest phones: drop the status icon and tighten the gap so
+           "Slot Full" never truncates inside a half-width action cell. */
+        @media (max-width: 360px) {
+          .plans-grid .plan-card:not(.plan-card-list) .plan-slot-full > svg { display: none !important; }
+          .plans-grid .plan-card:not(.plan-card-list) .plan-actions { gap: 4px !important; }
+        }
+
         /* Tablet - Premium spacing maintained */
         @media (min-width: 769px) and (max-width: 1024px) {
           .category-rail {

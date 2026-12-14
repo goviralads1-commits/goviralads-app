@@ -5,6 +5,9 @@ import { getCurrentUser, logout } from '../services/authService';
 import api from '../services/api';
 import { useCart } from '../context/CartContext';
 import { disablePushNotifications, isPushEnabled, enablePushNotifications } from '../services/pushService';
+import { setPlanAlertSubscribed } from '../services/planAlerts';
+import { invalidate } from '../services/smartCache';
+import { planDetailCacheKey } from '../services/planCache';
 import { sanitizeHtml } from '../utils/sanitizeHtml';
 
 const Header = ({ title }) => {
@@ -381,6 +384,9 @@ const Header = ({ title }) => {
     if (!planId || mutedAlertIds.includes(notif.id)) return;
     try {
       await api.post(`/client/plans/${planId}/availability-subscription`, { enabled: false });
+      // Keep the marketplace card and the Plan Detail in step with this opt-out.
+      setPlanAlertSubscribed(planId, false);
+      invalidate(planDetailCacheKey(planId, true));
       setMutedAlertIds(prev => [...prev, notif.id]);
     } catch (err) {
       console.log('[NOTIFICATION] Availability opt-out error:', err.message);

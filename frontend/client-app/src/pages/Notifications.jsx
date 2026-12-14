@@ -2,6 +2,9 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import api from '../services/api';
 import Header from '../components/Header';
+import { setPlanAlertSubscribed } from '../services/planAlerts';
+import { invalidate } from '../services/smartCache';
+import { planDetailCacheKey } from '../services/planCache';
 
 const Notifications = () => {
   const navigate = useNavigate();
@@ -108,6 +111,10 @@ const Notifications = () => {
     if (!planId || mutedNotificationIds.includes(notif.id)) return;
     try {
       await api.post(`/client/plans/${planId}/availability-subscription`, { enabled: false });
+      // The marketplace card and the Plan Detail read the same record, so the
+      // opt-out is reflected there immediately as well.
+      setPlanAlertSubscribed(planId, false);
+      invalidate(planDetailCacheKey(planId, true));
       setMutedNotificationIds((prev) => [...prev, notif.id]);
       setToast({ type: 'success', message: "You won't be notified about this plan." });
     } catch (err) {
