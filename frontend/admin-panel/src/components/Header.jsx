@@ -9,12 +9,14 @@ const Header = ({ title }) => {
   const navigate = useNavigate();
   const location = useLocation();
   const user = getCurrentUser();
-  const permissions = getPermissions();
+  const [permissions, setPermissions] = useState(() => getPermissions());
   const isMainAdmin = permissions?.isMainAdmin === true; // SECURITY: default-deny until permissions load
+  const canAccessAiInbox = permissions?.canAccessAiInbox === true; // Strict Main Admin-only
   const [showProfileMenu, setShowProfileMenu] = useState(false);
   const [showNotifications, setShowNotifications] = useState(false);
   const [notifications, setNotifications] = useState([]);
   const [unreadCount, setUnreadCount] = useState(0);
+  const [aiPendingCount, setAiPendingCount] = useState(0);
   const [brandSettings, setBrandSettings] = useState({ appName: 'Admin Panel', logoUrl: '', accentColor: '#6366f1' });
   const [dropdownPosition, setDropdownPosition] = useState({ top: 0, right: 0 });
   const profileRef = useRef(null);
@@ -43,15 +45,41 @@ const Header = ({ title }) => {
     }
   }, []);
 
+  const fetchAiCounts = useCallback(async () => {
+    if (getPermissions()?.canAccessAiInbox !== true) {
+      setAiPendingCount(0);
+      return;
+    }
+    try {
+      const res = await api.get('/admin/ai-drafts/counts');
+      setAiPendingCount(Number(res.data?.counts?.pendingReview) || 0);
+    } catch (err) {
+      // Main Admin-only endpoint: silently ignore for other roles.
+    }
+  }, []);
+
   useEffect(() => {
     fetchNotifications();
     fetchBranding();
+    fetchAiCounts();
+
+    // Refresh stale cached permissions from before AI Inbox existed (Main Admin only)
+    const cachedPerms = getPermissions();
+    if (cachedPerms?.isMainAdmin === true && cachedPerms.canAccessAiInbox === undefined) {
+      api.get('/admin/me/permissions')
+        .then(res => {
+          savePermissions(res.data);
+          setPermissions(res.data);
+          fetchAiCounts();
+        })
+        .catch(() => {});
+    }
     
     // Visibility-aware polling: pause when tab is hidden to save bandwidth and battery
     let pollInterval = null;
     const startPolling = () => {
       if (pollInterval) return;
-      pollInterval = setInterval(fetchNotifications, 30000);
+      pollInterval = setInterval(() => { fetchNotifications(); fetchAiCounts(); }, 30000);
     };
     const stopPolling = () => {
       if (pollInterval) { clearInterval(pollInterval); pollInterval = null; }
@@ -65,6 +93,8 @@ const Header = ({ title }) => {
         startPolling();
         api.get('/admin/me/permissions').then(res => {
           savePermissions(res.data);
+          setPermissions(res.data);
+          fetchAiCounts();
         }).catch(() => {});
       } else {
         stopPolling();
@@ -76,8 +106,15 @@ const Header = ({ title }) => {
     const handleFCMMessage = () => {
       console.log('[Admin Header] FCM message received — fetching notifications immediately');
       fetchNotifications();
+      fetchAiCounts();
     };
     window.addEventListener('gva-fcm-message', handleFCMMessage);
+
+    // AI inbox changes refresh the pending badge immediately
+    const handleAiDraftUpdated = () => {
+      fetchAiCounts();
+    };
+    window.addEventListener('gva-ai-draft-updated', handleAiDraftUpdated);
     
     // Close dropdowns on outside click
     const handleClickOutside = (e) => {
@@ -93,8 +130,9 @@ const Header = ({ title }) => {
       document.removeEventListener('mousedown', handleClickOutside);
       document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('gva-fcm-message', handleFCMMessage);
+      window.removeEventListener('gva-ai-draft-updated', handleAiDraftUpdated);
     };
-  }, [fetchNotifications]);
+  }, [fetchNotifications, fetchAiCounts]);
 
   const fetchBranding = async () => {
     try {
@@ -180,7 +218,9 @@ const Header = ({ title }) => {
     const entityType = notif.relatedEntity?.entityType;
     
     // Navigate based on entity type
-    if (entityType === 'ORDER') {
+    if (entityType === 'AI_DRAFT' || notif.type === 'AI_DRAFT_READY') {
+      navigate(entityId ? `/ai-inbox?draftId=${encodeURIComponent(entityId)}` : '/ai-inbox');
+    } else if (entityType === 'ORDER') {
       // Plan payments are reviewed in Credits -> Plan Requests, a record type of
       // its own. Keep the order id so the matching plan payment card is
       // highlighted once the list loads.
@@ -337,6 +377,7 @@ const Header = ({ title }) => {
           <nav className="admin-main-nav" aria-label="Admin main navigation">
             {[
               { to: '/clients', label: 'Clients', icon: '🏢', active: location.pathname === '/clients' || location.pathname.startsWith('/clients/') },
+              ...(canAccessAiInbox ? [{ to: '/ai-inbox', label: 'AI Inbox', icon: '🤖', active: location.pathname === '/ai-inbox', badge: aiPendingCount }] : []),
               { to: '/client-notifications', label: 'Client Notifications', icon: '🔔', active: location.pathname === '/client-notifications' },
               { to: '/profile', state: { activeTab: 'users' }, label: 'User Manager', icon: '👥', active: location.pathname === '/profile' && location.state?.activeTab === 'users' },
             ].map(item => (
@@ -350,6 +391,18 @@ const Header = ({ title }) => {
               >
                 <span aria-hidden="true" style={{ fontSize: '15px' }}>{item.icon}</span>
                 <span>{item.label}</span>
+                {item.badge > 0 && (
+                  <span
+                    aria-label={`${item.badge} pending AI drafts`}
+                    style={{
+                      minWidth: '18px', height: '18px', padding: '0 5px', borderRadius: '9px',
+                      backgroundColor: '#f59e0b', color: '#fff', fontSize: '10px', fontWeight: '700',
+                      display: 'inline-flex', alignItems: 'center', justifyContent: 'center'
+                    }}
+                  >
+                    {item.badge > 99 ? '99+' : item.badge}
+                  </span>
+                )}
               </Link>
             ))}
           </nav>
@@ -454,12 +507,12 @@ const Header = ({ title }) => {
                         <div style={{ display: 'flex', alignItems: 'flex-start', gap: '12px' }}>
                           <div style={{
                             width: '36px', height: '36px', borderRadius: '10px',
-                            backgroundColor: notif.type?.includes('ORDER') ? '#fef3c7' : notif.type?.includes('TASK') ? '#dbeafe' : notif.type?.includes('TICKET') ? '#fef3c7' : '#f0fdf4',
+                            backgroundColor: notif.type?.includes('ORDER') ? '#fef3c7' : notif.type?.includes('TASK') ? '#dbeafe' : notif.type?.includes('TICKET') ? '#fef3c7' : notif.type === 'AI_DRAFT_READY' ? '#ede9fe' : '#f0fdf4',
                             display: 'flex', alignItems: 'center', justifyContent: 'center',
                             flexShrink: 0
                           }}>
                             <span style={{ fontSize: '16px' }}>
-                              {notif.type?.includes('ORDER') ? '📦' : notif.type?.includes('TASK') ? '📋' : notif.type?.includes('TICKET') ? '🎫' : '🔔'}
+                              {notif.type?.includes('ORDER') ? '📦' : notif.type?.includes('TASK') ? '📋' : notif.type?.includes('TICKET') ? '🎫' : notif.type === 'AI_DRAFT_READY' ? '🤖' : '🔔'}
                             </span>
                           </div>
                           <div style={{ flex: 1, minWidth: 0 }}>

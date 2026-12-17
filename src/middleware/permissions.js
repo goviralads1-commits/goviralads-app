@@ -12,6 +12,7 @@ const ALL_PERMISSIONS = {
   canAssignTasks: true,
   canAddUsers: true,
   canEditUsers: true,
+  canReviewAiDrafts: true,
 };
 
 // Synchronous helper — call only when user.customRole is already populated

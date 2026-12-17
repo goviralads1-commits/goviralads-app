@@ -14,6 +14,7 @@ const roleSchema = new mongoose.Schema({
     canAssignTasks:     { type: Boolean, default: false },
     canAddUsers:        { type: Boolean, default: false },
     canEditUsers:       { type: Boolean, default: false },
+    canReviewAiDrafts:  { type: Boolean, default: false },
   },
   isActive: { type: Boolean, default: true },
   createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },

@@ -2303,6 +2303,25 @@ router.post('/tasks/:taskId/message', async (req, res) => {
     await task.save();
     console.log('[DISCUSSION] Client message saved to task:', taskId);
 
+    // AI Assistant foundation: non-blocking enqueue after the existing save.
+    // Feature-flagged in the service; errors can never affect manual chat.
+    try {
+      const savedMessage = task.messages[task.messages.length - 1];
+      if (task.clientId && savedMessage?.sender === 'CLIENT') {
+        const { notifyClientMessage } = require('../services/ai/aiDraftService');
+        notifyClientMessage({
+          channel: 'TASK_CHAT',
+          clientId: task.clientId,
+          taskId: task._id,
+          sourceMessageId: savedMessage._id,
+          sender: 'CLIENT',
+          text: savedMessage.text,
+        });
+      }
+    } catch (aiErr) {
+      console.error('[AI ASSISTANT] task chat enqueue hook error (non-blocking):', aiErr?.message || aiErr);
+    }
+
     // Notify admin(s) with email
     try {
       const { createNotification, NOTIFICATION_TYPES, ENTITY_TYPES } = require('../services/notificationService');
@@ -5092,6 +5111,26 @@ router.post('/plan-inquiries', async (req, res) => {
     }
 
     const populated = await PlanInquiry.findById(inquiry._id).populate('planId', 'title').exec();
+
+    // AI Assistant foundation: non-blocking enqueue after the existing save.
+    // Feature-flagged in the service; errors can never affect manual chat.
+    try {
+      const savedMessage = populated?.messages?.[populated.messages.length - 1];
+      if (savedMessage?.sender === 'CLIENT') {
+        const { notifyClientMessage } = require('../services/ai/aiDraftService');
+        notifyClientMessage({
+          channel: 'PLAN_CHAT',
+          clientId,
+          inquiryId: populated._id || inquiry._id,
+          planId: plan._id,
+          sourceMessageId: savedMessage._id,
+          sender: 'CLIENT',
+          text: savedMessage.text,
+        });
+      }
+    } catch (aiErr) {
+      console.error('[AI ASSISTANT] plan chat enqueue hook error (non-blocking):', aiErr?.message || aiErr);
+    }
 
     // Notify admin(s) about the NEW client message, mirroring the working Task
     // Chat client→admin flow: one in-app notification per admin (bell + push).

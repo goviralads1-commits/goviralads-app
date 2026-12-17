@@ -36,7 +36,7 @@ const EarningsRedeemRequest = require('../models/EarningsRedeemRequest');
 const pdfService = require('../services/pdfService');
 const { ProgressIconLibrary } = require('../models/ProgressIconLibrary');
 const { authenticateJWT } = require('../middleware/auth');
-const { requireAdmin } = require('../middleware/authorization');
+const { requireAdmin, isMainAdminAccountRecord } = require('../middleware/authorization');
 const { requirePermission, checkPermission, ALL_PERMISSIONS } = require('../middleware/permissions');
 const { stripHtmlTags } = require('../utils/validators');
 const DeviceToken = require('../models/DeviceToken');
@@ -109,6 +109,8 @@ const { FIELDS: PUBLIC_CONTENT_FIELDS, pickContent, validateContent, stageConten
 const { publicCommerce } = require('../utils/planCommerce');
 router.use(require('./adminPublication').router);
 router.use(require('./adminOrderFinance'));
+// AI draft review inbox — strict Main Admin account guard is applied inside.
+router.use('/ai-drafts', require('./adminAiDrafts'));
 
 router.get('/wallets', async (req, res) => {
   try {
@@ -2106,6 +2108,19 @@ router.post('/tasks/:taskId/message', async (req, res) => {
     task.messages.push(newMessage);
     await task.save();
     console.log('[DISCUSSION] Message saved to task:', taskId);
+
+    // AI Assistant foundation: mark any queued/review-ready drafts stale after
+    // a manual Admin reply. Non-blocking and isolated from manual chat.
+    try {
+      const { onAdminReply } = require('../services/ai/aiDraftService');
+      Promise.resolve(onAdminReply({
+        channel: 'TASK_CHAT',
+        taskId: task._id,
+        adminId,
+      })).catch(aiErr => console.error('[AI ASSISTANT] task stale hook error (non-blocking):', aiErr?.message || aiErr));
+    } catch (aiErr) {
+      console.error('[AI ASSISTANT] task stale hook error (non-blocking):', aiErr?.message || aiErr);
+    }
 
     // Notify client with email
     if (task.clientId) {
@@ -7410,6 +7425,19 @@ router.post('/plan-inquiries/:inquiryId/reply', async (req, res) => {
       return res.status(404).json({ error: 'Plan inquiry not found' });
     }
 
+    // AI Assistant foundation: mark any queued/review-ready drafts stale after
+    // a manual Admin reply. Non-blocking and isolated from manual chat.
+    try {
+      const { onAdminReply } = require('../services/ai/aiDraftService');
+      Promise.resolve(onAdminReply({
+        channel: 'PLAN_CHAT',
+        inquiryId: updated._id || inquiryId,
+        adminId: req.user.id,
+      })).catch(aiErr => console.error('[AI ASSISTANT] plan stale hook error (non-blocking):', aiErr?.message || aiErr));
+    } catch (aiErr) {
+      console.error('[AI ASSISTANT] plan stale hook error (non-blocking):', aiErr?.message || aiErr);
+    }
+
     // Notify the OWNING client about the admin reply, mirroring the working Task
     // Chat admin→client flow (in-app notification + push). Runs ONLY here on
     // reply creation (POST) — the GET poll and the status PATCH never notify, so
@@ -7772,10 +7800,18 @@ router.get('/me/permissions', async (req, res) => {
     const user = await User.findById(req.user.id).populate('customRole');
     if (!user) return res.status(404).json({ error: 'User not found' });
 
+    // Strict AI Inbox access flag: only the actual configured Main Admin
+    // account (active, non-deleted ADMIN without a custom role, matching the
+    // token identifier) may access AI draft review. Custom roles with
+    // canReviewAiDrafts:true never get this flag.
+    const canAccessAiInbox = isMainAdminAccountRecord(user)
+      && Boolean(req.user.identifier && req.user.identifier === user.identifier);
+
     // Main admin: no customRole — all permissions granted
     if (user.role === 'ADMIN' && !user.customRole) {
       return res.status(200).json({
         isMainAdmin: true,
+        canAccessAiInbox,
         roleName: 'Main Admin',
         permissions: ALL_PERMISSIONS,
       });
@@ -7784,6 +7820,7 @@ router.get('/me/permissions', async (req, res) => {
     // Sub-admin with a custom role
     return res.status(200).json({
       isMainAdmin: false,
+      canAccessAiInbox: false,
       roleName: user.customRole?.displayName || null,
       permissions: user.customRole?.permissions || {},
     });

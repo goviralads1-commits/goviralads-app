@@ -54,6 +54,9 @@ const NOTIFICATION_TYPES = Object.freeze({
   // real unavailable -> available transition, and only to that plan's
   // subscribers).
   PLAN_AVAILABLE: 'PLAN_AVAILABLE',
+  // Internal Main Admin inbox notification when an AI draft is ready for
+  // manual review. Never sent to clients.
+  AI_DRAFT_READY: 'AI_DRAFT_READY',
 });
 
 // Admin-facing notification types always deliver to the central Admin inbox,
@@ -64,6 +67,7 @@ const ADMIN_NOTIFICATION_TYPES = new Set([
   NOTIFICATION_TYPES.NEW_ORDER,
   NOTIFICATION_TYPES.NOTICE_RESPONSE,
   NOTIFICATION_TYPES.SUBSCRIPTION_REQUEST_SUBMITTED,
+  NOTIFICATION_TYPES.AI_DRAFT_READY,
 ]);
 
 const ENTITY_TYPES = Object.freeze({
@@ -79,6 +83,8 @@ const ENTITY_TYPES = Object.freeze({
   SUBSCRIPTION: 'SUBSCRIPTION',
   // A marketplace Plan. The client notification deep-links this to /plans/:id.
   PLAN: 'PLAN',
+  // Main Admin AI review inbox entity.
+  AI_DRAFT: 'AI_DRAFT',
 });
 
 async function getNotificationsForUser(userId, options = {}) {
@@ -134,6 +140,7 @@ const getClientPushUrl = (relatedEntity, explicitPushUrl) => {
     case ENTITY_TYPES.ORDER: return '/orders';
     case ENTITY_TYPES.SUBSCRIPTION: return '/wallet?scrollToSubscription=true';
     case ENTITY_TYPES.PLAN: return entityId ? `/plans/${entityId}` : '/plans';
+    case ENTITY_TYPES.AI_DRAFT: return entityId ? `/ai-inbox?draftId=${entityId}` : '/ai-inbox';
     default: return '/notifications';
   }
 };

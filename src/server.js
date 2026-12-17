@@ -1110,6 +1110,19 @@ function startPlanAvailabilityNotificationJob() {
   startBackgroundInterval('PLAN AVAILABILITY', () => runAvailabilityPass(), 60 * 1000);
 }
 
+// AI Assistant draft worker (Phase 1). Disabled by default: no timer, query or
+// API client is started unless AI_ASSISTANT_ENABLED=true and a key is present.
+function startAiDraftWorkerJob() {
+  const { getAiConfig } = require('./services/ai/aiConfig');
+  const config = getAiConfig();
+  if (!config.enabled || !config.apiKey) {
+    console.log('[AI ASSISTANT] Worker not started (disabled or missing OPENAI_API_KEY)');
+    return;
+  }
+  const { runOnce } = require('./services/ai/aiDraftService');
+  startBackgroundInterval('AI DRAFTS', () => runOnce(), config.workerIntervalMs);
+}
+
 const PORT = process.env.PORT || 3000;
 
 async function start() {
@@ -1143,6 +1156,9 @@ async function start() {
 
     // Notify subscribed clients when a full plan becomes bookable again
     startPlanAvailabilityNotificationJob();
+
+    // AI Assistant draft worker — feature-flagged, no-op by default
+    startAiDraftWorkerJob();
     
     app.listen(PORT, () => {
       console.log('Backend live');
