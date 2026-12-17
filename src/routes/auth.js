@@ -2,10 +2,24 @@ const express = require('express');
 const User = require('../models/User');
 const { verifyPassword, hashPassword } = require('../services/passwordService');
 const { signAuthToken } = require('../services/jwtService');
-const { mainAdminIdentifier } = require('../config');
 const emailService = require('../services/emailService');
 
 const router = express.Router();
+
+// New client signup notifications go to the documented admin notification
+// inbox (ADMIN_EMAIL), defaulting to info@goviralads.com. The main-admin
+// login identifier is intentionally not used here: it is the CRM login
+// (admin@goviralads.com), not the signup notification recipient.
+const DEFAULT_ADMIN_NOTIFICATION_EMAIL = 'info@goviralads.com';
+const ADMIN_LOGIN_EMAIL = 'admin@goviralads.com';
+const getSignupNotificationRecipient = () => {
+  const configured = (process.env.ADMIN_EMAIL || '').trim();
+  if (configured.toLowerCase() === ADMIN_LOGIN_EMAIL) {
+    console.warn('[ACCOUNT EMAIL] ADMIN_EMAIL is the admin login address; using info@goviralads.com for signup notifications');
+    return DEFAULT_ADMIN_NOTIFICATION_EMAIL;
+  }
+  return emailService.isValidEmail(configured) ? configured : DEFAULT_ADMIN_NOTIFICATION_EMAIL;
+};
 
 // POST /auth/register - Public client self-registration
 router.post('/register', async (req, res) => {
@@ -48,31 +62,27 @@ router.post('/register', async (req, res) => {
 
     console.log(`[REGISTER] New client registration: ${cleanEmail} (ID: ${user._id})`);
 
-    // Tell the main admin that a registration is waiting for review. This runs
+    // Tell the admin that a registration is waiting for review. This runs
     // AFTER the account is persisted as PENDING_APPROVAL and is fire-and-forget:
     // a mail outage must never turn a successful registration into an error.
     try {
-      const adminUser = await User.findOne({ identifier: mainAdminIdentifier, role: 'ADMIN' })
-        .select('identifier email')
-        .lean();
-      const adminEmail = adminUser?.email || adminUser?.identifier;
-      if (adminEmail) {
-        void emailService.notifyAccount('registration-admin', adminEmail, () =>
-          emailService.sendRegistrationPendingAdmin(adminEmail, {
-            appName: process.env.EMAIL_FROM_NAME || 'Go Viral Ads',
-            customerName: user.profile?.name || name.trim(),
-            customerEmail: cleanEmail,
-            customerPhone: user.profile?.phone || '',
-            customerCompany: user.profile?.company || '',
-            registeredAt: new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }),
-            adminUrl: `${process.env.ADMIN_URL || 'https://admin.goviralads.com'}/dashboard`,
-          }, { idempotencyKey: `admin-new-registration-${user._id}` })
-        );
-      } else {
-        console.warn('[ACCOUNT EMAIL] registration-admin skipped: main admin account not found');
+      const adminEmail = getSignupNotificationRecipient();
+      if (!(process.env.ADMIN_EMAIL || '').trim()) {
+        console.warn('[ACCOUNT EMAIL] ADMIN_EMAIL not set; using default admin notification address');
       }
+      void emailService.notifyAccount('registration-admin', adminEmail, () =>
+        emailService.sendRegistrationPendingAdmin(adminEmail, {
+          appName: process.env.EMAIL_FROM_NAME || 'Go Viral Ads',
+          customerName: user.profile?.name || name.trim(),
+          customerEmail: cleanEmail,
+          customerPhone: user.profile?.phone || '',
+          customerCompany: user.profile?.company || '',
+          registeredAt: new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }),
+          adminUrl: `${process.env.ADMIN_URL || 'https://admin.goviralads.com'}/dashboard`,
+        }, { idempotencyKey: `admin-new-registration-${user._id}` })
+      );
     } catch (err) {
-      console.error('[ACCOUNT EMAIL] registration-admin lookup failed:', err.message);
+      console.error('[ACCOUNT EMAIL] registration-admin failed:', err.message);
     }
 
     res.status(201).json({

@@ -10425,10 +10425,13 @@ router.post('/pending-clients/:clientId/reject', async (req, res) => {
 
     // Rejection notice: fire-and-forget, and deliberately free of any internal
     // review note, admin identity or reason beyond the decision itself.
+    // SUPPORT_EMAIL is intentionally independent of ADMIN_EMAIL: changing the
+    // signup notification recipient must not change the support contact shown
+    // in rejection emails.
     void emailService.notifyAccount('account-rejected', client.email || client.identifier, () =>
       emailService.sendAccountRejected(client.email || client.identifier, {
         customerName: client.profile?.name || '',
-        supportEmail: process.env.SUPPORT_EMAIL || process.env.ADMIN_EMAIL || 'admin@goviralads.com',
+        supportEmail: process.env.SUPPORT_EMAIL || 'admin@goviralads.com',
       }, { idempotencyKey: `account-rejected-${client._id}` })
     );
 

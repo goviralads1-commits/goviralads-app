@@ -24,7 +24,7 @@ test('registration still creates PENDING_APPROVAL accounts', () => {
   assert.doesNotMatch(authSource, /status: 'ACTIVE'/);
 });
 
-test('registration notifies the main admin only after the account is created', () => {
+test('registration notifies the configured admin inbox only after the account is created', () => {
   const createAt = authSource.indexOf('await User.create(');
   const notifyAt = authSource.indexOf("notifyAccount('registration-admin'");
   assert.ok(createAt > 0 && notifyAt > createAt, 'email must be queued after User.create');
@@ -32,8 +32,15 @@ test('registration notifies the main admin only after the account is created', (
   assert.match(authSource, /idempotencyKey: `admin-new-registration-\$\{user\._id\}`/);
   // Fire-and-forget: the response must not wait for the provider.
   assert.match(authSource, /void emailService\.notifyAccount\(/);
-  // A failed lookup or send is caught locally, never returned to the customer.
-  assert.match(authSource, /registration-admin lookup failed/);
+  // A failing send is caught locally, never returned to the customer.
+  assert.match(authSource, /registration-admin failed/);
+  // Recipient comes from the documented ADMIN_EMAIL setting with the
+  // info@goviralads.com default; the main-admin login identifier is not used.
+  const registerHandler = authSource.slice(0, authSource.indexOf("router.post('/login'"));
+  assert.match(registerHandler, /process\.env\.ADMIN_EMAIL/);
+  assert.match(registerHandler, /DEFAULT_ADMIN_NOTIFICATION_EMAIL = 'info@goviralads\.com'/);
+  assert.match(registerHandler, /ADMIN_LOGIN_EMAIL = 'admin@goviralads\.com'/);
+  assert.doesNotMatch(registerHandler, /mainAdminIdentifier/);
   const notifyBlock = authSource.slice(notifyAt, notifyAt + 900);
   assert.doesNotMatch(notifyBlock, /return res\.status\(5/);
 });
@@ -57,6 +64,10 @@ test('reject route emails the customer without exposing internal notes', () => {
   // The only data passed is the name and a public support address.
   const call = rejectHandler.slice(sendAt, sendAt + 420);
   assert.doesNotMatch(call, /reason|note|remark|internal|reviewedBy/i);
+  // The support contact is independent of the signup notification recipient.
+  assert.match(call, /process\.env\.SUPPORT_EMAIL/);
+  assert.doesNotMatch(call, /process\.env\.ADMIN_EMAIL/);
+  assert.match(call, /'admin@goviralads\.com'/);
 });
 
 test('approval and rejection do not await the provider', () => {
