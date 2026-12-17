@@ -9,6 +9,7 @@ import ErrorBoundary from './components/ErrorBoundary';
 import LoginForm from './components/LoginForm';
 import Header from './components/Header';
 import CookieConsent from './components/CookieConsent';
+import AppDownloadPopup from './components/AppDownloadPopup';
 import SiteFooter from './components/SiteFooter';
 // Pages are code-split: each route chunk loads only when navigated to
 const Dashboard = React.lazy(() => import('./pages/Dashboard'));
@@ -74,7 +75,8 @@ const Unauthorized = () => (
 const AuthContext = createContext({
   isReady: false,
   isLoggedIn: false,
-  userRole: null
+  userRole: null,
+  userId: null
 });
 
 export const useAuth = () => useContext(AuthContext);
@@ -84,7 +86,8 @@ const AuthProvider = ({ children }) => {
   const [authState, setAuthState] = useState({
     isReady: false,
     isLoggedIn: false,
-    userRole: null
+    userRole: null,
+    userId: null
   });
 
   useEffect(() => {
@@ -93,16 +96,25 @@ const AuthProvider = ({ children }) => {
         const token = localStorage.getItem('token');
         const loggedIn = !!token;
         const role = getUserRole();
+        let userId = null;
+        try {
+          const storedUser = localStorage.getItem('user');
+          const parsedUser = storedUser ? JSON.parse(storedUser) : null;
+          userId = parsedUser?.id ? String(parsedUser.id) : null;
+        } catch {
+          userId = null;
+        }
 
         setAuthState({
           isReady: true,
           isLoggedIn: loggedIn,
-          userRole: role
+          userRole: role,
+          userId: loggedIn ? userId : null
         });
       } catch (err) {
         console.error('[Auth] Init error (non-fatal):', err.message);
         // Safety: always mark ready even if localStorage fails
-        setAuthState({ isReady: true, isLoggedIn: false, userRole: null });
+        setAuthState({ isReady: true, isLoggedIn: false, userRole: null, userId: null });
       }
     };
 
@@ -111,7 +123,7 @@ const AuthProvider = ({ children }) => {
     
     // Safety net: force isReady=true after 3s if not already set
     const safety = setTimeout(() => {
-      setAuthState(prev => prev.isReady ? prev : { isReady: true, isLoggedIn: false, userRole: null });
+      setAuthState(prev => prev.isReady ? prev : { isReady: true, isLoggedIn: false, userRole: null, userId: null });
     }, 3000);
     
     // Also listen for storage changes (when another tab logs in/out)
@@ -526,6 +538,7 @@ const PublicLegalFooter = () => {
 
 // App shell — renders Router immediately so public routes (login) are never blocked
 const AppShell = () => {
+  const { isReady, isLoggedIn, userRole, userId } = useAuth();
   return (
     <CartProvider>
       <Router>
@@ -616,6 +629,7 @@ const AppShell = () => {
           </Suspense>
           <PublicLegalFooter />
           <OrderNotificationPopup />
+          <AppDownloadPopup authReady={isReady} isLoggedIn={isLoggedIn} userRole={userRole} userId={userId} />
           <CookieConsent />
           <NotificationPermissionPrompt />
           <EnableNotificationsReminder />

@@ -30,11 +30,18 @@ const ClientDetail = () => {
   // Toast state
   const [toast, setToast] = useState({ show: false, message: '', type: 'success' });
 
+  // Manual one-time App Download popup states
+  const [appPopupStatus, setAppPopupStatus] = useState(null);
+  const [appPopupLoading, setAppPopupLoading] = useState(false);
+  const [appPopupError, setAppPopupError] = useState('');
+  const [appPopupSending, setAppPopupSending] = useState(false);
+
   useEffect(() => {
     fetchClientData();
     fetchEmployeeAssignments();
     fetchAvailableEmployees();
     fetchAvailableRoles();
+    fetchAppPopupStatus();
   }, [clientId]);
 
   const showToast = (message, type = 'success') => {
@@ -106,6 +113,35 @@ const ClientDetail = () => {
       setAvailableRoles(res.data.roles || []);
     } catch (err) {
       setAvailableRoles([]);
+    }
+  };
+
+  const fetchAppPopupStatus = async () => {
+    try {
+      setAppPopupLoading(true);
+      setAppPopupError('');
+      const res = await api.get(`/admin/clients/${clientId}/app-download-popup`);
+      setAppPopupStatus(res.data);
+    } catch (err) {
+      setAppPopupStatus(null);
+      setAppPopupError(err.response?.data?.error || 'Failed to load app download popup status');
+    } finally {
+      setAppPopupLoading(false);
+    }
+  };
+
+  const handleSendAppPopup = async () => {
+    if (!appPopupStatus?.eligible || appPopupStatus?.pending || appPopupSending) return;
+    try {
+      setAppPopupSending(true);
+      const res = await api.post(`/admin/clients/${clientId}/app-download-popup`);
+      showToast(res.data?.message || 'App Download popup sent');
+      await fetchAppPopupStatus();
+    } catch (err) {
+      showToast(err.response?.data?.error || 'Failed to send app download popup', 'error');
+      if (err.response?.status === 409) fetchAppPopupStatus();
+    } finally {
+      setAppPopupSending(false);
     }
   };
 
@@ -254,7 +290,7 @@ const ClientDetail = () => {
 
         {/* Tabs */}
         <div style={{ display: 'flex', gap: '8px', marginBottom: '24px', overflowX: 'auto', paddingBottom: '4px' }}>
-          {['overview', 'team', 'tasks', 'purchases'].map(tab => (
+          {['overview', 'team', 'tasks', 'purchases', 'appPopup'].map(tab => (
             <button
               key={tab}
               onClick={() => setActiveTab(tab)}
@@ -270,7 +306,7 @@ const ClientDetail = () => {
                 boxShadow: activeTab === tab ? '0 4px 12px rgba(99,102,241,0.3)' : '0 1px 3px rgba(0,0,0,0.06)',
               }}
             >
-              {tab.charAt(0).toUpperCase() + tab.slice(1)}
+              {tab === 'appPopup' ? 'App Popup' : tab.charAt(0).toUpperCase() + tab.slice(1)}
             </button>
           ))}
         </div>
@@ -576,6 +612,150 @@ const ClientDetail = () => {
                   </div>
                 ))}
               </div>
+            )}
+          </div>
+        )}
+
+        {/* App Download Popup Tab */}
+        {activeTab === 'appPopup' && (
+          <div style={{ backgroundColor: '#fff', borderRadius: '16px', padding: '24px', boxShadow: '0 1px 3px rgba(0,0,0,0.06)' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '16px', flexWrap: 'wrap', marginBottom: '18px' }}>
+              <div>
+                <h3 style={{ fontSize: '18px', fontWeight: '700', color: '#0f172a', margin: '0 0 8px' }}>App Download Popup</h3>
+                <p style={{ fontSize: '13px', color: '#64748b', margin: 0, maxWidth: '640px', lineHeight: 1.55 }}>
+                  Manually send the one-time App Download promotional popup to this client. It is delivered once, marked as shown as soon as it displays, and never repeats automatically.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={fetchAppPopupStatus}
+                disabled={appPopupLoading || appPopupSending}
+                style={{ padding: '9px 14px', borderRadius: '10px', border: '1px solid #e2e8f0', backgroundColor: '#fff', fontSize: '13px', fontWeight: '600', color: '#475569', cursor: appPopupLoading ? 'not-allowed' : 'pointer' }}
+              >
+                {appPopupLoading ? 'Refreshing...' : 'Refresh Status'}
+              </button>
+            </div>
+
+            {appPopupLoading && !appPopupStatus ? (
+              <div style={{ padding: '32px', textAlign: 'center', color: '#64748b', backgroundColor: '#f8fafc', borderRadius: '12px' }}>
+                Loading popup status...
+              </div>
+            ) : appPopupError && !appPopupStatus ? (
+              <div style={{ padding: '16px', borderRadius: '12px', backgroundColor: '#fef2f2', border: '1px solid #fecaca', color: '#991b1b', fontSize: '13px' }}>
+                {appPopupError}
+              </div>
+            ) : appPopupStatus && (
+              <>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '12px', marginBottom: '18px' }}>
+                  <div style={{ padding: '14px 16px', borderRadius: '12px', backgroundColor: '#f8fafc', border: '1px solid #e2e8f0' }}>
+                    <div style={{ fontSize: '11px', fontWeight: '700', color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.4px', marginBottom: '6px' }}>Account</div>
+                    <div style={{ fontSize: '13.5px', fontWeight: '700', color: '#0f172a' }}>{appPopupStatus.client?.name || appPopupStatus.client?.identifier || client.name || client.identifier}</div>
+                    <div style={{ fontSize: '12px', color: '#64748b', marginTop: '3px' }}>{appPopupStatus.client?.status || client.status}</div>
+                  </div>
+                  <div style={{ padding: '14px 16px', borderRadius: '12px', backgroundColor: '#f8fafc', border: '1px solid #e2e8f0' }}>
+                    <div style={{ fontSize: '11px', fontWeight: '700', color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.4px', marginBottom: '6px' }}>App Download Link</div>
+                    {appPopupStatus.downloadApp?.enabled && appPopupStatus.downloadApp?.url ? (
+                      <div style={{ fontSize: '12.5px', fontWeight: '600', color: '#166534', wordBreak: 'break-all' }}>{appPopupStatus.downloadApp.url}</div>
+                    ) : (
+                      <div style={{ fontSize: '12.5px', fontWeight: '600', color: '#b45309' }}>Not configured in Settings</div>
+                    )}
+                  </div>
+                  <div style={{ padding: '14px 16px', borderRadius: '12px', backgroundColor: '#f8fafc', border: '1px solid #e2e8f0' }}>
+                    <div style={{ fontSize: '11px', fontWeight: '700', color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.4px', marginBottom: '6px' }}>Delivery Status</div>
+                    {appPopupStatus.pending ? (
+                      <div style={{ fontSize: '12.5px', fontWeight: '700', color: '#b45309' }}>Sent — waiting for client to open the app</div>
+                    ) : appPopupStatus.lastSentAt ? (
+                      <div style={{ fontSize: '12.5px', fontWeight: '700', color: appPopupStatus.lastShownAt ? '#166534' : '#475569' }}>
+                        {appPopupStatus.lastShownAt ? 'Shown to client' : 'Sent — not shown yet'}
+                      </div>
+                    ) : (
+                      <div style={{ fontSize: '12.5px', fontWeight: '700', color: '#64748b' }}>Never sent</div>
+                    )}
+                    {appPopupStatus.lastSentAt && (
+                      <div style={{ fontSize: '11.5px', color: '#64748b', marginTop: '4px' }}>Last sent: {new Date(appPopupStatus.lastSentAt).toLocaleString()}</div>
+                    )}
+                    {appPopupStatus.lastShownAt && (
+                      <div style={{ fontSize: '11.5px', color: '#64748b', marginTop: '2px' }}>Last shown: {new Date(appPopupStatus.lastShownAt).toLocaleString()}</div>
+                    )}
+                  </div>
+                </div>
+
+                {!appPopupStatus.eligible && (
+                  <div style={{ padding: '12px 14px', borderRadius: '10px', backgroundColor: '#fffbeb', border: '1px solid #fde68a', color: '#92400e', fontSize: '12.5px', fontWeight: '600', marginBottom: '14px' }}>
+                    This client is not eligible: {appPopupStatus.eligibilityReason || 'inactive account or app download link is not configured'}.
+                  </div>
+                )}
+
+                <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap', padding: '16px 18px', borderRadius: '14px', backgroundColor: '#eef2ff', border: '1px solid #c7d2fe', marginBottom: '22px' }}>
+                  <div style={{ flex: 1, minWidth: '240px' }}>
+                    <div style={{ fontSize: '13.5px', fontWeight: '700', color: '#312e81' }}>
+                      {appPopupStatus.pending ? 'Popup is pending delivery' : appPopupStatus.lastSentAt ? 'Send a new one-time popup' : 'Send the one-time popup'}
+                    </div>
+                    <div style={{ fontSize: '12px', color: '#4338ca', marginTop: '3px', lineHeight: 1.5 }}>
+                      {appPopupStatus.pending
+                        ? 'The client will see it the next time they are active in the Client App. Only one pending send is allowed at a time.'
+                        : 'This manual action creates one new delivery. The client sees it once, then it never shows again unless you send it again.'}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleSendAppPopup}
+                    disabled={!appPopupStatus.eligible || Boolean(appPopupStatus.pending) || appPopupSending}
+                    style={{
+                      padding: '11px 20px', borderRadius: '11px', border: 'none',
+                      backgroundColor: !appPopupStatus.eligible || appPopupStatus.pending ? '#cbd5e1' : '#4f46e5',
+                      color: '#fff', fontSize: '13.5px', fontWeight: '700',
+                      cursor: !appPopupStatus.eligible || appPopupStatus.pending || appPopupSending ? 'not-allowed' : 'pointer',
+                      opacity: appPopupSending ? 0.7 : 1,
+                    }}
+                  >
+                    {appPopupSending ? 'Sending...' : appPopupStatus.pending ? 'Pending Delivery' : appPopupStatus.lastSentAt ? 'Send Again (Manual)' : 'Send App Download Popup'}
+                  </button>
+                </div>
+
+                <h4 style={{ fontSize: '15px', fontWeight: '700', color: '#0f172a', margin: '0 0 12px' }}>Send History</h4>
+                {!appPopupStatus.history?.length ? (
+                  <div style={{ padding: '28px', textAlign: 'center', color: '#64748b', backgroundColor: '#f8fafc', borderRadius: '12px', fontSize: '13px' }}>
+                    No App Download popup has been sent to this client yet.
+                  </div>
+                ) : (
+                  <div style={{ border: '1px solid #e2e8f0', borderRadius: '12px', overflow: 'hidden' }}>
+                    {appPopupStatus.history.map((item) => {
+                      const outcomeLabel = item.outcome === 'DOWNLOAD_CLICKED' ? 'Download clicked' : item.outcome === 'CLOSED' ? 'Closed by client' : null;
+                      return (
+                        <div key={item.id} style={{ padding: '13px 16px', borderBottom: '1px solid #f1f5f9', display: 'flex', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap', alignItems: 'center' }}>
+                          <div>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                              <span style={{
+                                display: 'inline-block', padding: '3px 9px', borderRadius: '999px', fontSize: '11px', fontWeight: '700',
+                                backgroundColor: item.status === 'SHOWN' ? '#dcfce7' : '#fef3c7',
+                                color: item.status === 'SHOWN' ? '#166534' : '#b45309',
+                              }}>
+                                {item.status === 'SHOWN' ? 'SHOWN' : 'PENDING'}
+                              </span>
+                              {outcomeLabel && (
+                                <span style={{ fontSize: '11.5px', fontWeight: '600', color: item.outcome === 'DOWNLOAD_CLICKED' ? '#4338ca' : '#64748b' }}>
+                                  {outcomeLabel}
+                                </span>
+                              )}
+                            </div>
+                            <div style={{ fontSize: '12px', color: '#64748b', marginTop: '5px' }}>
+                              Sent {new Date(item.sentAt).toLocaleString()}
+                              {item.sentBy ? ` · by ${item.sentBy.name || item.sentBy.identifier || 'Admin'}` : ''}
+                            </div>
+                            {item.shownAt && (
+                              <div style={{ fontSize: '12px', color: '#64748b', marginTop: '2px' }}>
+                                Shown {new Date(item.shownAt).toLocaleString()}
+                                {item.outcomeAt ? ` · ${outcomeLabel || item.outcome} ${new Date(item.outcomeAt).toLocaleString()}` : ''}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </>
             )}
           </div>
         )}

@@ -430,6 +430,8 @@ const adminEmployeeRoutes = require('./routes/adminEmployees');
 const adminClientDataRoutes = require('./routes/adminClientData');
 const adminAnalyticsRoutes = require('./routes/adminAnalytics');
 const adminNotificationStatusRoutes = require('./routes/adminNotificationStatus');
+const adminAppDownloadPopupRoutes = require('./routes/adminAppDownloadPopup');
+const clientAppDownloadPopupRoutes = require('./routes/clientAppDownloadPopup');
 const adminBookingRoutes = require('./routes/adminBooking');
 const adminBookingMasterRoutes = require('./routes/adminBookingMaster');
 const adminMaintenanceRoutes = require('./routes/adminMaintenance');
@@ -504,6 +506,8 @@ app.get('/health/version', (_req, res) => {
 });
 
 app.use('/auth', authRoutes);
+// Client-scoped manual App Download popup delivery (own-account only)
+app.use('/client/app-download-popup', clientAppDownloadPopupRoutes);
 app.use('/client', clientRoutes);
 // Client-scoped Business Analytics (read-only) — mounted before the generic /admin router
 app.use('/admin/analytics', adminAnalyticsRoutes);
@@ -524,6 +528,8 @@ app.use('/admin/employees', adminEmployeeRoutes);
 app.use('/admin/client-data', adminClientDataRoutes);
 // Client push delivery health visibility + intentional re-enable reminders (read-only + in-app reminder)
 app.use('/admin', adminNotificationStatusRoutes);
+// Manual one-time App Download popup control for a selected client
+app.use('/admin', adminAppDownloadPopupRoutes);
 
 // Initialize default legal pages
 async function ensureLegalPages() {
