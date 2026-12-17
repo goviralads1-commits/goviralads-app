@@ -1,10 +1,11 @@
-const CACHE_NAME = 'goviralads-v3';
+const CACHE_NAME = 'goviralads-v4';
 const STATIC_ASSETS = [
   '/',
   '/index.html',
   '/manifest.json',
-  '/gva-icon-192.png',
-  '/gva-icon-512.png',
+  '/favicon.ico',
+  '/gva-logo-192.png',
+  '/gva-logo-512.png',
 ];
 
 // Install event - cache static assets
@@ -156,8 +157,8 @@ self.addEventListener('push', (event) => {
   const data = event.data.json();
   const options = {
     body: data.body || 'You have a new notification',
-    icon: '/gva-icon-192.png',
-    badge: '/gva-icon-192.png',
+    icon: '/gva-logo-192.png',
+    badge: '/gva-logo-192.png',
     vibrate: [100, 50, 100],
     data: {
       url: data.url || '/',

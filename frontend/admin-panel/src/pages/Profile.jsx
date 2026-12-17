@@ -4,13 +4,19 @@ import Header from '../components/Header';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { isPushEnabled, enablePushNotifications, disablePushNotifications } from '../services/pushService';
 
+const resolveProfileView = (loc) => (
+  loc?.state?.activeTab === 'users' ? 'userManager' : 'myProfile'
+);
+
 const Profile = () => {
   const navigate = useNavigate();
   const location = useLocation();
-  const [activeView, setActiveView] = useState(() => {
-    // Check if navigated with state to open User Manager
-    return location.state?.activeTab === 'users' ? 'userManager' : 'myProfile';
-  });
+  const [activeView, setActiveView] = useState(() => resolveProfileView(location));
+
+  // Re-sync when the Header "User Manager" link is clicked while already on /profile
+  useEffect(() => {
+    setActiveView(resolveProfileView(location));
+  }, [location]);
   const [adminProfile, setAdminProfile] = useState(null);
   const [adminStats, setAdminStats] = useState(null);
   const [loading, setLoading] = useState(true);

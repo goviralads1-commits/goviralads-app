@@ -380,21 +380,20 @@ export default function AppDownloadPopup({ authReady = false, isLoggedIn = false
           <div style={{
             width: '76px', height: '76px', margin: '0 auto 14px', borderRadius: '22px',
             background: 'rgba(255,255,255,0.16)', border: '1px solid rgba(255,255,255,0.28)',
-            display: 'flex', alignItems: 'center', justifyContent: 'center',
+            display: 'flex', alignItems: 'center', justifyContent: 'center', overflow: 'hidden',
           }}>
-            <svg width="40" height="40" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-              <rect x="6" y="2.5" width="12" height="19" rx="2.6" stroke="#fff" strokeWidth="1.7" />
-              <path d="M10 5.2h4" stroke="#fff" strokeWidth="1.5" strokeLinecap="round" />
-              <path d="M12 9v5m0 0-2.2-2.2M12 14l2.2-2.2" stroke="#fff" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
-              <circle cx="12" cy="18.2" r="0.9" fill="#fff" />
-            </svg>
+            <img
+              src="/gva-logo.gif"
+              alt="Go Viral Ads logo"
+              style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
+            />
           </div>
 
           <h2 id="app-download-popup-title" style={{ margin: '0 0 8px', fontSize: '22px', fontWeight: 800, letterSpacing: '-0.3px' }}>
-            GoViralAds in your pocket
+            Go Viral Ads in your pocket
           </h2>
           <p style={{ margin: 0, fontSize: '13.5px', lineHeight: 1.55, color: 'rgba(255,255,255,0.92)' }}>
-            Download the GoViralAds app and manage your plans, tasks and updates wherever you are.
+            Download the Go Viral Ads app and manage your plans, tasks and updates wherever you are.
           </p>
         </div>
 

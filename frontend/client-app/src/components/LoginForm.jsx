@@ -25,7 +25,7 @@ const getDownloadAppLink = (downloadApp) => {
 // instantly from the CDN, independent of the backend. GET /public/branding still
 // overrides it reactively when an admin-configured logoUrl exists; this default is
 // used before that response arrives and whenever it returns no logoUrl.
-const DEFAULT_LOGO_URL = '/gva-icon-512.png';
+const DEFAULT_LOGO_URL = '/gva-logo-512.png';
 
 const LoginForm = () => {
   const [email, setEmail] = useState('');

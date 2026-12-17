@@ -250,6 +250,50 @@ const Header = ({ title }) => {
 
   return (
     <>
+      <style>{`
+        .admin-main-nav {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          flex-wrap: nowrap;
+        }
+        .admin-main-nav-link {
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+          flex-shrink: 0;
+          padding: 9px 13px;
+          border-radius: 10px;
+          text-decoration: none;
+          font-size: 13px;
+          font-weight: 600;
+          color: #475569;
+          white-space: nowrap;
+          transition: background-color 0.2s, color 0.2s;
+        }
+        .admin-main-nav-link:hover {
+          background-color: #f8fafc;
+          color: #4f46e5;
+        }
+        .admin-main-nav-link.is-active {
+          background-color: #eef2ff;
+          color: #4f46e5;
+        }
+        @media (max-width: 900px) {
+          .admin-header-row {
+            flex-wrap: wrap;
+          }
+          .admin-main-nav {
+            order: 3;
+            width: 100%;
+            overflow-x: auto;
+            padding-bottom: 2px;
+            -webkit-overflow-scrolling: touch;
+            scrollbar-width: thin;
+          }
+        }
+      `}</style>
+
       {/* Premium Top Header */}
       <header style={{
         backgroundColor: '#ffffff',
@@ -258,15 +302,18 @@ const Header = ({ title }) => {
         top: 0,
         zIndex: 100
       }}>
-        <div style={{
-          maxWidth: '1400px',
-          margin: '0 auto',
-          padding: '12px 20px',
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          gap: '16px'
-        }}>
+        <div
+          className="admin-header-row"
+          style={{
+            maxWidth: '1400px',
+            margin: '0 auto',
+            padding: '12px 20px',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: '16px'
+          }}
+        >
           {/* Left: Logo + App Name */}
           <Link to="/dashboard" style={{ display: 'flex', alignItems: 'center', gap: '12px', textDecoration: 'none' }}>
             <div style={{
@@ -285,6 +332,27 @@ const Header = ({ title }) => {
               {brandSettings.appName}
             </span>
           </Link>
+
+          {/* Main Navigation — visible outside the profile dropdown */}
+          <nav className="admin-main-nav" aria-label="Admin main navigation">
+            {[
+              { to: '/clients', label: 'Clients', icon: '🏢', active: location.pathname === '/clients' || location.pathname.startsWith('/clients/') },
+              { to: '/client-notifications', label: 'Client Notifications', icon: '🔔', active: location.pathname === '/client-notifications' },
+              { to: '/profile', state: { activeTab: 'users' }, label: 'User Manager', icon: '👥', active: location.pathname === '/profile' && location.state?.activeTab === 'users' },
+            ].map(item => (
+              <Link
+                key={item.label}
+                to={item.to}
+                state={item.state}
+                onClick={() => setShowProfileMenu(false)}
+                aria-current={item.active ? 'page' : undefined}
+                className={`admin-main-nav-link${item.active ? ' is-active' : ''}`}
+              >
+                <span aria-hidden="true" style={{ fontSize: '15px' }}>{item.icon}</span>
+                <span>{item.label}</span>
+              </Link>
+            ))}
+          </nav>
 
           {/* Right: Actions */}
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
@@ -479,9 +547,6 @@ const Header = ({ title }) => {
                     </Link>
                     <Link to="/legal-pages" onClick={() => setShowProfileMenu(false)} style={{ display: 'flex', alignItems: 'center', gap: '12px', padding: '12px', borderRadius: '10px', textDecoration: 'none', color: '#374151', fontSize: '14px', fontWeight: '500', transition: 'background 0.2s' }}>
                       <span style={{ fontSize: '16px' }}>📄</span> Content Management
-                    </Link>
-                    <Link to="/client-notifications" onClick={() => setShowProfileMenu(false)} style={{ display: 'flex', alignItems: 'center', gap: '12px', padding: '12px', borderRadius: '10px', textDecoration: 'none', color: '#374151', fontSize: '14px', fontWeight: '500', transition: 'background 0.2s' }}>
-                      <span style={{ fontSize: '16px' }}>🔔</span> Client Notifications
                     </Link>
                     {isMainAdmin && (
                       <>
