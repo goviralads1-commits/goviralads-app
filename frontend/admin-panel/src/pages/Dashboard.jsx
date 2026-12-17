@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import api from '../services/api';
 import Header from '../components/Header';
 import { initPushNotifications, setupForegroundHandler } from '../services/pushService';
@@ -84,6 +84,11 @@ const describeTaskRejectRefund = (order, isOrderLinked, linkedOrder = null) => {
 
 const Dashboard = () => {
   const navigate = useNavigate();
+  // Deep link from the signup notification email:
+  // /dashboard?section=pending&clientId=<userId>
+  const [searchParams] = useSearchParams();
+  const linkedSection = searchParams.get('section');
+  const linkedPendingClientId = (searchParams.get('clientId') || '').trim();
   const [dashboardData, setDashboardData] = useState(null);
   const [notices, setNotices] = useState([]);
   const [clients, setClients] = useState([]);
@@ -145,7 +150,7 @@ const Dashboard = () => {
   const [editingNotice, setEditingNotice] = useState(null);
   const [selectedNotice, setSelectedNotice] = useState(null);
   const [toast, setToast] = useState(null);
-  const [activeSection, setActiveSection] = useState('updates');
+  const [activeSection, setActiveSection] = useState(() => (linkedSection === 'pending' ? 'pending' : 'updates'));
   const [formData, setFormData] = useState({
     title: '',
     content: '',
@@ -169,6 +174,24 @@ const Dashboard = () => {
   // Pending client registrations
   const [pendingClients, setPendingClients] = useState([]);
   const [pendingLoading, setPendingLoading] = useState(false);
+  // Card refs let the email deep link scroll the matching registration into view.
+  const pendingClientRefs = useRef({});
+  const linkedScrollDoneRef = useRef('');
+
+  useEffect(() => {
+    if (linkedSection === 'pending') setActiveSection('pending');
+  }, [linkedSection]);
+
+  useEffect(() => {
+    if (linkedSection !== 'pending' || !linkedPendingClientId || activeSection !== 'pending') return;
+    if (linkedScrollDoneRef.current === linkedPendingClientId) return;
+    if (!pendingClients.some(client => String(client.id) === linkedPendingClientId)) return;
+    const node = pendingClientRefs.current[linkedPendingClientId];
+    if (node && typeof node.scrollIntoView === 'function') {
+      node.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      linkedScrollDoneRef.current = linkedPendingClientId;
+    }
+  }, [linkedSection, linkedPendingClientId, activeSection, pendingClients]);
 
   const handleRejectOrder = async (order) => {
     // Order-linked tasks are refunded only by the order rejection flow, which
@@ -1783,8 +1806,29 @@ const Dashboard = () => {
               </div>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                {pendingClients.map(client => (
-                  <div key={client.id} style={{ backgroundColor: '#fff', borderRadius: '16px', padding: '20px', boxShadow: '0 1px 3px rgba(0,0,0,0.06)', border: '1px solid #fef3c7', borderLeft: '4px solid #f59e0b' }}>
+                {pendingClients.map(client => {
+                  const isLinkedClient = Boolean(linkedPendingClientId) && String(client.id) === linkedPendingClientId;
+                  return (
+                  <div
+                    key={client.id}
+                    id={`pending-client-${client.id}`}
+                    data-client-id={client.id}
+                    ref={(node) => {
+                      if (node) pendingClientRefs.current[String(client.id)] = node;
+                      else delete pendingClientRefs.current[String(client.id)];
+                    }}
+                    style={{
+                      backgroundColor: '#fff',
+                      borderRadius: '16px',
+                      padding: '20px',
+                      boxShadow: isLinkedClient
+                        ? '0 0 0 3px rgba(217, 119, 6, 0.35), 0 1px 3px rgba(0,0,0,0.06)'
+                        : '0 1px 3px rgba(0,0,0,0.06)',
+                      border: isLinkedClient ? '1px solid #d97706' : '1px solid #fef3c7',
+                      borderLeft: '4px solid #f59e0b',
+                      transition: 'box-shadow 0.3s ease, border-color 0.3s ease',
+                    }}
+                  >
                     <div style={{ display: 'flex', alignItems: 'center', gap: '16px', flexWrap: 'wrap' }}>
                       {/* Avatar */}
                       <div style={{ width: '48px', height: '48px', borderRadius: '12px', background: 'linear-gradient(135deg, #f59e0b 0%, #d97706 100%)', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
@@ -1794,8 +1838,11 @@ const Dashboard = () => {
                       </div>
                       {/* Info */}
                       <div style={{ flex: 1, minWidth: '200px' }}>
-                        <div style={{ fontSize: '15px', fontWeight: '700', color: '#0f172a', marginBottom: '4px' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', fontSize: '15px', fontWeight: '700', color: '#0f172a', marginBottom: '4px' }}>
                           {client.name || 'Unknown'}
+                          {isLinkedClient && (
+                            <span style={{ fontSize: '11px', fontWeight: '700', backgroundColor: '#fef3c7', color: '#b45309', padding: '2px 8px', borderRadius: '6px' }}>From review email</span>
+                          )}
                         </div>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap', fontSize: '13px', color: '#64748b' }}>
                           <span>✉️ {client.email}</span>
@@ -1847,7 +1894,8 @@ const Dashboard = () => {
                       </div>
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

@@ -9,6 +9,7 @@ const path = require('node:path');
 
 const authSource = fs.readFileSync(path.join(__dirname, '../src/routes/auth.js'), 'utf8');
 const adminSource = fs.readFileSync(path.join(__dirname, '../src/routes/admin.js'), 'utf8');
+const emailServiceSource = fs.readFileSync(path.join(__dirname, '../src/services/emailService.js'), 'utf8');
 
 const approveHandler = adminSource.slice(
   adminSource.indexOf("router.post('/pending-clients/:clientId/approve'"),
@@ -34,13 +35,16 @@ test('registration notifies the configured admin inbox only after the account is
   assert.match(authSource, /void emailService\.notifyAccount\(/);
   // A failing send is caught locally, never returned to the customer.
   assert.match(authSource, /registration-admin failed/);
-  // Recipient comes from the documented ADMIN_EMAIL setting with the
-  // info@goviralads.com default; the main-admin login identifier is not used.
+  // Recipient comes from the central Admin notification inbox helper, whose
+  // default is info@goviralads.com and which never uses the admin login
+  // identifier. The main-admin account is never queried for the recipient.
   const registerHandler = authSource.slice(0, authSource.indexOf("router.post('/login'"));
-  assert.match(registerHandler, /process\.env\.ADMIN_EMAIL/);
-  assert.match(registerHandler, /DEFAULT_ADMIN_NOTIFICATION_EMAIL = 'info@goviralads\.com'/);
-  assert.match(registerHandler, /ADMIN_LOGIN_EMAIL = 'admin@goviralads\.com'/);
+  assert.match(registerHandler, /emailService\.getAdminNotificationEmail\(\)/);
+  assert.doesNotMatch(registerHandler, /process\.env\.ADMIN_EMAIL/);
   assert.doesNotMatch(registerHandler, /mainAdminIdentifier/);
+  assert.match(emailServiceSource, /DEFAULT_ADMIN_NOTIFICATION_EMAIL = 'info@goviralads\.com'/);
+  assert.match(emailServiceSource, /ADMIN_LOGIN_EMAIL = 'admin@goviralads\.com'/);
+  assert.match(emailServiceSource, /process\.env\.ADMIN_EMAIL/);
   const notifyBlock = authSource.slice(notifyAt, notifyAt + 900);
   assert.doesNotMatch(notifyBlock, /return res\.status\(5/);
 });

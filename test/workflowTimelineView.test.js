@@ -1159,7 +1159,10 @@ function clientHarness(user = { id: 'owner', role: 'CLIENT' }, app = 'client-app
     // The admin Dashboard reads stored permissions for the PDF report controls;
     // the harness has no localStorage, so no stored permissions exist.
     getPermissions: () => null },
-    'react-router-dom': { useNavigate: () => () => {} }, '../components/Header': () => null,
+    'react-router-dom': {
+        useNavigate: () => () => {},
+        useSearchParams: () => [{ get: () => null }, () => {}],
+      }, '../components/Header': () => null,
     '../services/pushService': { initPushNotifications() {}, setupForegroundHandler: () => () => {} }, '../App': { useAuth: () => ({ user }) } };
   const load = (name, extension = 'jsx', folder = 'components') => {
     const module = { exports: {} };

@@ -143,6 +143,13 @@ test('1. successful signup emails the configured admin address once', async () =
   assert.match(payload.subject, /Action required: new client registration/);
   assert.match(payload.html, /signup-test@example\.invalid/);
   assert.equal(options.idempotencyKey, 'admin-new-registration-507f1f77bcf86cd799439011');
+  // Review button must land on the protected Admin Panel pending review view
+  // for this exact client, never on the public website.
+  assert.ok(
+    payload.html.includes('href="https://admin.goviralads.com/dashboard?section=pending&clientId=507f1f77bcf86cd799439011"'),
+    'Review button must deep-link to /dashboard?section=pending&clientId=<clientId>'
+  );
+  assert.doesNotMatch(payload.html, /href="https:\/\/admin\.goviralads\.com\/dashboard"/);
 
   // The main-admin account is never queried for the recipient.
   assert.ok(h.userQueries.every((q) => q.role === undefined), 'no admin-role lookup is made');
@@ -228,4 +235,34 @@ test('7. provider not configured does not break registration', async () => {
   assert.equal(res.payload.success, true);
   assert.equal(h.getCreates(), 1);
   assert.ok(await waitFor(() => h.sent.length === 0), 'no provider call without a key');
+});
+
+test('8. Review button links to the specific client inside the Admin Panel pending view', async () => {
+  resetEnv({ ADMIN_URL: 'https://admin.goviralads.com///' });
+  const createdId = '65f0abc1234567890abcdef1';
+  const h = loadRegister({ createdId });
+  const res = await invoke(h.handler, validBody);
+
+  assert.equal(res.statusCode, 201);
+  assert.equal(await waitFor(() => h.sent.length > 0), true);
+  const { payload } = h.sent[0];
+  const expectedUrl = `https://admin.goviralads.com/dashboard?section=pending&clientId=${createdId}`;
+  const reviewHref = payload.html.match(/href="(https:\/\/admin\.goviralads\.com[^"]*)"/)?.[1] || '';
+  assert.equal(reviewHref, expectedUrl);
+  // The review link must never be a public approve/reject endpoint.
+  assert.doesNotMatch(reviewHref, /approve|reject/i);
+});
+
+test('9. Review link URL-encodes the client id', async () => {
+  resetEnv();
+  const createdId = 'id/with?special&chars';
+  const h = loadRegister({ createdId });
+  const res = await invoke(h.handler, validBody);
+
+  assert.equal(res.statusCode, 201);
+  assert.equal(await waitFor(() => h.sent.length > 0), true);
+  const { payload } = h.sent[0];
+  assert.ok(
+    payload.html.includes('href="https://admin.goviralads.com/dashboard?section=pending&clientId=id%2Fwith%3Fspecial%26chars"')
+  );
 });

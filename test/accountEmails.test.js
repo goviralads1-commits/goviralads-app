@@ -59,7 +59,7 @@ test('1. registration email reaches the main admin with the submitted details', 
     customerPhone: '+91 90000 00000',
     customerCompany: 'Asha Media',
     registeredAt: '10/12/2026, 4:30 pm',
-    adminUrl: 'https://admin.goviralads.com/dashboard',
+    adminUrl: 'https://admin.goviralads.com/dashboard?section=pending&clientId=abc123',
   }, { idempotencyKey: 'admin-new-registration-abc123' });
 
   assert.equal(result.success, true);
@@ -76,6 +76,7 @@ test('1. registration email reaches the main admin with the submitted details', 
   assert.match(payload.html, /PENDING_APPROVAL/);
   assert.match(payload.html, /cannot sign in until you approve/);
   assert.match(payload.html, /https:\/\/admin\.goviralads\.com\/dashboard/);
+  assert.match(payload.html, /href="https:\/\/admin\.goviralads\.com\/dashboard\?section=pending&clientId=abc123"/);
   assert.equal(options.idempotencyKey, 'admin-new-registration-abc123');
 });
 

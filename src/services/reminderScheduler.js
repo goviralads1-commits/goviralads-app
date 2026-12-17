@@ -249,31 +249,31 @@ const autoStartScheduledTasks = guardJob('Task auto-start check', async () => {
 // 5) Already handled in ticket reply endpoints, but we export the function
 const sendTicketReplyEmail = async (ticket, replyMessage, recipientRole) => {
   try {
-    const recipient = recipientRole === 'CLIENT' 
-      ? await User.findById(ticket.clientId)
-      : await User.findOne({ role: 'ADMIN' });
-    
-    if (!recipient) return;
-    
     if (recipientRole === 'CLIENT') {
+      const recipient = await User.findById(ticket.clientId);
+      if (!recipient) return;
+
       await emailService.sendTicketReply(recipient.identifier, {
         ticketNumber: ticket.ticketNumber,
         subject: ticket.subject,
         message: replyMessage,
         ticketUrl: `http://localhost:5175/tickets/${ticket._id}`
       });
-    } else {
-      const client = await User.findById(ticket.clientId);
-      await emailService.sendClientReply(recipient.identifier, {
-        ticketNumber: ticket.ticketNumber,
-        subject: ticket.subject,
-        clientEmail: client?.identifier || 'Unknown',
-        message: replyMessage,
-        ticketUrl: `http://localhost:5173/tickets/${ticket._id}`
-      });
+      console.log(`[REMINDER] Sent ticket reply email to ${recipient.identifier}`);
+      return;
     }
-    
-    console.log(`[REMINDER] Sent ticket reply email to ${recipient.identifier}`);
+
+    // Admin-facing ticket reply emails go to the central Admin inbox.
+    const client = await User.findById(ticket.clientId);
+    const adminEmail = emailService.getAdminNotificationEmail();
+    await emailService.sendClientReply(adminEmail, {
+      ticketNumber: ticket.ticketNumber,
+      subject: ticket.subject,
+      clientEmail: client?.identifier || 'Unknown',
+      message: replyMessage,
+      ticketUrl: `http://localhost:5173/tickets/${ticket._id}`
+    });
+    console.log(`[REMINDER] Sent ticket reply email to ${adminEmail}`);
   } catch (error) {
     console.error('[REMINDER] Error sending ticket reply email:', error.message);
   }

@@ -19,6 +19,17 @@ const isValidEmail = (email) => {
   return EMAIL_REGEX.test(email.trim());
 };
 
+// Central inbox for every Admin-facing notification email. ADMIN_EMAIL may
+// override it, but the CRM admin login address is never a notification
+// recipient; missing, invalid or admin-login values fall back to info@.
+const DEFAULT_ADMIN_NOTIFICATION_EMAIL = 'info@goviralads.com';
+const ADMIN_LOGIN_EMAIL = 'admin@goviralads.com';
+const getAdminNotificationEmail = () => {
+  const configured = (process.env.ADMIN_EMAIL || '').trim();
+  if (configured.toLowerCase() === ADMIN_LOGIN_EMAIL) return DEFAULT_ADMIN_NOTIFICATION_EMAIL;
+  return isValidEmail(configured) ? configured : DEFAULT_ADMIN_NOTIFICATION_EMAIL;
+};
+
 // Registration details are customer-supplied, so they are escaped before being
 // placed into HTML templates. Subjects are flattened to one line so a value can
 // never inject additional mail headers.
@@ -570,6 +581,7 @@ const emailService = {
   buildSubscriptionReminder,
   isConfigured: isEmailConfigured,
   isValidEmail: isValidEmail,
+  getAdminNotificationEmail,
   
   sendWelcome: async (to, data) => {
     console.log('[EMAIL] sendWelcome called for:', to);

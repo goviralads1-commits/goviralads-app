@@ -6,20 +6,23 @@ const emailService = require('../services/emailService');
 
 const router = express.Router();
 
-// New client signup notifications go to the documented admin notification
-// inbox (ADMIN_EMAIL), defaulting to info@goviralads.com. The main-admin
-// login identifier is intentionally not used here: it is the CRM login
-// (admin@goviralads.com), not the signup notification recipient.
-const DEFAULT_ADMIN_NOTIFICATION_EMAIL = 'info@goviralads.com';
-const ADMIN_LOGIN_EMAIL = 'admin@goviralads.com';
-const getSignupNotificationRecipient = () => {
-  const configured = (process.env.ADMIN_EMAIL || '').trim();
-  if (configured.toLowerCase() === ADMIN_LOGIN_EMAIL) {
-    console.warn('[ACCOUNT EMAIL] ADMIN_EMAIL is the admin login address; using info@goviralads.com for signup notifications');
-    return DEFAULT_ADMIN_NOTIFICATION_EMAIL;
-  }
-  return emailService.isValidEmail(configured) ? configured : DEFAULT_ADMIN_NOTIFICATION_EMAIL;
+// New client signup notifications go to the central Admin notification inbox
+// resolved by emailService (ADMIN_EMAIL override, info@goviralads.com default).
+// The main-admin login identifier (admin@goviralads.com) is never used as a
+// notification recipient.
+const getSignupNotificationRecipient = () => emailService.getAdminNotificationEmail();
+
+const getAdminPanelBaseUrl = () => {
+  const configured = (process.env.ADMIN_URL || 'https://admin.goviralads.com').trim().replace(/\/+$/, '');
+  return configured || 'https://admin.goviralads.com';
 };
+
+// Deep link into the protected Admin Panel: opens the Dashboard's Pending Clients
+// section and highlights the new registration. The link only selects the client
+// for review; approving or rejecting still requires an authenticated ADMIN call
+// to POST /admin/pending-clients/:clientId/approve|reject.
+const buildPendingClientReviewUrl = (clientId) =>
+  `${getAdminPanelBaseUrl()}/dashboard?section=pending&clientId=${encodeURIComponent(String(clientId))}`;
 
 // POST /auth/register - Public client self-registration
 router.post('/register', async (req, res) => {
@@ -67,9 +70,6 @@ router.post('/register', async (req, res) => {
     // a mail outage must never turn a successful registration into an error.
     try {
       const adminEmail = getSignupNotificationRecipient();
-      if (!(process.env.ADMIN_EMAIL || '').trim()) {
-        console.warn('[ACCOUNT EMAIL] ADMIN_EMAIL not set; using default admin notification address');
-      }
       void emailService.notifyAccount('registration-admin', adminEmail, () =>
         emailService.sendRegistrationPendingAdmin(adminEmail, {
           appName: process.env.EMAIL_FROM_NAME || 'Go Viral Ads',
@@ -78,7 +78,7 @@ router.post('/register', async (req, res) => {
           customerPhone: user.profile?.phone || '',
           customerCompany: user.profile?.company || '',
           registeredAt: new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }),
-          adminUrl: `${process.env.ADMIN_URL || 'https://admin.goviralads.com'}/dashboard`,
+          adminUrl: buildPendingClientReviewUrl(user._id),
         }, { idempotencyKey: `admin-new-registration-${user._id}` })
       );
     } catch (err) {

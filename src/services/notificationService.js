@@ -56,6 +56,16 @@ const NOTIFICATION_TYPES = Object.freeze({
   PLAN_AVAILABLE: 'PLAN_AVAILABLE',
 });
 
+// Admin-facing notification types always deliver to the central Admin inbox,
+// independent of which admin account record is the in-app recipient.
+const ADMIN_NOTIFICATION_TYPES = new Set([
+  NOTIFICATION_TYPES.RECHARGE_REQUEST_SUBMITTED,
+  NOTIFICATION_TYPES.TASK_PURCHASED,
+  NOTIFICATION_TYPES.NEW_ORDER,
+  NOTIFICATION_TYPES.NOTICE_RESPONSE,
+  NOTIFICATION_TYPES.SUBSCRIPTION_REQUEST_SUBMITTED,
+]);
+
 const ENTITY_TYPES = Object.freeze({
   RECHARGE_REQUEST: 'RECHARGE_REQUEST',
   TASK: 'TASK',
@@ -202,13 +212,18 @@ async function triggerNotificationEmail(notifData) {
       return;
     }
     
-    // Fetch recipient email
-    const user = await User.findById(notifData.recipientId).select('email identifier').exec();
+    // Fetch recipient account
+    const user = await User.findById(notifData.recipientId).select('email identifier role').exec();
+    const type = notifData.type || 'GENERAL';
+    const recipientRole = String(user?.role || '').toUpperCase();
+    const isAdminRecipient = recipientRole === 'ADMIN' || recipientRole === 'MAIN_ADMIN';
+    const isAdminFacing = ADMIN_NOTIFICATION_TYPES.has(type) || isAdminRecipient;
 
-    // Unchanged recipient resolution, shared by every notification (including
-    // the working admin flows): the recipient account's email, else its
-    // identifier. No separate admin address is introduced here.
-    const recipientEmail = user ? (user.email || user.identifier) : null;
+    // Every Admin-facing email goes to the central Admin inbox. Client-facing
+    // notifications keep the client account's email, else its identifier.
+    const recipientEmail = isAdminFacing
+      ? emailService.getAdminNotificationEmail()
+      : (user ? (user.email || user.identifier) : null);
 
     console.log('[NOTIF EMAIL] Recipient email resolved:', recipientEmail || '(none)');
 
@@ -225,7 +240,6 @@ async function triggerNotificationEmail(notifData) {
     // Build email based on notification type
     const dashboardUrl = process.env.CLIENT_URL || 'https://goviralads.com';
     const adminDashboardUrl = process.env.ADMIN_URL || 'https://admin.goviralads.com';
-    const type = notifData.type || 'GENERAL';
 
     // Structured template data (order/plan/payment details) and the provider
     // idempotency key. `deliveryResult` is only set where a template surfaces
