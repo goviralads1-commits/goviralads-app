@@ -23,6 +23,7 @@ const { createSecurityStore } = require('../src/services/crmTools/securityStore'
 const { createManagerService, ManagerAiError } = require('../src/services/ai/managerService');
 const { isMainAdminAccountRecord } = require('../src/middleware/authorization');
 const { createAdminAiManagerRouter } = require('../src/routes/adminAiManager');
+const { AiBudgetLock } = require('../src/models/AiBudgetLock');
 const aiPricing = require('../src/services/ai/aiPricing');
 
 const ADMIN_ID = 'a'.repeat(24);
@@ -185,16 +186,18 @@ function makeUsageModel() {
   return model;
 }
 
-function makeBudgetLock({ busy = false, failAcquire = false, failRenew = false, failRelease = false, failDebt = false } = {}) {
+function makeBudgetLock({ busy = false, failAcquire = false, failRenew = false, failRelease = false, failDebt = false, failReserve = false, failSettle = false } = {}) {
   const state = {
     _id: 'openai_generation',
     ownerId: busy ? 'other-owner' : null,
     expiresAt: busy ? new Date('2026-09-23T13:00:00.000Z') : new Date(0),
     unaccountedCostUsd: 0,
     accountingDebtAt: null,
+    reservedCostUsd: 0,
+    reservedAt: null,
   };
-  const calls = { renew: 0, release: 0 };
-  const options = { failRenew, failRelease, failDebt };
+  const calls = { renew: 0, release: 0, reserve: 0, settle: 0 };
+  const options = { failRenew, failRelease, failDebt, failReserve, failSettle };
   return {
     state,
     calls,
@@ -219,8 +222,19 @@ function makeBudgetLock({ busy = false, failAcquire = false, failRenew = false, 
     },
     async updateOne(filter, update) {
       if (update.$inc) {
-        if (options.failDebt) throw new Error('simulated debt write failure');
+        if (filter.ownerId && filter.ownerId !== state.ownerId) return { matchedCount: 0 };
         for (const [key, amount] of Object.entries(update.$inc)) {
+          if (key === 'unaccountedCostUsd' && options.failDebt) {
+            throw new Error('simulated debt write failure');
+          }
+          if (key === 'reservedCostUsd' && amount > 0) {
+            if (options.failReserve) throw new Error('simulated reservation write failure');
+            calls.reserve += 1;
+          }
+          if (key === 'reservedCostUsd' && amount < 0) {
+            if (options.failSettle) throw new Error('simulated reservation release failure');
+            calls.settle += 1;
+          }
           state[key] = (Number(state[key]) || 0) + amount;
         }
         if (update.$set) Object.assign(state, update.$set);
@@ -327,7 +341,7 @@ function createHarness(options = {}) {
     now: () => new Date('2026-09-23T12:00:00.000Z'),
   });
 
-  return { service, config, conversations, messages, usage, budgetLock, modelCalls, toolExecutions, limitCalls, stored, registry };
+  return { service, config, conversations, messages, usage, budgetLock, draftSpend, modelCalls, toolExecutions, limitCalls, stored, registry };
 }
 
 // ---------------------------------------------------------------------------
@@ -972,6 +986,8 @@ test('Manager AI enforces the shared budget again before each paid tool round', 
     AiManagerUsage: usage,
     AiBudgetLock: budgetLock,
     spendService: {
+      async reserveCost({ costUsd }) { return { reserved: true, costUsd }; },
+      async releaseReservedCost() { return { released: true }; },
       async spendSummary() {
         spendCall += 1;
         return spendCall === 1
@@ -1028,6 +1044,8 @@ test('Manager AI persists unaccounted cost as shared budget debt when usage writ
   assert.equal(harness.usage.rows.length, 0);
   assert.equal(harness.budgetLock.state.unaccountedCostUsd, 0.05);
   assert.ok(harness.budgetLock.state.accountingDebtAt);
+  // The pre-call reservation was durably released only after the debt persisted.
+  assert.ok(Math.abs(harness.budgetLock.state.reservedCostUsd) < 1e-9);
   // Spend status includes the debt so the UI and the next preflight see it.
   assert.ok(Math.abs(result.budget.dayCostUsd - 0.98) < 1e-9);
   const status = await harness.service.getStatus();
@@ -1041,11 +1059,10 @@ test('Manager AI persists unaccounted cost as shared budget debt when usage writ
   assert.equal(harness.budgetLock.state.ownerId, null);
 });
 
-test('Manager AI fails closed when usage and debt writes both fail and still blocks the next call locally', async () => {
+test('Manager AI durably pre-charges paid calls so a restart cannot forget costs when usage and debt writes both fail', async () => {
   resetLocalUnaccountedForTests();
   try {
     const harness = createHarness({
-      draftSpend: { dayCostUsd: 0.93, monthCostUsd: 0.93 },
       budgetLockOptions: { failDebt: true },
       script: [
         textResponse('Answer.', { estimatedCostUsd: 0.05 }),
@@ -1062,17 +1079,63 @@ test('Manager AI fails closed when usage and debt writes both fail and still blo
     assert.equal(harness.messages.rows.length, 0);
     assert.equal(harness.budgetLock.state.ownerId, null);
     assert.equal(harness.budgetLock.state.unaccountedCostUsd, 0);
+    const reserved = harness.budgetLock.state.reservedCostUsd;
+    assert.ok(reserved > 0, 'pre-call reservation must stay durably counted');
+    assert.ok(harness.budgetLock.state.reservedAt);
+    assert.equal(harness.budgetLock.calls.reserve, 1);
+    assert.equal(harness.budgetLock.calls.settle, 0);
 
-    // Even after the database recovers, the in-process debt keeps the cap safe.
+    // Simulate a process restart: process-local memory is cleared, only the
+    // shared lock document survives. Spend is placed near the daily cap so the
+    // durable reservation alone blocks the next paid call.
+    resetLocalUnaccountedForTests();
     harness.usage.failCreate = false;
     harness.budgetLock.options.failDebt = false;
+    harness.draftSpend.dayCostUsd = 1 - reserved;
+    harness.draftSpend.monthCostUsd = 1 - reserved;
     await assert.rejects(
       () => harness.service.chat({ adminId: ADMIN_ID, message: 'Again?' }),
       error => error.code === 'AI_BUDGET_EXCEEDED' && error.status === 429
     );
     assert.equal(harness.modelCalls.length, 1);
+    assert.equal(harness.budgetLock.state.ownerId, null);
   } finally {
     resetLocalUnaccountedForTests();
+  }
+});
+
+test('Manager AI fails closed before any paid call when the durable reservation cannot be written', async () => {
+  const harness = createHarness({
+    budgetLockOptions: { failReserve: true },
+    script: [textResponse('must not run')],
+  });
+  await assert.rejects(
+    () => harness.service.chat({ adminId: ADMIN_ID, message: 'Summary?' }),
+    error => error.code === 'AI_BUDGET_LOCK_UNAVAILABLE' && error.status === 503 && error.retryable === true
+  );
+  assert.equal(harness.modelCalls.length, 0);
+  assert.equal(harness.budgetLock.state.reservedCostUsd, 0);
+  assert.equal(harness.budgetLock.state.ownerId, null);
+});
+
+test('Manager AI keeps the conservative reservation when its release fails', async () => {
+  const harness = createHarness({
+    budgetLockOptions: { failSettle: true },
+    script: [textResponse('Answer.', { estimatedCostUsd: 0.001 })],
+  });
+  const result = await harness.service.chat({ adminId: ADMIN_ID, message: 'Summary?' });
+  assert.equal(result.message.content, 'Answer.');
+  assert.equal(harness.usage.rows.length, 1);
+  const reserved = harness.budgetLock.state.reservedCostUsd;
+  assert.ok(reserved > 0);
+  assert.ok(Math.abs(result.budget.dayCostUsd - (0.001 + reserved)) < 1e-9);
+  assert.equal(harness.budgetLock.state.unaccountedCostUsd, 0);
+  assert.equal(harness.budgetLock.state.ownerId, null);
+});
+
+test('AiBudgetLock schema persists the unaccounted debt and reservation fields', () => {
+  for (const field of ['unaccountedCostUsd', 'accountingDebtAt', 'reservedCostUsd', 'reservedAt']) {
+    assert.ok(AiBudgetLock.schema.path(field), `AiBudgetLock schema must include ${field}`);
   }
 });
 

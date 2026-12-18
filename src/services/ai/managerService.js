@@ -303,7 +303,25 @@ function createManagerService(overrides = {}) {
     };
   }
 
-  async function recordUsage({ adminId, conversationId, config, prompt, source, nowDate, toolRounds, fallbackCostUsd = 0 }) {
+  async function recordUsage({ adminId, conversationId, config, prompt, source, nowDate, toolRounds, fallbackCostUsd = 0, reservedCostUsd = 0 }) {
+    // The conservative pre-call charge is released only after the real cost is
+    // durably stored (usage row or shared debt). If any write fails, the
+    // reservation is intentionally left on the lock document so a restarted
+    // process still counts the paid request against the shared budget.
+    async function releaseReservation() {
+      const amount = Math.max(0, Number(reservedCostUsd) || 0);
+      if (!(amount > 0)) return;
+      if (!deps.spendService || typeof deps.spendService.releaseReservedCost !== 'function') return;
+      try {
+        const result = await deps.spendService.releaseReservedCost({ costUsd: amount });
+        if (!result?.released) {
+          loggerError('[AI MANAGER] reservation release not confirmed; keeping reserved budget:', result?.reason || 'unknown');
+        }
+      } catch (error) {
+        loggerError('[AI MANAGER] reservation release failed; keeping reserved budget:', error?.message || error);
+      }
+    }
+
     const usage = source?.usage;
     const explicitCost = Math.max(0, Number(source?.estimatedCostUsd) || 0);
     const fallback = Math.max(0, Number(fallbackCostUsd) || 0);
@@ -313,7 +331,10 @@ function createManagerService(overrides = {}) {
     // this request.
     const useFallback = !usage || (totalTokens <= 0 && explicitCost <= 0) || explicitCost <= 0;
     const estimatedCostUsd = useFallback ? Math.max(explicitCost, fallback) : explicitCost;
-    if (!(estimatedCostUsd > 0)) return;
+    if (!(estimatedCostUsd > 0)) {
+      await releaseReservation();
+      return;
+    }
     const usageDoc = useFallback && (!usage || totalTokens <= 0)
       ? { inputTokens: 0, outputTokens: 0, totalTokens: 0, cachedInputTokens: 0 }
       : usage;
@@ -338,15 +359,15 @@ function createManagerService(overrides = {}) {
     };
     try {
       await deps.AiManagerUsage.create(doc);
+      await releaseReservation();
       return;
     } catch (error) {
       loggerError('[AI MANAGER] usage record failed; recording shared budget debt:', error?.message || error);
     }
 
     // The paid call already happened. Store its cost as unaccounted debt on the
-    // shared budget lock so future preflights cannot bypass the budget; if even
-    // that fails, the spend service tracks an in-process debt and this request
-    // fails closed.
+    // shared budget lock so future preflights cannot bypass the budget. The
+    // pre-call reservation is released only after that debt is durable.
     let debt = { persisted: false, local: false };
     if (deps.spendService && typeof deps.spendService.recordUnaccountedCost === 'function') {
       try {
@@ -355,10 +376,12 @@ function createManagerService(overrides = {}) {
         debt = { persisted: false, local: false };
       }
     }
-    if (debt && debt.persisted) return;
-    if (debt && debt.local) {
-      throw new ManagerAiError('AI_BUDGET_ACCOUNTING_FAILED', 'AI usage could not be recorded; request cancelled to protect the shared budget.', 503, { retryable: true });
+    if (debt && debt.persisted) {
+      await releaseReservation();
+      return;
     }
+    // Debt could not be persisted: leave the durable pre-call reservation in
+    // place (it is at least the conservative maximum cost) and fail closed.
     throw new ManagerAiError('AI_BUDGET_ACCOUNTING_FAILED', 'AI usage could not be recorded; request cancelled to protect the shared budget.', 503, { retryable: true });
   }
 
@@ -541,6 +564,31 @@ function createManagerService(overrides = {}) {
         }
 
         let result;
+        // Durably pre-charge the conservative maximum cost of this paid call
+        // while the lease is held. This must succeed before the provider is
+        // called so a crash, restart or later DB write failure can never
+        // forget the request or allow the shared budget to be bypassed.
+        let reservation;
+        try {
+          if (!deps.spendService || typeof deps.spendService.reserveCost !== 'function') {
+            reservation = { reserved: false, reason: 'LOCK_UNAVAILABLE' };
+          } else {
+            reservation = await deps.spendService.reserveCost({
+              costUsd: projectedMaxCostUsd,
+              ownerId: lease.ownerId,
+              nowDate: deps.now(),
+            });
+          }
+        } catch (error) {
+          loggerError('[AI MANAGER] budget reservation failed; failing closed:', error?.message || error);
+          reservation = { reserved: false, reason: 'WRITE_FAILED' };
+        }
+        if (!reservation || !reservation.reserved) {
+          if (reservation?.reason === 'LEASE_NOT_HELD') {
+            throw new ManagerAiError('AI_BUDGET_LOCK_LOST', 'AI budget lock was lost; request cancelled', 503, { retryable: true });
+          }
+          throw new ManagerAiError('AI_BUDGET_LOCK_UNAVAILABLE', 'AI budget reservation is unavailable; request cancelled', 503, { retryable: true });
+        }
         try {
           result = await deps.callModel({
             config,
@@ -560,6 +608,7 @@ function createManagerService(overrides = {}) {
             nowDate: deps.now(),
             toolRounds,
             fallbackCostUsd: projectedMaxCostUsd,
+            reservedCostUsd: projectedMaxCostUsd,
           });
           throw mapModelError(error);
         }
@@ -573,6 +622,7 @@ function createManagerService(overrides = {}) {
           nowDate: deps.now(),
           toolRounds,
           fallbackCostUsd: projectedMaxCostUsd,
+          reservedCostUsd: projectedMaxCostUsd,
         });
         const usage = result?.usage || {};
         totalUsage.inputTokens += Math.max(0, Number(usage.inputTokens) || 0);

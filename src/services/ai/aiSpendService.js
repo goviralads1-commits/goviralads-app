@@ -75,8 +75,8 @@ function readCostRow(rows) {
 const DEFAULT_LEASE_ID = 'openai_generation';
 
 // Process-local unaccounted cost used only when the shared lock document cannot
-// be updated. It keeps future preflights in this process conservative instead
-// of silently forgetting a paid request.
+// be updated. Durable paid calls are protected by a pre-call reservation, so
+// this is only an extra conservative fallback while the process is alive.
 const localUnaccounted = [];
 
 function resetLocalUnaccountedForTests() {
@@ -87,7 +87,12 @@ async function readDebtRow(AiBudgetLock, leaseId) {
   if (!AiBudgetLock || typeof AiBudgetLock.findOne !== 'function') return null;
   let query = AiBudgetLock.findOne(
     { _id: leaseId },
-    { unaccountedCostUsd: 1, accountingDebtAt: 1 }
+    {
+      unaccountedCostUsd: 1,
+      accountingDebtAt: 1,
+      reservedCostUsd: 1,
+      reservedAt: 1,
+    }
   );
   if (query && typeof query.lean === 'function') query = query.lean();
   if (query && typeof query.exec === 'function') query = await query.exec();
@@ -128,6 +133,9 @@ function createSpendService({ AiDraft, AiManagerUsage, AiBudgetLock = null, leas
     const debtRow = await readDebtRow(AiBudgetLock, leaseId);
     if (debtRow) {
       addDebtToSpend(target, debtRow.unaccountedCostUsd, debtRow.accountingDebtAt, dayStart, monthStart);
+      // Pre-charged paid calls stay counted until their cost is durably settled,
+      // so a crash/restart cannot forget an unaccounted request.
+      addDebtToSpend(target, debtRow.reservedCostUsd, debtRow.reservedAt, dayStart, monthStart);
     }
     for (const entry of localUnaccounted) {
       addDebtToSpend(target, entry.costUsd, entry.at, dayStart, monthStart);
@@ -139,6 +147,58 @@ function createSpendService({ AiDraft, AiManagerUsage, AiBudgetLock = null, leas
       dayStart,
       monthStart,
     };
+  }
+
+  /**
+   * Durably pre-charges the conservative maximum cost of one paid model call on
+   * the shared lock document while the lease is held. Must succeed BEFORE the
+   * provider is called; if this write fails the caller fails closed without a
+   * paid request. The charge is released only after usage/debt is durable.
+   */
+  async function reserveCost({ costUsd, ownerId, nowDate = now() } = {}) {
+    const cost = Math.max(0, Number(costUsd) || 0);
+    if (!(cost > 0)) return { reserved: false, reason: 'NO_COST' };
+    if (!AiBudgetLock || typeof AiBudgetLock.updateOne !== 'function') {
+      return { reserved: false, reason: 'LOCK_UNAVAILABLE' };
+    }
+    const date = nowDate instanceof Date ? nowDate : new Date(nowDate);
+    const filter = { _id: leaseId };
+    if (ownerId) filter.ownerId = ownerId;
+    try {
+      const result = await AiBudgetLock.updateOne(filter, {
+        $inc: { reservedCostUsd: cost },
+        $set: { reservedAt: date },
+      });
+      const matched = result?.matchedCount ?? result?.modifiedCount ?? 0;
+      if (!(Number(matched) > 0)) return { reserved: false, reason: 'LEASE_NOT_HELD' };
+      return { reserved: true, costUsd: cost };
+    } catch (error) {
+      return { reserved: false, reason: 'WRITE_FAILED' };
+    }
+  }
+
+  /**
+   * Releases only the reservation created by reserveCost for one paid call.
+   * Uses $inc so a stale reservation from an earlier crashed request is never
+   * erased. A failed release simply leaves the conservative charge in place.
+   */
+  async function releaseReservedCost({ costUsd } = {}) {
+    const cost = Math.max(0, Number(costUsd) || 0);
+    if (!(cost > 0)) return { released: false, reason: 'NO_COST' };
+    if (!AiBudgetLock || typeof AiBudgetLock.updateOne !== 'function') {
+      return { released: false, reason: 'LOCK_UNAVAILABLE' };
+    }
+    try {
+      const result = await AiBudgetLock.updateOne(
+        { _id: leaseId },
+        { $inc: { reservedCostUsd: -cost } }
+      );
+      const matched = result?.matchedCount ?? result?.modifiedCount ?? 0;
+      if (!(Number(matched) > 0)) return { released: false, reason: 'NOT_MATCHED' };
+      return { released: true };
+    } catch (error) {
+      return { released: false, reason: 'WRITE_FAILED' };
+    }
   }
 
   /**
@@ -181,7 +241,7 @@ function createSpendService({ AiDraft, AiManagerUsage, AiBudgetLock = null, leas
     };
   }
 
-  return { spendSummary, evaluateBudget, recordUnaccountedCost };
+  return { spendSummary, evaluateBudget, reserveCost, releaseReservedCost, recordUnaccountedCost };
 }
 
 module.exports = {

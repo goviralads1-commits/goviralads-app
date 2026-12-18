@@ -19,6 +19,14 @@ const aiBudgetLockSchema = new mongoose.Schema(
     ownerId: { type: String, default: null },
     acquiredAt: { type: Date, default: null },
     expiresAt: { type: Date, default: null },
+    // Conservative amount pre-charged before a paid call and released only
+    // after its usage row (or debt) is durably stored. Left in place on any
+    // failure or crash so a restarted process still counts the spend.
+    reservedCostUsd: { type: Number, default: 0 },
+    reservedAt: { type: Date, default: null },
+    // Paid cost whose usage row could not be written, kept as shared debt.
+    unaccountedCostUsd: { type: Number, default: 0 },
+    accountingDebtAt: { type: Date, default: null },
   },
   {
     timestamps: true,
