@@ -8,6 +8,7 @@ const { createSecurityStore } = require('../crmTools/securityStore');
 const { createMainAdminPolicy } = require('../crmTools/policy');
 const { createReadService } = require('../crmTools/readService');
 const { createToolRegistry, createToolExecutor } = require('../crmTools/registry');
+const { createManagerContextResolver } = require('./managerContextResolver');
 const { isMainAdminAccountRecord } = require('../../middleware/authorization');
 
 const MANAGER_TOOL_SCOPE = 'crm.read';
@@ -36,6 +37,12 @@ function createManagerRuntime(overrides = {}) {
     config,
   });
   const registry = overrides.registry || createToolRegistry(service);
+  const contextResolver = overrides.contextResolver || createManagerContextResolver({
+    User,
+    Task,
+    queryTimeout: config.queryTimeout,
+  });
+  const resolveContext = overrides.resolveContext || (input => contextResolver.resolve(input));
   const executorCache = new Map();
   let ready = null;
 
@@ -83,6 +90,7 @@ function createManagerRuntime(overrides = {}) {
     registry,
     ensureStore,
     getExecutor,
+    resolveContext,
   };
 }
 

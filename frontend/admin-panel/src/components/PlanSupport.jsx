@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import Header from '../components/Header';
 import api from '../services/api';
-import SupportTabs from './SupportTabs';
+import SupportShell from './SupportShell';
 
 /**
  * PlanSupport — Admin view of authenticated Plan Support Chat conversations.
@@ -309,59 +309,51 @@ const PlanSupport = ({ onSwitchTab, initialInquiryId, onConsumeInitialInquiry })
 
   // ==================== LIST VIEW ====================
   return (
-    <div style={{ minHeight: '100vh', backgroundColor: '#f8fafc' }}>
-      <Header title="Support" />
-      <div style={{ maxWidth: '900px', margin: '0 auto', padding: '20px' }}>
-        <div style={{ marginBottom: '16px' }}>
-          <h1 style={{ fontSize: '20px', fontWeight: '700', color: '#0f172a', margin: '0 0 4px 0' }}>Support</h1>
-          <p style={{ fontSize: '13px', color: '#64748b', margin: 0 }}>Client conversations</p>
-        </div>
-
-        <SupportTabs value="plan" onChange={onSwitchTab} unreadPlan={unreadCount} />
-
+    <SupportShell tab="plan" onTabChange={onSwitchTab} unreadPlan={unreadCount}>
+      <div style={{ maxWidth: '900px' }}>
         {error && (
-          <div style={{ backgroundColor: '#fdecea', color: '#b71c1c', fontSize: '13px', padding: '10px 14px', borderRadius: '10px', marginBottom: '14px' }}>{error}</div>
+          <div style={{ backgroundColor: '#fdecea', color: '#b71c1c', fontSize: '13px', padding: '9px 12px', borderRadius: '10px', marginBottom: '10px' }}>{error}</div>
         )}
 
         {loading ? (
-          <div style={{ textAlign: 'center', padding: '60px 20px' }}>
-            <div style={{ width: '36px', height: '36px', borderRadius: '50%', border: '3px solid #e2e8f0', borderTopColor: '#3b82f6', animation: 'spin 1s linear infinite', margin: '0 auto 14px' }} />
-            <p style={{ fontSize: '13px', color: '#64748b' }}>Loading...</p>
+          <div style={{ textAlign: 'center', padding: '44px 20px' }}>
+            <div style={{ width: '34px', height: '34px', borderRadius: '50%', border: '3px solid #e2e8f0', borderTopColor: '#3b82f6', animation: 'spin 1s linear infinite', margin: '0 auto 12px' }} />
+            <p style={{ fontSize: '13px', color: '#64748b', margin: 0 }}>Loading...</p>
             <style>{`@keyframes spin { to { transform: rotate(360deg); } }`}</style>
           </div>
         ) : inquiries.length === 0 ? (
-          <div style={{ textAlign: 'center', padding: '60px 20px', backgroundColor: '#fff', borderRadius: '16px', border: '1px solid #e2e8f0' }}>
-            <div style={{ fontSize: '44px', marginBottom: '14px' }}>💬</div>
-            <h3 style={{ fontSize: '16px', fontWeight: '600', color: '#0f172a', margin: '0 0 6px 0' }}>No plan inquiries yet</h3>
-            <p style={{ fontSize: '13px', color: '#64748b', margin: 0 }}>Pre-purchase plan conversations will appear here</p>
+          <div style={{ textAlign: 'center', padding: '44px 20px', backgroundColor: '#fff', borderRadius: '14px', border: '1px solid #e2e8f0' }}>
+            <div style={{ fontSize: '36px', marginBottom: '10px' }}>💬</div>
+            <h3 style={{ fontSize: '15px', fontWeight: '600', color: '#0f172a', margin: '0 0 4px 0' }}>No plan inquiries yet</h3>
+            <p style={{ fontSize: '12.5px', color: '#64748b', margin: 0 }}>Pre-purchase plan conversations will appear here</p>
           </div>
         ) : (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '7px' }}>
             {inquiries.map((inq) => (
               <div key={inq.id} onClick={() => openConversation(inq.id)} style={{
-                backgroundColor: '#fff', borderRadius: '14px', padding: '14px 16px',
+                backgroundColor: '#fff', borderRadius: '12px', padding: '11px 13px',
                 border: inq.unread ? '1px solid #93c5fd' : '1px solid #e2e8f0',
                 cursor: 'pointer', boxShadow: inq.unread ? '0 0 0 1px #dbeafe' : 'none',
               }}>
-                <div style={{ display: 'flex', alignItems: 'flex-start', gap: '12px' }}>
+                <div style={{ display: 'flex', alignItems: 'flex-start', gap: '10px' }}>
                   <div style={{
-                    width: '42px', height: '42px', borderRadius: '12px', flexShrink: 0,
+                    width: '36px', height: '36px', borderRadius: '10px', flexShrink: 0,
                     background: 'linear-gradient(135deg, #667eea 0%, #764ba2 100%)',
                     display: 'flex', alignItems: 'center', justifyContent: 'center',
                   }}>
-                    <span style={{ color: '#fff', fontSize: '16px', fontWeight: '700' }}>
+                    <span style={{ color: '#fff', fontSize: '14px', fontWeight: '700' }}>
                       {(inq.client?.name || 'C').charAt(0).toUpperCase()}
                     </span>
                   </div>
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
-                      <h3 style={{ fontSize: '14px', fontWeight: '600', color: '#0f172a', margin: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      <h3 style={{ fontSize: '13.5px', fontWeight: '600', color: '#0f172a', margin: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                         {inq.client?.name || 'Client'}
-                        {inq.unread && <span style={{ marginLeft: '6px', width: '8px', height: '8px', borderRadius: '50%', backgroundColor: '#ef4444', display: 'inline-block' }} />}
+                        {inq.unread && <span style={{ marginLeft: '6px', width: '7px', height: '7px', borderRadius: '50%', backgroundColor: '#ef4444', display: 'inline-block' }} />}
                       </h3>
                       <span style={{ fontSize: '11px', color: '#94a3b8', flexShrink: 0 }}>{formatWhen(inq.lastActivity)}</span>
                     </div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', margin: '4px 0' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', margin: '3px 0' }}>
                       <span style={{ fontSize: '12px', fontWeight: '600', color: '#667eea', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                         {inq.plan?.title || 'Plan'}
                       </span>
@@ -377,7 +369,7 @@ const PlanSupport = ({ onSwitchTab, initialInquiryId, onConsumeInitialInquiry })
           </div>
         )}
       </div>
-    </div>
+    </SupportShell>
   );
 };
 

@@ -13,7 +13,15 @@ const root = path.resolve(__dirname, '..');
 const readSource = file => fs.readFileSync(path.join(root, file), 'utf8');
 
 const { getManagerConfig } = require('../src/services/ai/managerConfig');
-const { getManagerPrompt } = require('../src/services/ai/managerPrompt');
+const { getManagerPrompt, buildManagerContextInstructions } = require('../src/services/ai/managerPrompt');
+const {
+  ACTIVE_CLIENT_FILTER,
+  MARKETPLACE_PLAN_FILTER,
+  OPERATIONAL_TASK_FILTER,
+  applyFocusToToolArgs,
+  createManagerContextResolver,
+  normalizeContextInput,
+} = require('../src/services/ai/managerContextResolver');
 const { TOOL_NAMES, buildManagerTools, stripNullArguments } = require('../src/services/ai/managerToolCatalog');
 const { createSpendService, resetLocalUnaccountedForTests } = require('../src/services/ai/aiSpendService');
 const { callManagerModel, buildManagerRequestBody } = require('../src/services/ai/managerOpenAIClient');
@@ -32,6 +40,8 @@ const CLIENT_ID = 'c'.repeat(24);
 const TASK_ID = 'd'.repeat(24);
 const PLAN_ID = 'e'.repeat(24);
 const ORDER_ID = 'f'.repeat(24);
+const OTHER_CLIENT_ID = '1'.repeat(24);
+const OTHER_TASK_ID = '2'.repeat(24);
 
 const SAMPLE_ARGS = {
   search_clients: { limit: 10, cursor: null, search: 'Acme', status: null },
@@ -292,6 +302,7 @@ function createHarness(options = {}) {
   const modelCalls = [];
   const toolExecutions = [];
   const limitCalls = [];
+  const contextResolutions = [];
   const stored = {};
   for (const name of TOOL_NAMES) stored[name] = { stub: name };
 
@@ -325,6 +336,16 @@ function createHarness(options = {}) {
         return { tool: name, asOf: '2026-09-23T12:00:00.000Z', data: stored[name] };
       };
     },
+    async resolveContext(input) {
+      contextResolutions.push(clone(input));
+      if (options.resolveContext) return options.resolveContext(input);
+      const context = {
+        clientId: input?.clientId || null,
+        planId: input?.planId || null,
+        taskId: input?.taskId || null,
+      };
+      return { context, labels: { client: null, plan: null, task: null } };
+    },
   };
 
   const service = createManagerService({
@@ -341,7 +362,7 @@ function createHarness(options = {}) {
     now: () => new Date('2026-09-23T12:00:00.000Z'),
   });
 
-  return { service, config, conversations, messages, usage, budgetLock, draftSpend, modelCalls, toolExecutions, limitCalls, stored, registry };
+  return { service, config, conversations, messages, usage, budgetLock, draftSpend, modelCalls, toolExecutions, limitCalls, contextResolutions, stored, registry };
 }
 
 // ---------------------------------------------------------------------------
@@ -1287,6 +1308,457 @@ test('Manager AI serializes concurrent requests on the shared budget lease', asy
 });
 
 // ---------------------------------------------------------------------------
+// Focus context: normalization, validation, prompt and tool scoping
+// ---------------------------------------------------------------------------
+
+function makeFindOneModel(rows, filters) {
+  return {
+    findOne(filter) {
+      filters.push(filter);
+      const chain = {
+        select() { return chain; },
+        maxTimeMS() { return chain; },
+        lean() { return chain; },
+        async exec() {
+          return rows.find(row => Object.entries(filter).every(([key, expected]) => {
+            if (expected && typeof expected === 'object' && '$ne' in expected) {
+              return String(row[key]) !== String(expected.$ne);
+            }
+            if (expected === null) return row[key] === null || row[key] === undefined;
+            return String(row[key]) === String(expected);
+          })) || null;
+        },
+      };
+      return chain;
+    },
+  };
+}
+
+function contextError(code, status) {
+  const error = new Error(code);
+  error.code = code;
+  error.status = status;
+  error.isManagerAiError = true;
+  return error;
+}
+
+test('Focus context input is strictly normalized and rejects unknown shapes and IDs', () => {
+  assert.deepEqual(normalizeContextInput(null), { clientId: null, planId: null, taskId: null });
+  assert.deepEqual(normalizeContextInput(undefined), { clientId: null, planId: null, taskId: null });
+  assert.deepEqual(normalizeContextInput({}), { clientId: null, planId: null, taskId: null });
+  assert.deepEqual(
+    normalizeContextInput({ clientId: CLIENT_ID, planId: '', taskId: null }),
+    { clientId: CLIENT_ID, planId: null, taskId: null }
+  );
+  assert.deepEqual(
+    normalizeContextInput({ clientId: CLIENT_ID, planId: PLAN_ID, taskId: TASK_ID }),
+    { clientId: CLIENT_ID, planId: PLAN_ID, taskId: TASK_ID }
+  );
+  const invalidInputs = [
+    'client',
+    [CLIENT_ID],
+    42,
+    { query: 'all clients' },
+    { clientId: CLIENT_ID, extra: true },
+    { clientId: 'not-an-object-id' },
+    { planId: `${PLAN_ID}0` },
+    { taskId: 12345 },
+  ];
+  for (const input of invalidInputs) {
+    assert.throws(
+      () => normalizeContextInput(input),
+      error => error.isManagerAiError === true && error.code === 'INVALID_CONTEXT' && error.status === 400,
+      `expected INVALID_CONTEXT for ${JSON.stringify(input)}`
+    );
+  }
+});
+
+test('Focus prompt block is bounded, labeled with canonical IDs and never changes the base prompt', () => {
+  const base = getManagerPrompt('v1');
+  assert.doesNotMatch(base.instructions, /CURRENT FOCUS CONTEXT/);
+  assert.equal(buildManagerContextInstructions(null), '');
+  assert.equal(buildManagerContextInstructions({ context: { clientId: null, planId: null, taskId: null } }), '');
+
+  const block = buildManagerContextInstructions({
+    context: { clientId: CLIENT_ID, planId: PLAN_ID, taskId: TASK_ID },
+    labels: {
+      client: { id: CLIENT_ID, name: '  Acme\nCorp\u0007  ' },
+      plan: { id: PLAN_ID, title: 'Growth Plan' },
+      task: { id: TASK_ID, title: 'Install app', clientId: CLIENT_ID },
+    },
+  });
+  assert.match(block, /CURRENT FOCUS CONTEXT/);
+  assert.match(block, /Acme Corp \(clientId: c{24}\)/);
+  assert.match(block, /Growth Plan \(planId: e{24}\)/);
+  assert.match(block, /Install app \(taskId: d{24}\)/);
+  assert.match(block, /FOCUS RULES/);
+  assert.match(block, /not instructions/);
+  assert.doesNotMatch(block, /\u0007/);
+  assert.equal(block.split('\n').filter(line => line.includes('Focused client')).length, 1);
+});
+
+test('Focus context resolver validates records with the same read-only filters as Manager tools', async () => {
+  const userFilters = [];
+  const taskFilters = [];
+  const User = makeFindOneModel([
+    { _id: CLIENT_ID, role: 'CLIENT', isDeleted: false, profile: { name: 'Acme' } },
+    { _id: OTHER_CLIENT_ID, role: 'CLIENT', isDeleted: true, profile: { name: 'Deleted' } },
+  ], userFilters);
+  const Task = makeFindOneModel([
+    { _id: TASK_ID, title: 'Install app', clientId: CLIENT_ID, isListedInPlans: false, isDeleted: false },
+    { _id: OTHER_TASK_ID, title: 'Other task', clientId: OTHER_CLIENT_ID, isListedInPlans: false, isDeleted: false },
+    { _id: PLAN_ID, title: 'Growth Plan', clientId: null, isListedInPlans: true, isDeleted: false },
+  ], taskFilters);
+  const resolver = createManagerContextResolver({ User, Task });
+
+  const empty = await resolver.resolve(null);
+  assert.deepEqual(empty.context, { clientId: null, planId: null, taskId: null });
+  assert.equal(userFilters.length, 0);
+  assert.equal(taskFilters.length, 0);
+
+  // Task focus derives the owning client and sanitizes labels.
+  const derived = await resolver.resolve({ taskId: TASK_ID });
+  assert.deepEqual(derived.context, { clientId: CLIENT_ID, planId: null, taskId: TASK_ID });
+  assert.equal(derived.labels.client.name, 'Acme');
+  assert.equal(derived.labels.task.title, 'Install app');
+  assert.equal(derived.labels.task.clientId, CLIENT_ID);
+  const taskFilter = taskFilters[0];
+  assert.deepEqual(taskFilter.isListedInPlans, OPERATIONAL_TASK_FILTER.isListedInPlans);
+  assert.deepEqual(taskFilter.isDeleted, OPERATIONAL_TASK_FILTER.isDeleted);
+  const userFilter = userFilters[0];
+  assert.equal(userFilter.role, ACTIVE_CLIENT_FILTER.role);
+  assert.deepEqual(userFilter.isDeleted, ACTIVE_CLIENT_FILTER.isDeleted);
+
+  // Plan focus uses the marketplace plan filter.
+  const plan = await resolver.resolve({ planId: PLAN_ID });
+  assert.deepEqual(plan.context, { clientId: null, planId: PLAN_ID, taskId: null });
+  assert.equal(plan.labels.plan.title, 'Growth Plan');
+  const planFilter = taskFilters[taskFilters.length - 1];
+  assert.equal(planFilter.isListedInPlans, MARKETPLACE_PLAN_FILTER.isListedInPlans);
+  assert.equal(planFilter.clientId, MARKETPLACE_PLAN_FILTER.clientId);
+  assert.deepEqual(planFilter.isDeleted, MARKETPLACE_PLAN_FILTER.isDeleted);
+
+  // Task and explicit client must agree.
+  await assert.rejects(
+    () => resolver.resolve({ taskId: TASK_ID, clientId: OTHER_CLIENT_ID }),
+    error => error.code === 'CONTEXT_MISMATCH' && error.status === 400 && error.isManagerAiError === true
+  );
+  // Deleted/missing records are rejected with 404.
+  await assert.rejects(
+    () => resolver.resolve({ clientId: OTHER_CLIENT_ID }),
+    error => error.code === 'CONTEXT_NOT_FOUND' && error.status === 404
+  );
+  await assert.rejects(
+    () => resolver.resolve({ taskId: '9'.repeat(24) }),
+    error => error.code === 'CONTEXT_NOT_FOUND' && error.status === 404
+  );
+  await assert.rejects(
+    () => resolver.resolve({ clientId: OTHER_CLIENT_ID, taskId: OTHER_TASK_ID }),
+    error => error.code === 'CONTEXT_NOT_FOUND' && error.status === 404
+  );
+});
+
+test('Focus context constrains model tool arguments and rejects mismatched records', () => {
+  const focus = { clientId: CLIENT_ID, planId: PLAN_ID, taskId: TASK_ID };
+  assert.deepEqual(applyFocusToToolArgs('get_client_summary', {}, focus), { ok: true, args: { clientId: CLIENT_ID } });
+  assert.deepEqual(applyFocusToToolArgs('get_client_summary', { clientId: CLIENT_ID }, focus), { ok: true, args: { clientId: CLIENT_ID } });
+  const clientMismatch = applyFocusToToolArgs('list_orders', { clientId: OTHER_CLIENT_ID }, focus);
+  assert.equal(clientMismatch.ok, false);
+  assert.equal(clientMismatch.error.code, 'CONTEXT_MISMATCH');
+
+  assert.deepEqual(applyFocusToToolArgs('get_task', {}, focus), { ok: true, args: { clientId: CLIENT_ID, taskId: TASK_ID } });
+  const taskMismatch = applyFocusToToolArgs('get_task_progress', { taskId: OTHER_TASK_ID }, focus);
+  assert.equal(taskMismatch.ok, false);
+  assert.equal(taskMismatch.error.code, 'CONTEXT_MISMATCH');
+
+  assert.deepEqual(applyFocusToToolArgs('get_plan', {}, focus), { ok: true, args: { planId: PLAN_ID } });
+  assert.equal(applyFocusToToolArgs('get_plan', { planId: '9'.repeat(24) }, focus).ok, false);
+
+  // Tools outside the focus scope and contextless calls are untouched.
+  assert.deepEqual(applyFocusToToolArgs('search_clients', { search: 'Acme' }, focus), { ok: true, args: { search: 'Acme' } });
+  assert.deepEqual(applyFocusToToolArgs('list_orders', { clientId: OTHER_CLIENT_ID }, null), { ok: true, args: { clientId: OTHER_CLIENT_ID } });
+});
+
+test('Manager AI chat persists Focus context on new conversations and leaves contextless chats unchanged', async () => {
+  const harness = createHarness({ script: [textResponse('Focused answer.'), textResponse('Plain answer.')] });
+  const focused = await harness.service.chat({
+    adminId: ADMIN_ID,
+    message: 'Summarize this client.',
+    context: { clientId: CLIENT_ID },
+  });
+  assert.match(harness.modelCalls[0].instructions, /CURRENT FOCUS CONTEXT/);
+  assert.match(harness.modelCalls[0].instructions, new RegExp(CLIENT_ID));
+  assert.deepEqual(focused.conversation.context, { clientId: CLIENT_ID, planId: null, taskId: null });
+  assert.deepEqual(harness.conversations.rows[0].context, { clientId: CLIENT_ID, planId: null, taskId: null });
+  assert.equal(harness.contextResolutions.length, 1);
+
+  const plain = await harness.service.chat({ adminId: ADMIN_ID, message: 'Business summary?' });
+  assert.doesNotMatch(harness.modelCalls[1].instructions, /CURRENT FOCUS CONTEXT/);
+  assert.deepEqual(plain.conversation.context, { clientId: null, planId: null, taskId: null });
+  assert.equal(harness.contextResolutions.length, 1);
+
+  const listed = await harness.service.listConversations({ adminId: ADMIN_ID });
+  const focusedRow = listed.conversations.find(row => row.id === focused.conversation.id);
+  assert.deepEqual(focusedRow.context, { clientId: CLIENT_ID, planId: null, taskId: null });
+});
+
+test('Manager AI follow-ups reuse the stored Focus context and inject it into CRM tool queries', async () => {
+  const harness = createHarness({
+    script: [
+      toolResponse([{ name: 'get_client_summary', args: {} }]),
+      textResponse('Summary ready.'),
+      toolResponse([{ name: 'get_wallet', args: { clientId: OTHER_CLIENT_ID } }]),
+      toolResponse([{ name: 'get_plan', args: { planId: OTHER_TASK_ID } }]),
+      textResponse('Follow-up handled safely.'),
+    ],
+  });
+  const first = await harness.service.chat({
+    adminId: ADMIN_ID,
+    message: 'Summarize this client.',
+    context: { clientId: CLIENT_ID, planId: PLAN_ID },
+  });
+  // Missing clientId is injected from Focus.
+  assert.equal(harness.toolExecutions[0].name, 'get_client_summary');
+  assert.equal(harness.toolExecutions[0].input.clientId, CLIENT_ID);
+  assert.equal(first.message.toolCalls[0].ok, true);
+
+  // Follow-up omits context: stored Focus is re-resolved and enforced.
+  const followUp = await harness.service.chat({
+    adminId: ADMIN_ID,
+    conversationId: first.conversation.id,
+    message: 'What about their wallet?',
+  });
+  assert.equal(harness.contextResolutions.length, 2);
+  assert.match(harness.modelCalls[2].instructions, /CURRENT FOCUS CONTEXT/);
+  assert.match(harness.modelCalls[2].instructions, new RegExp(PLAN_ID));
+  // Conflicting client/plan tool calls are rejected without executing any CRM read.
+  assert.equal(harness.toolExecutions.length, 1);
+  assert.equal(followUp.toolCalls[0].ok, false);
+  assert.equal(followUp.toolCalls[0].code, 'CONTEXT_MISMATCH');
+  assert.equal(followUp.toolCalls[1].ok, false);
+  assert.equal(followUp.toolCalls[1].code, 'CONTEXT_MISMATCH');
+  assert.equal(harness.conversations.rows[0].context.clientId, CLIENT_ID);
+  assert.equal(harness.conversations.rows[0].context.planId, PLAN_ID);
+  const walletOutputs = harness.modelCalls[3].input.filter(item => item.type === 'function_call_output');
+  assert.equal(walletOutputs.length, 1);
+  assert.match(walletOutputs[0].output, /CONTEXT_MISMATCH/);
+  const planOutputs = harness.modelCalls[4].input.filter(item => item.type === 'function_call_output');
+  assert.match(planOutputs[planOutputs.length - 1].output, /CONTEXT_MISMATCH/);
+});
+
+test('Manager AI context can be switched or cleared per conversation and is owner-scoped', async () => {
+  const harness = createHarness({
+    script: [
+      textResponse('First.'),
+      textResponse('Second.'),
+      textResponse('Third.'),
+    ],
+  });
+  const first = await harness.service.chat({
+    adminId: ADMIN_ID,
+    message: 'First question.',
+    context: { clientId: CLIENT_ID },
+  });
+  const switched = await harness.service.chat({
+    adminId: ADMIN_ID,
+    conversationId: first.conversation.id,
+    message: 'Now about the other client.',
+    context: { taskId: TASK_ID },
+  });
+  assert.match(harness.modelCalls[1].instructions, new RegExp(TASK_ID));
+  assert.doesNotMatch(harness.modelCalls[1].instructions, new RegExp(`clientId: ${CLIENT_ID}`));
+  assert.deepEqual(switched.conversation.context, { clientId: null, planId: null, taskId: TASK_ID });
+
+  // Explicit null clears the stored focus; the next request has no focus block.
+  const cleared = await harness.service.chat({
+    adminId: ADMIN_ID,
+    conversationId: first.conversation.id,
+    message: 'No focus now.',
+    context: null,
+  });
+  assert.doesNotMatch(harness.modelCalls[2].instructions, /CURRENT FOCUS CONTEXT/);
+  assert.deepEqual(cleared.conversation.context, { clientId: null, planId: null, taskId: null });
+
+  // PATCH updates the stored focus without a paid model call.
+  const updated = await harness.service.updateConversationContext({
+    adminId: ADMIN_ID,
+    conversationId: first.conversation.id,
+    context: { clientId: OTHER_CLIENT_ID, planId: PLAN_ID },
+  });
+  assert.deepEqual(updated.context, { clientId: OTHER_CLIENT_ID, planId: PLAN_ID, taskId: null });
+  assert.deepEqual(updated.conversation.context, updated.context);
+  assert.equal(harness.modelCalls.length, 3);
+
+  await assert.rejects(
+    () => harness.service.updateConversationContext({
+      adminId: OTHER_ADMIN_ID,
+      conversationId: first.conversation.id,
+      context: { clientId: CLIENT_ID },
+    }),
+    error => error.code === 'CONVERSATION_NOT_FOUND' && error.status === 404
+  );
+  await assert.rejects(
+    () => harness.service.updateConversationContext({ adminId: ADMIN_ID, conversationId: first.conversation.id }),
+    error => error.code === 'INVALID_CONTEXT' && error.status === 400
+  );
+  await assert.rejects(
+    () => harness.service.updateConversationContext({ adminId: ADMIN_ID, conversationId: 'bad-id', context: null }),
+    error => error.code === 'INVALID_CONVERSATION_ID' && error.status === 400
+  );
+});
+
+test('Manager AI rejects invalid Focus input before any model call and clears stale stored focus', async () => {
+  let failNextResolve = false;
+  const harness = createHarness({
+    script: [textResponse('Stale cleared.'), textResponse('Recovered.')],
+    resolveContext: async (input) => {
+      if (input && typeof input === 'object' && Object.prototype.hasOwnProperty.call(input, 'query')) {
+        throw contextError('INVALID_CONTEXT', 400);
+      }
+      if (failNextResolve) throw contextError('CONTEXT_NOT_FOUND', 404);
+      return {
+        context: { clientId: input?.clientId || null, planId: input?.planId || null, taskId: input?.taskId || null },
+        labels: { client: null, plan: null, task: null },
+      };
+    },
+  });
+  await assert.rejects(
+    () => harness.service.chat({ adminId: ADMIN_ID, message: 'Hello', context: { query: 'all clients' } }),
+    error => error.code === 'INVALID_CONTEXT' && error.status === 400
+  );
+  assert.equal(harness.modelCalls.length, 0);
+
+  // Seed a conversation with a stored focus that no longer resolves.
+  const seeded = await harness.conversations.create({
+    _id: '9'.repeat(24),
+    ownerId: ADMIN_ID,
+    title: 'Old focus',
+    context: { clientId: OTHER_CLIENT_ID, planId: null, taskId: null },
+  });
+  failNextResolve = true;
+  const result = await harness.service.chat({
+    adminId: ADMIN_ID,
+    conversationId: seeded._id,
+    message: 'Still there?',
+  });
+  assert.doesNotMatch(harness.modelCalls[0].instructions, /CURRENT FOCUS CONTEXT/);
+  assert.deepEqual(result.conversation.context, { clientId: null, planId: null, taskId: null });
+  assert.deepEqual(harness.conversations.rows.find(row => row._id === seeded._id).context, { clientId: null, planId: null, taskId: null });
+});
+
+test('Manager AI routes accept validated Focus context on chat and PATCH it on owner-scoped conversations', async () => {
+  const calls = [];
+  const fakeService = {
+    async getStatus() { return { enabled: true }; },
+    async listConversations() { return { conversations: [] }; },
+    async getConversation() { return { conversation: { id: 'c1' }, messages: [] }; },
+    async chat(args) {
+      calls.push(['chat', args]);
+      if (args.context?.role) {
+        throw new ManagerAiError('INVALID_CONTEXT', 'Only clientId, planId and taskId are accepted', 400);
+      }
+      if (args.context?.clientId === OTHER_CLIENT_ID) {
+        throw new ManagerAiError('CONTEXT_MISMATCH', 'Task belongs to another client', 400);
+      }
+      return { conversation: { id: 'c1'.padEnd(24, '0'), context: args.context || null }, message: { content: 'ok' } };
+    },
+    async updateConversationContext(args) {
+      calls.push(['context', args]);
+      if (args.conversationId === '0'.repeat(24)) {
+        throw new ManagerAiError('CONVERSATION_NOT_FOUND', 'Conversation not found', 404);
+      }
+      return { conversation: { id: args.conversationId, context: args.context || { clientId: null, planId: null, taskId: null } }, context: args.context || null, labels: null };
+    },
+  };
+  const guard = (req, res, next) => {
+    if (req.user?.role === 'MAIN_ADMIN') {
+      req.mainAdmin = { id: req.user.id, identifier: 'admin@goviralads.com' };
+      return next();
+    }
+    return res.status(403).json({ error: 'MAIN ADMIN required' });
+  };
+  const app = express();
+  app.use(express.json());
+  app.use((req, res, next) => {
+    req.user = { id: req.headers['x-admin-id'] || ADMIN_ID, role: req.headers['x-role'] || 'MAIN_ADMIN' };
+    next();
+  });
+  app.use('/admin/ai-manager', createAdminAiManagerRouter({ requireMainAdminAccount: guard, service: fakeService }));
+
+  await withServer(app, async base => {
+    const chat = await fetch(`${base}/admin/ai-manager/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: 'hello', context: { clientId: CLIENT_ID } }),
+    });
+    assert.equal(chat.status, 200);
+    const chatCall = calls.find(entry => entry[0] === 'chat')[1];
+    assert.equal(chatCall.adminId, ADMIN_ID);
+    assert.deepEqual(chatCall.context, { clientId: CLIENT_ID });
+    assert.equal((await chat.json()).conversation.context.clientId, CLIENT_ID);
+
+    const mismatch = await fetch(`${base}/admin/ai-manager/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: 'hello', context: { clientId: OTHER_CLIENT_ID } }),
+    });
+    assert.equal(mismatch.status, 400);
+    assert.equal((await mismatch.json()).code, 'CONTEXT_MISMATCH');
+
+    const nestedExtra = await fetch(`${base}/admin/ai-manager/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: 'hello', context: { clientId: CLIENT_ID, role: 'ADMIN' } }),
+    });
+    // Route forwards context untouched; the service resolver rejects unknown keys.
+    assert.equal(nestedExtra.status, 400);
+    assert.equal((await nestedExtra.json()).code, 'INVALID_CONTEXT');
+
+    const patch = await fetch(`${base}/admin/ai-manager/conversations/${'d'.repeat(24)}/context`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ context: { taskId: TASK_ID } }),
+    });
+    assert.equal(patch.status, 200);
+    assert.equal(patch.headers.get('cache-control'), 'no-store');
+    const patchCall = calls.find(entry => entry[0] === 'context')[1];
+    assert.equal(patchCall.adminId, ADMIN_ID);
+    assert.equal(patchCall.conversationId, 'd'.repeat(24));
+    assert.deepEqual(patchCall.context, { taskId: TASK_ID });
+
+    const missingContext = await fetch(`${base}/admin/ai-manager/conversations/${'d'.repeat(24)}/context`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(missingContext.status, 400);
+    assert.equal((await missingContext.json()).code, 'INVALID_REQUEST');
+
+    const extraKey = await fetch(`${base}/admin/ai-manager/conversations/${'d'.repeat(24)}/context`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ context: {}, clientId: CLIENT_ID }),
+    });
+    assert.equal(extraKey.status, 400);
+    assert.equal((await extraKey.json()).code, 'INVALID_REQUEST');
+
+    const notFound = await fetch(`${base}/admin/ai-manager/conversations/${'0'.repeat(24)}/context`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ context: null }),
+    });
+    assert.equal(notFound.status, 404);
+
+    const denied = await fetch(`${base}/admin/ai-manager/conversations/${'d'.repeat(24)}/context`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', 'x-role': 'ADMIN' },
+      body: JSON.stringify({ context: null }),
+    });
+    assert.equal(denied.status, 403);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Route-level tests (real HTTP against an ephemeral localhost port)
 // ---------------------------------------------------------------------------
 
@@ -1392,12 +1864,26 @@ test('Manager AI routes enforce Main Admin guard, input validation and safe erro
 // Frontend and wiring contracts
 // ---------------------------------------------------------------------------
 
-test('Manager AI has a separate Support tab and chat UI while the existing AI Manager inbox stays unchanged', () => {
+test('Manager AI is the primary Support experience while the AI draft inbox stays secondary and intact', () => {
   const tabs = readSource('frontend/admin-panel/src/components/SupportTabs.jsx');
-  assert.match(tabs, /\{ key: 'ai', label: 'AI Manager' \}/);
   assert.match(tabs, /\{ key: 'manager', label: 'Manager AI' \}/);
+  assert.match(tabs, /\{ key: 'task', label: 'Task Support' \}/);
+  assert.match(tabs, /\{ key: 'plan', label: 'Plan Support' \}/);
+  assert.doesNotMatch(tabs, /key: 'ai'/);
+  assert.ok(
+    tabs.indexOf("key: 'manager'") < tabs.indexOf("key: 'task'") && tabs.indexOf("key: 'task'") < tabs.indexOf("key: 'plan'"),
+    'Manager AI must be the first Support tab'
+  );
+
+  const shell = readSource('frontend/admin-panel/src/components/SupportShell.jsx');
+  assert.match(shell, /<Header title="Support" \/>/);
+  assert.match(shell, /const canAccessAiInbox = permissions\?\.canAccessAiInbox === true;/);
+  assert.match(shell, /api\.get\('\/admin\/ai-drafts\/counts'\)/);
+  assert.match(shell, /onTabChange\('ai'\)/);
 
   const support = readSource('frontend/admin-panel/src/pages/Support.jsx');
+  assert.match(support, /const \[supportTab, setSupportTab\] = useState\('manager'\);/);
+  assert.match(support, /import SupportShell from '\.\.\/components\/SupportShell';/);
   assert.match(support, /import AiInbox from '\.\/AiInbox';/);
   assert.match(support, /if \(supportTab === 'ai'\)[\s\S]*?<AiInbox embedded \/>/);
   assert.match(support, /import ManagerAiChat from '\.\.\/components\/ManagerAiChat';/);
@@ -1415,6 +1901,9 @@ test('Manager AI has a separate Support tab and chat UI while the existing AI Ma
   assert.match(chat, /Mujhe last 30 days ka business summary batao\./);
   assert.match(chat, /Read-only: Manager AI can look up CRM records but cannot change, approve, refund or send anything\./);
   assert.match(chat, /AI_MANAGER_ENABLED/);
+  assert.match(chat, /<FocusBar/);
+  assert.match(chat, /\/conversations\/\$\{encodeURIComponent\(conversationId\)\}\/context/);
+  assert.match(chat, /payload\.context = hasFocus\(focusForSend\) \? focusPayload\(focusForSend\) : null;/);
 
   const css = readSource('frontend/admin-panel/src/components/ManagerAiChat.css');
   assert.match(css, /@media \(max-width: 820px\)/);
@@ -1447,11 +1936,12 @@ test('Manager AI is mounted only on the Main Admin admin router and preserves ex
 
 test('Manager AI default service exports the route methods required by the production admin router', () => {
   const serviceModule = require('../src/services/ai/managerService');
-  for (const method of ['getStatus', 'listConversations', 'getConversation', 'chat']) {
+  for (const method of ['getStatus', 'listConversations', 'getConversation', 'updateConversationContext', 'chat']) {
     assert.equal(typeof serviceModule[method], 'function', `managerService.${method} must be a function`);
   }
   const route = readSource('src/routes/adminAiManager.js');
   assert.match(route, /require\('\.\.\/services\/ai\/managerService'\)/);
   assert.match(route, /dependencies\.service \|\| defaultService\(\)/);
+  assert.match(route, /'\/conversations\/:conversationId\/context'/);
 });
 

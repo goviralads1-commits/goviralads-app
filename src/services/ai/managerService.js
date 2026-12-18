@@ -11,8 +11,9 @@ const { AiManagerMessage } = require('../../models/AiManagerMessage');
 const { AiManagerUsage } = require('../../models/AiManagerUsage');
 const { AiBudgetLock, BUDGET_LEASE_ID } = require('../../models/AiBudgetLock');
 const { getManagerConfig } = require('./managerConfig');
-const { getManagerPrompt } = require('./managerPrompt');
+const { getManagerPrompt, buildManagerContextInstructions } = require('./managerPrompt');
 const { TOOL_NAME_SET, buildManagerTools, stripNullArguments } = require('./managerToolCatalog');
+const { applyFocusToToolArgs, hasContextIds } = require('./managerContextResolver');
 const { createSpendService } = require('./aiSpendService');
 const aiPricing = require('./aiPricing');
 const { detectLanguageStyle } = require('./aiPromptBuilder');
@@ -71,6 +72,12 @@ async function findOne(Model, filter, select = null) {
   return runQuery(query);
 }
 
+function toStoredContext(source) {
+  const context = source?.context || source || {};
+  const pick = value => (value === undefined || value === null || value === '' ? null : toIdString(value) || null);
+  return { clientId: pick(context.clientId), planId: pick(context.planId), taskId: pick(context.taskId) };
+}
+
 function formatConversation(doc) {
   const source = doc || {};
   return {
@@ -81,6 +88,7 @@ function formatConversation(doc) {
     messageCount: Number(source.messageCount) || 0,
     lastMessageAt: source.lastMessageAt || null,
     lastMessagePreview: source.lastMessagePreview || '',
+    context: toStoredContext(source.context),
     createdAt: source.createdAt || null,
     updatedAt: source.updatedAt || null,
   };
@@ -268,7 +276,7 @@ function createManagerService(overrides = {}) {
       deps.AiManagerConversation,
       { ownerId, status: 'ACTIVE' },
       {
-        select: 'title language status messageCount lastMessageAt lastMessagePreview createdAt updatedAt',
+        select: 'title language status messageCount lastMessageAt lastMessagePreview context createdAt updatedAt',
         sort: { updatedAt: -1, _id: -1 },
         limit: bounded,
       }
@@ -403,7 +411,46 @@ function createManagerService(overrides = {}) {
     return new ManagerAiError('AI_MANAGER_PROVIDER_ERROR', 'The AI provider request failed. Please retry.', error?.retryable ? 503 : 502, { retryable: Boolean(error?.retryable) });
   }
 
-  async function chat({ adminId, conversationId, message } = {}) {
+  async function resolveFocusContext(input) {
+    if (!deps.runtime || typeof deps.runtime.resolveContext !== 'function') {
+      throw new ManagerAiError('AI_MANAGER_MISCONFIGURED', 'Manager AI context resolver is unavailable', 503);
+    }
+    return deps.runtime.resolveContext(input);
+  }
+
+  async function updateConversationContext(input = {}) {
+    const { adminId, conversationId } = input || {};
+    const ownerId = resolveAdminId(adminId);
+    if (!isObjectIdString(conversationId)) {
+      throw new ManagerAiError('INVALID_CONVERSATION_ID', 'Invalid conversation ID', 400);
+    }
+    if (!Object.prototype.hasOwnProperty.call(input, 'context') || input.context === undefined) {
+      throw new ManagerAiError('INVALID_CONTEXT', 'Context is required', 400);
+    }
+    const conversation = await findOne(
+      deps.AiManagerConversation,
+      { _id: conversationId, ownerId, status: 'ACTIVE' }
+    );
+    if (!conversation) {
+      throw new ManagerAiError('CONVERSATION_NOT_FOUND', 'Conversation not found', 404);
+    }
+    const resolved = await resolveFocusContext(input.context);
+    const stored = toStoredContext(resolved);
+    await deps.AiManagerConversation.updateOne(
+      { _id: conversation._id, ownerId, status: 'ACTIVE' },
+      { $set: { context: stored } }
+    );
+    const fresh = await findOne(
+      deps.AiManagerConversation,
+      { _id: conversation._id, ownerId }
+    ).catch(() => null);
+    const formatted = formatConversation(fresh || { ...conversation, context: stored });
+    return { conversation: formatted, context: formatted.context, labels: resolved?.labels || null };
+  }
+
+  async function chat(request = {}) {
+    const { adminId, conversationId, message } = request || {};
+    const contextProvided = Boolean(request) && Object.prototype.hasOwnProperty.call(request, 'context') && request.context !== undefined;
     const ownerId = resolveAdminId(adminId);
     const config = deps.getManagerConfig();
     if (!config.enabled) {
@@ -461,6 +508,37 @@ function createManagerService(overrides = {}) {
         throw new ManagerAiError('CONVERSATION_NOT_FOUND', 'Conversation not found', 404);
       }
     }
+
+    // Focus context: an explicit context (including null/empty to clear) is
+    // resolved and persisted; otherwise an existing conversation keeps using
+    // its stored focus for follow-up questions. A focus that no longer
+    // resolves is cleared instead of failing the chat.
+    let contextInfo = null;
+    let updateStoredContext = false;
+    if (contextProvided) {
+      contextInfo = await resolveFocusContext(request.context);
+      updateStoredContext = true;
+    } else if (conversation) {
+      const storedFocus = toStoredContext(conversation.context);
+      if (hasContextIds(storedFocus)) {
+        try {
+          contextInfo = await resolveFocusContext(storedFocus);
+        } catch (error) {
+          if (error?.code === 'CONTEXT_NOT_FOUND' || error?.code === 'CONTEXT_MISMATCH' || error?.code === 'INVALID_CONTEXT') {
+            loggerError('[AI MANAGER] stored focus context is no longer valid; clearing focus:', error?.message || error);
+            contextInfo = null;
+            updateStoredContext = true;
+          } else {
+            throw error;
+          }
+        }
+      }
+    }
+    const activeStoredContext = toStoredContext(contextInfo);
+    const activeContext = hasContextIds(activeStoredContext) ? contextInfo : null;
+    const instructions = activeContext
+      ? `${prompt.instructions}${buildManagerContextInstructions(activeContext)}`
+      : prompt.instructions;
 
     // Recent conversation history (owner-scoped) becomes model input.
     let history = [];
@@ -525,7 +603,7 @@ function createManagerService(overrides = {}) {
         // Combined daily/monthly budget preflight before EVERY paid request,
         // while the shared lease is held.
         const inputChars = estimateManagerInputChars({
-          instructions: prompt.instructions,
+          instructions,
           input,
           tools: requestTools,
         });
@@ -592,7 +670,7 @@ function createManagerService(overrides = {}) {
         try {
           result = await deps.callModel({
             config,
-            instructions: prompt.instructions,
+            instructions,
             input,
             tools: requestTools,
             toolChoice,
@@ -658,24 +736,30 @@ function createManagerService(overrides = {}) {
                 outputPayload = { error: { code: 'INVALID_ARGUMENTS', message: 'Tool arguments must be a JSON object.' } };
                 executedTools.push({ name: call.name, ok: false, code: 'INVALID_ARGUMENTS' });
               } else {
-                try {
-                  const execute = deps.runtime.getExecutor(ownerId);
-                  const toolResult = await execute(call.name, stripNullArguments(args), {
-                    userId: ownerId,
-                    scope: MANAGER_TOOL_SCOPE,
-                    transport: MANAGER_TRANSPORT,
-                  });
-                  outputPayload = toolResult;
-                  executedTools.push({ name: call.name, ok: true, code: null });
-                } catch (error) {
-                  const code = error?.code || 'CRM_READ_FAILED';
-                  outputPayload = {
-                    error: {
-                      code,
-                      message: String(error?.message || 'CRM read unavailable').slice(0, 200),
-                    },
-                  };
-                  executedTools.push({ name: call.name, ok: false, code });
+                const scoped = applyFocusToToolArgs(call.name, args, activeContext?.context || null);
+                if (!scoped.ok) {
+                  outputPayload = { error: scoped.error };
+                  executedTools.push({ name: call.name, ok: false, code: scoped.error.code });
+                } else {
+                  try {
+                    const execute = deps.runtime.getExecutor(ownerId);
+                    const toolResult = await execute(call.name, stripNullArguments(scoped.args), {
+                      userId: ownerId,
+                      scope: MANAGER_TOOL_SCOPE,
+                      transport: MANAGER_TRANSPORT,
+                    });
+                    outputPayload = toolResult;
+                    executedTools.push({ name: call.name, ok: true, code: null });
+                  } catch (error) {
+                    const code = error?.code || 'CRM_READ_FAILED';
+                    outputPayload = {
+                      error: {
+                        code,
+                        message: String(error?.message || 'CRM read unavailable').slice(0, 200),
+                      },
+                    };
+                    executedTools.push({ name: call.name, ok: false, code });
+                  }
                 }
               }
             }
@@ -708,6 +792,7 @@ function createManagerService(overrides = {}) {
         messageCount: 0,
         lastMessageAt: null,
         lastMessagePreview: '',
+        context: activeStoredContext,
       });
     }
     const userMessage = await deps.AiManagerMessage.create({
@@ -747,6 +832,7 @@ function createManagerService(overrides = {}) {
             language,
             lastMessageAt: completedAt,
             lastMessagePreview: finalText.slice(0, 240),
+            ...(updateStoredContext ? { context: activeStoredContext } : {}),
           },
         }
       );
@@ -798,6 +884,7 @@ function createManagerService(overrides = {}) {
     getStatus,
     listConversations,
     getConversation,
+    updateConversationContext,
     chat,
   };
 }
@@ -812,5 +899,6 @@ module.exports = {
   getStatus: (...args) => defaultService.getStatus(...args),
   listConversations: (...args) => defaultService.listConversations(...args),
   getConversation: (...args) => defaultService.getConversation(...args),
+  updateConversationContext: (...args) => defaultService.updateConversationContext(...args),
   chat: (...args) => defaultService.chat(...args),
 };

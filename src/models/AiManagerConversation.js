@@ -18,6 +18,13 @@ const aiManagerConversationSchema = new mongoose.Schema(
     messageCount: { type: Number, default: 0, min: 0 },
     lastMessageAt: { type: Date, default: null },
     lastMessagePreview: { type: String, default: '', maxlength: 240 },
+    // Focus context selected by the Admin for this conversation. IDs only;
+    // every reference is re-validated by the context resolver before use.
+    context: {
+      clientId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+      planId: { type: mongoose.Schema.Types.ObjectId, ref: 'Task', default: null },
+      taskId: { type: mongoose.Schema.Types.ObjectId, ref: 'Task', default: null },
+    },
   },
   { timestamps: true }
 );

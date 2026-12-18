@@ -91,17 +91,42 @@ function createAdminAiManagerRouter(dependencies = {}) {
   router.post('/chat', async (req, res) => {
     try {
       const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
-      const allowedKeys = new Set(['conversationId', 'message']);
+      const allowedKeys = new Set(['conversationId', 'message', 'context']);
       if (Object.keys(body).some(key => !allowedKeys.has(key))) {
         return res.status(400).json({
-          error: 'Only conversationId and message are accepted',
+          error: 'Only conversationId, message and context are accepted',
           code: 'INVALID_REQUEST',
         });
       }
-      const result = await service.chat({
+      const chatArgs = {
         adminId: req.mainAdmin.id,
         conversationId: body.conversationId,
         message: body.message,
+      };
+      if (Object.prototype.hasOwnProperty.call(body, 'context')) chatArgs.context = body.context;
+      const result = await service.chat(chatArgs);
+      return res.status(200).json(result);
+    } catch (err) {
+      return handleError(res, err);
+    }
+  });
+
+  // PATCH /admin/ai-manager/conversations/:conversationId/context — switch or
+  // clear the Focus context of an owner-scoped conversation without a paid call
+  router.patch('/conversations/:conversationId/context', async (req, res) => {
+    try {
+      const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+      const allowedKeys = new Set(['context']);
+      if (Object.keys(body).some(key => !allowedKeys.has(key)) || !Object.prototype.hasOwnProperty.call(body, 'context')) {
+        return res.status(400).json({
+          error: 'Only context is accepted',
+          code: 'INVALID_REQUEST',
+        });
+      }
+      const result = await service.updateConversationContext({
+        adminId: req.mainAdmin.id,
+        conversationId: req.params.conversationId,
+        context: body.context,
       });
       return res.status(200).json(result);
     } catch (err) {

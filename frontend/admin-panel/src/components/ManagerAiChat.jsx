@@ -1,5 +1,15 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import api from '../services/api';
+import {
+  EMPTY_FOCUS,
+  FocusBar,
+  applyFocusPatch,
+  focusEquals,
+  focusPayload,
+  hasFocus,
+  normalizeFocus,
+  useManagerContextData,
+} from './ManagerAiContext';
 import './ManagerAiChat.css';
 
 const MANAGER_BASE = '/admin/ai-manager';
@@ -60,12 +70,23 @@ const ManagerAiChat = ({ onSwitchTab }) => {
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
   const [mobileListOpen, setMobileListOpen] = useState(false);
+  const [showInfo, setShowInfo] = useState(false);
+  const [focus, setFocus] = useState(EMPTY_FOCUS);
+  const [focusError, setFocusError] = useState('');
+  const [savingFocus, setSavingFocus] = useState(false);
   const messagesRef = useRef(null);
   const activeIdRef = useRef(null);
+  const focusRef = useRef(EMPTY_FOCUS);
+  const focusSeqRef = useRef(0);
+  const contextData = useManagerContextData();
 
   useEffect(() => {
     activeIdRef.current = activeConversationId;
   }, [activeConversationId]);
+
+  useEffect(() => {
+    focusRef.current = focus;
+  }, [focus]);
 
   const loadConversations = useCallback(async () => {
     try {
@@ -103,27 +124,80 @@ const ManagerAiChat = ({ onSwitchTab }) => {
 
   const openConversation = async (conversationId) => {
     if (!conversationId) return;
+    const focusSeqAtOpen = focusSeqRef.current;
+    const listRow = conversations.find(item => item.id === conversationId) || null;
+    activeIdRef.current = conversationId;
     setMobileListOpen(false);
     setActiveConversationId(conversationId);
     setError('');
+    setFocusError('');
+    setSavingFocus(false);
+    setFocus(normalizeFocus(listRow?.context));
     setLoadingConversation(true);
     try {
       const response = await api.get(`${MANAGER_BASE}/conversations/${encodeURIComponent(conversationId)}`);
       if (activeIdRef.current !== conversationId) return;
       setMessages(Array.isArray(response.data?.messages) ? response.data.messages : []);
+      // Restore the conversation's saved Focus unless the Admin already
+      // changed focus while the conversation was loading.
+      if (focusSeqRef.current === focusSeqAtOpen) {
+        const stored = response.data?.conversation
+          ? normalizeFocus(response.data.conversation.context)
+          : normalizeFocus(listRow?.context);
+        setFocus(stored);
+      }
     } catch (err) {
+      if (activeIdRef.current !== conversationId) return;
       setMessages([]);
       setError(safeErrorMessage(err, 'Unable to open this conversation'));
     } finally {
-      setLoadingConversation(false);
+      if (activeIdRef.current === conversationId) setLoadingConversation(false);
     }
   };
 
   const startNewConversation = () => {
+    focusSeqRef.current += 1;
+    activeIdRef.current = null;
     setActiveConversationId(null);
     setMessages([]);
     setError('');
+    setFocusError('');
+    setSavingFocus(false);
+    setFocus({ ...EMPTY_FOCUS });
     setMobileListOpen(false);
+  };
+
+  const handleFocusChange = async (nextFocus) => {
+    if (sending) return;
+    const next = normalizeFocus(nextFocus);
+    const previous = normalizeFocus(focusRef.current);
+    if (focusEquals(previous, next)) return;
+    setFocus(next);
+    setFocusError('');
+    const conversationId = activeConversationId;
+    if (!conversationId) return; // New conversation: focus is sent with first message.
+    const seq = ++focusSeqRef.current;
+    setSavingFocus(true);
+    try {
+      const response = await api.patch(
+        `${MANAGER_BASE}/conversations/${encodeURIComponent(conversationId)}/context`,
+        { context: focusPayload(next) }
+      );
+      if (seq !== focusSeqRef.current || activeIdRef.current !== conversationId) return;
+      const stored = response.data?.context !== undefined
+        ? normalizeFocus(response.data.context)
+        : normalizeFocus(response.data?.conversation?.context || next);
+      setFocus(stored);
+      setConversations(prev => prev.map(item => (
+        item.id === conversationId ? { ...item, context: focusPayload(stored) } : item
+      )));
+    } catch (err) {
+      if (seq !== focusSeqRef.current || activeIdRef.current !== conversationId) return;
+      setFocus(previous);
+      setFocusError(safeErrorMessage(err, 'Unable to update focus for this conversation'));
+    } finally {
+      if (seq === focusSeqRef.current) setSavingFocus(false);
+    }
   };
 
   const updateBudgetFromResponse = (budget) => {
@@ -142,7 +216,7 @@ const ManagerAiChat = ({ onSwitchTab }) => {
 
   const sendMessage = async (textOverride) => {
     const text = String(textOverride !== undefined ? textOverride : input).trim();
-    if (!text || sending) return;
+    if (!text || sending || savingFocus) return;
     if (status && status.enabled === false) return;
     const maxChars = status?.limits?.maxMessageChars || 2000;
     if (text.length > maxChars) {
@@ -151,6 +225,7 @@ const ManagerAiChat = ({ onSwitchTab }) => {
     }
     const tempId = `temp-${Date.now()}`;
     const conversationIdForSend = activeConversationId;
+    const focusForSend = normalizeFocus(focusRef.current);
     setSending(true);
     setError('');
     setInput('');
@@ -164,7 +239,14 @@ const ManagerAiChat = ({ onSwitchTab }) => {
     }]);
     try {
       const payload = { message: text };
-      if (conversationIdForSend) payload.conversationId = conversationIdForSend;
+      if (conversationIdForSend) {
+        payload.conversationId = conversationIdForSend;
+        // Existing conversation: always send the exact focus (or explicit null)
+        // so switching/clearing Focus is never inferred from stale history.
+        payload.context = hasFocus(focusForSend) ? focusPayload(focusForSend) : null;
+      } else if (hasFocus(focusForSend)) {
+        payload.context = focusPayload(focusForSend);
+      }
       const response = await api.post(`${MANAGER_BASE}/chat`, payload, { timeout: CHAT_TIMEOUT_MS });
       const data = response.data || {};
       setMessages(prev => {
@@ -174,7 +256,13 @@ const ManagerAiChat = ({ onSwitchTab }) => {
         if (data.message) next.push(data.message);
         return next;
       });
-      if (data.conversation?.id) setActiveConversationId(data.conversation.id);
+      if (data.conversation?.id) {
+        activeIdRef.current = data.conversation.id;
+        setActiveConversationId(data.conversation.id);
+        if (data.conversation.context !== undefined) {
+          setFocus(normalizeFocus(data.conversation.context));
+        }
+      }
       updateBudgetFromResponse(data.budget);
       loadConversations();
     } catch (err) {
@@ -197,24 +285,41 @@ const ManagerAiChat = ({ onSwitchTab }) => {
   const disabled = status ? status.enabled === false || status.runnable === false : false;
   const maxChars = status?.limits?.maxMessageChars || 2000;
   const activeConversation = conversations.find(item => item.id === activeConversationId) || null;
+  const focusActive = hasFocus(focus);
 
   return (
     <div className="ma-shell">
       <div className="ma-topbar">
         <div className="ma-title-row">
-          <div>
+          <div className="ma-title-wrap">
             <div className="ma-title">Manager AI</div>
-            <div className="ma-subtitle">
-              Read-only CRM assistant for the Main Admin
-              {status?.model ? ` · ${status.model}` : ''}
-              {status?.tools ? ` · ${status.tools} read tools` : ''}
-            </div>
+            <button
+              type="button"
+              className="ma-info-btn"
+              aria-label="About Manager AI"
+              aria-expanded={showInfo}
+              onClick={() => setShowInfo(prev => !prev)}
+            >
+              i
+            </button>
+            {showInfo ? (
+              <div className="ma-info-pop" role="dialog" aria-label="Manager AI information">
+                <div className="ma-info-line">
+                  Read-only CRM assistant for the Main Admin
+                  {status?.model ? ` · ${status.model}` : ''}
+                  {status?.tools ? ` · ${status.tools} read tools` : ''}
+                </div>
+                <div className="ma-footnote">
+                  Read-only: Manager AI can look up CRM records but cannot change, approve, refund or send anything.
+                </div>
+              </div>
+            ) : null}
           </div>
           <div className="ma-budget">
             {status?.spend ? (
               <>
-                <span>Today {formatMoney(status.spend.dayCostUsd)} / {formatMoney(status.limits?.dailyBudgetUsd)}</span>
-                <span>Month {formatMoney(status.spend.monthCostUsd)} / {formatMoney(status.limits?.monthlyBudgetUsd)}</span>
+                <span className="ma-pill">Today {formatMoney(status.spend.dayCostUsd)} / {formatMoney(status.limits?.dailyBudgetUsd)}</span>
+                <span className="ma-pill">Month {formatMoney(status.spend.monthCostUsd)} / {formatMoney(status.limits?.monthlyBudgetUsd)}</span>
               </>
             ) : null}
             {typeof onSwitchTab === 'function' ? (
@@ -281,6 +386,16 @@ const ManagerAiChat = ({ onSwitchTab }) => {
             <button type="button" className="ma-mobile-btn" onClick={startNewConversation}>New</button>
           </div>
 
+          <FocusBar
+            focus={focus}
+            onChange={handleFocusChange}
+            data={contextData}
+            disabled={disabled || sending || loadingConversation}
+            saving={savingFocus}
+            error={focusError}
+            query={input}
+          />
+
           <div className="ma-messages" ref={messagesRef} aria-live="polite">
             {loadingConversation ? (
               <div className="ma-empty">Loading conversation…</div>
@@ -290,21 +405,25 @@ const ManagerAiChat = ({ onSwitchTab }) => {
                   {activeConversation ? (activeConversation.title || 'New conversation') : 'Ask about your CRM'}
                 </div>
                 <div className="ma-empty-text">
-                  Manager AI answers with live data from the read-only CRM tools. You can write in English, Hindi or Hinglish.
+                  {focusActive
+                    ? 'Ask about the focused record. Use Focus above to switch or clear context.'
+                    : 'Manager AI answers with live data from the read-only CRM tools. You can write in English, Hindi or Hinglish.'}
                 </div>
-                <div className="ma-suggestions">
-                  {SUGGESTIONS.map(suggestion => (
-                    <button
-                      type="button"
-                      key={suggestion}
-                      className="ma-suggestion"
-                      disabled={disabled || sending}
-                      onClick={() => sendMessage(suggestion)}
-                    >
-                      {suggestion}
-                    </button>
-                  ))}
-                </div>
+                {!focusActive ? (
+                  <div className="ma-suggestions">
+                    {SUGGESTIONS.map(suggestion => (
+                      <button
+                        type="button"
+                        key={suggestion}
+                        className="ma-suggestion"
+                        disabled={disabled || sending}
+                        onClick={() => sendMessage(suggestion)}
+                      >
+                        {suggestion}
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
               </div>
             ) : messages.map(message => {
               const isUser = message.role === 'USER';
@@ -351,7 +470,7 @@ const ManagerAiChat = ({ onSwitchTab }) => {
               placeholder={disabled ? 'Manager AI is disabled' : 'Ask about clients, plans, tasks, orders or wallet…'}
               rows={2}
               maxLength={maxChars}
-              disabled={disabled || sending}
+              disabled={disabled || sending || savingFocus}
               aria-label="Message Manager AI"
             />
             <div className="ma-composer-side">
@@ -360,7 +479,7 @@ const ManagerAiChat = ({ onSwitchTab }) => {
                 type="button"
                 className="ma-send-btn"
                 onClick={() => sendMessage()}
-                disabled={disabled || sending || !input.trim()}
+                disabled={disabled || sending || savingFocus || !input.trim()}
               >
                 {sending ? 'Sending…' : 'Send'}
               </button>

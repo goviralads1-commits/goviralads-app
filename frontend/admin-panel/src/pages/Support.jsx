@@ -6,7 +6,7 @@ import AttachSheet from '../components/chat/AttachSheet';
 import MediaBubble from '../components/chat/MediaBubble';
 import VoiceRecorder, { isRecordingSupported } from '../components/chat/VoiceRecorder';
 import { probeMediaEnabled, putToR2, mbToBytes, limitFor, VIDEO_ACCEPT, VIDEO_MIME_TYPES, deleteMedia } from '../components/chat/mediaUpload';
-import SupportTabs from '../components/SupportTabs';
+import SupportShell from '../components/SupportShell';
 import PlanSupport from '../components/PlanSupport';
 import AiInbox from './AiInbox';
 import ManagerAiChat from '../components/ManagerAiChat';
@@ -14,9 +14,11 @@ import ManagerAiChat from '../components/ManagerAiChat';
 const Support = () => {
   const location = useLocation();
   const navigate = useNavigate();
-  // Support section tabs: 'task' = existing task-embedded chat (default, unchanged),
-  // 'plan' = authenticated Plan Support inquiries (separate feed).
-  const [supportTab, setSupportTab] = useState('task');
+  // Support section tabs: 'manager' = Manager AI (primary Support experience),
+  // 'task' = existing task-embedded chat, 'plan' = authenticated Plan Support
+  // inquiries (separate feed). 'ai' stays reachable as a discreet secondary
+  // AI draft approval view for the Main Admin.
+  const [supportTab, setSupportTab] = useState('manager');
   const [tasks, setTasks] = useState([]);
   const [loading, setLoading] = useState(true);
   const [clientGroups, setClientGroups] = useState([]);
@@ -194,10 +196,15 @@ const Support = () => {
     
     if (taskIdFromUrl) {
       console.log('[Support] Deep link taskId detected:', taskIdFromUrl);
+      setSupportTab('task');
       setPendingTaskId(taskIdFromUrl);
-      // Clear URL params but keep the taskId pending
-      if (location.search) {
-        navigate('/support', { replace: true });
+      // Keep the task tab AND the taskId in the URL while the pending taskId
+      // opens the chat. The preloader hands off to the app shell shortly after
+      // boot, which remounts this page; a retained taskId lets the remount
+      // re-open the same conversation instead of falling back to the list.
+      const nextSearch = `?tab=task&taskId=${encodeURIComponent(taskIdFromUrl)}`;
+      if (location.search !== nextSearch) {
+        navigate(`/support${nextSearch}`, { replace: true });
       }
     }
     
@@ -210,8 +217,11 @@ const Support = () => {
   // Plan Support tab and auto-opens the exact conversation. Keyed on
   // location.search so it also works when the admin is ALREADY on /support and
   // clicks a plan-inquiry notification (the mount-only effect above would not
-  // re-run). Additive — the task deep-link path is untouched. The query is then
-  // cleared so a refresh returns to the normal Plan Support list.
+  // re-run). Additive — the task deep-link path is untouched. The tab (and
+  // inquiryId, when present) stays in the URL just like the AI-draft deep link:
+  // the preloader hands off to the app shell once shortly after boot, which
+  // remounts this page, so stripping the query here would drop the plan deep
+  // link back to the default Manager AI tab.
   useEffect(() => {
     const params = new URLSearchParams(location.search);
     const tab = params.get('tab');
@@ -219,7 +229,10 @@ const Support = () => {
     if (tab === 'plan' || inquiryId) {
       setSupportTab('plan');
       if (inquiryId) setPendingInquiryId(inquiryId);
-      navigate('/support', { replace: true });
+      const nextSearch = inquiryId ? `?tab=plan&inquiryId=${encodeURIComponent(inquiryId)}` : '?tab=plan';
+      if (location.search !== nextSearch) {
+        navigate(`/support${nextSearch}`, { replace: true });
+      }
     } else if (tab === 'ai') {
       setSupportTab('ai');
       // Preserve the tab + draftId query so AI-draft notification deep links
@@ -234,34 +247,31 @@ const Support = () => {
       if (location.search !== '?tab=manager') {
         navigate('/support?tab=manager', { replace: true });
       }
+    } else if (tab === 'task' || params.get('taskId')) {
+      // Task chat deep links keep their taskId in the URL (same remount/refresh
+      // reason as the plan deep link above) and re-arm the pending open.
+      const taskId = params.get('taskId');
+      setSupportTab('task');
+      if (taskId) setPendingTaskId(taskId);
+      const nextSearch = taskId ? `?tab=task&taskId=${encodeURIComponent(taskId)}` : '?tab=task';
+      if (location.search !== nextSearch) {
+        navigate(`/support${nextSearch}`, { replace: true });
+      }
     }
   }, [location.search]);
   
-  // Handle pending deep link after tasks are loaded - with FORCE retry
+  // Handle pending deep link after tasks are loaded. The open is started right
+  // away instead of inside a timer owned by this effect: consuming pendingTaskId
+  // re-runs the effect, whose cleanup cancelled the scheduled attempt before it
+  // could ever fire (openChatByTaskId already retries once by itself).
   useEffect(() => {
     if (!loading && pendingTaskId && !selectedTask) {
-      console.log('[Support] Tasks loaded, scheduling chat open for:', pendingTaskId);
-      
-      // First attempt after 300ms delay
-      const timer1 = setTimeout(() => {
-        console.log('[Support] First attempt to open chat:', pendingTaskId);
-        openChatByTaskId(pendingTaskId);
-        
-        // Force retry after 700ms if still no selectedTask
-        const timer2 = setTimeout(() => {
-          if (!selectedTask) {
-            console.log('[Support] Force retry - chat still not open');
-            openChatByTaskId(pendingTaskId);
-          }
-        }, 700);
-        
-        return () => clearTimeout(timer2);
-      }, 300);
-      
+      console.log('[Support] Tasks loaded, opening chat for:', pendingTaskId);
+      const taskId = pendingTaskId;
       setPendingTaskId(null); // Clear to prevent re-triggering
-      return () => clearTimeout(timer1);
+      openChatByTaskId(taskId);
     }
-  }, [loading, pendingTaskId]);
+  }, [loading, pendingTaskId, selectedTask]);
   
   // Open chat directly by taskId (for deep links) with retry
   const openChatByTaskId = async (taskId, retryCount = 0) => {
@@ -861,40 +871,25 @@ Status: ${status}
     );
   }
 
-  // ==================== AI MANAGER TAB ====================
-  // Embeds the redesigned AI Inbox as a tab inside Support.
+  // ==================== AI DRAFTS (SECONDARY) ====================
+  // Existing Main Admin AI draft approval inbox, reached discreetly through
+  // SupportShell. All draft approval/delivery behaviour is unchanged.
   if (supportTab === 'ai') {
     return (
-      <div style={{ minHeight: '100vh', backgroundColor: '#f8fafc' }}>
-        <Header title="Support" />
-        <div style={{ maxWidth: '900px', margin: '0 auto', padding: '20px' }}>
-          <div style={{ marginBottom: '20px' }}>
-            <h1 style={{ fontSize: '20px', fontWeight: '700', color: '#0f172a', margin: '0 0 4px 0' }}>Support</h1>
-            <p style={{ fontSize: '13px', color: '#64748b', margin: 0 }}>Client conversations</p>
-          </div>
-          <SupportTabs value={supportTab} onChange={setSupportTab} />
-        </div>
+      <SupportShell tab="ai" onTabChange={setSupportTab}>
         <AiInbox embedded />
-      </div>
+      </SupportShell>
     );
   }
 
-  // ==================== MANAGER AI CHAT TAB ====================
+  // ==================== MANAGER AI (PRIMARY) ====================
   // Separate read-only conversational assistant; the existing AI Manager draft
-  // approval inbox above stays unchanged.
+  // approval inbox above stays reachable as a discreet secondary view.
   if (supportTab === 'manager') {
     return (
-      <div style={{ minHeight: '100vh', backgroundColor: '#f8fafc' }}>
-        <Header title="Support" />
-        <div style={{ maxWidth: '1100px', margin: '0 auto', padding: '20px 20px 0' }}>
-          <div style={{ marginBottom: '20px' }}>
-            <h1 style={{ fontSize: '20px', fontWeight: '700', color: '#0f172a', margin: '0 0 4px 0' }}>Support</h1>
-            <p style={{ fontSize: '13px', color: '#64748b', margin: 0 }}>Manager AI — read-only CRM assistant</p>
-          </div>
-          <SupportTabs value={supportTab} onChange={setSupportTab} />
-        </div>
+      <SupportShell tab="manager" onTabChange={setSupportTab}>
         <ManagerAiChat onSwitchTab={setSupportTab} />
-      </div>
+      </SupportShell>
     );
   }
 
@@ -1293,16 +1288,8 @@ Status: ${status}
 
   // ==================== LEVEL 1: CLIENT LIST ====================
   return (
-    <div style={{ minHeight: '100vh', backgroundColor: '#f8fafc' }}>
-      <Header title="Support" />
-      <div style={{ maxWidth: '900px', margin: '0 auto', padding: '20px' }}>
-        <div style={{ marginBottom: '20px' }}>
-          <h1 style={{ fontSize: '20px', fontWeight: '700', color: '#0f172a', margin: '0 0 4px 0' }}>Support</h1>
-          <p style={{ fontSize: '13px', color: '#64748b', margin: 0 }}>Client conversations</p>
-        </div>
-
-        <SupportTabs value={supportTab} onChange={setSupportTab} />
-
+    <SupportShell tab={supportTab === 'task' ? 'task' : supportTab} onTabChange={setSupportTab}>
+      <div style={{ maxWidth: '900px' }}>
         {loading && (
           <div style={{ textAlign: 'center', padding: '60px 20px' }}>
             <div style={{ width: '36px', height: '36px', borderRadius: '50%', border: '3px solid #e2e8f0', borderTopColor: '#3b82f6', animation: 'spin 1s linear infinite', margin: '0 auto 14px' }} />
@@ -1341,7 +1328,7 @@ Status: ${status}
           </div>
         )}
       </div>
-    </div>
+    </SupportShell>
   );
 };
 
