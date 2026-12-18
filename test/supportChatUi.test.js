@@ -31,7 +31,7 @@ const styleCss = read(`${srcDir}/style.css`);
 
 // Load composerGrow.js as a plain script: it only imports useEffect from React,
 // so stripping the module keywords is enough to exercise the real functions.
-function loadComposerGrow({ innerHeight = 900 } = {}) {
+function loadComposerGrow({ innerHeight = 900, visualViewportHeight = 0 } = {}) {
   const source = growSource
     .replace(/^import .*$/gm, '')
     .replace(/^export (const|function) /gm, '$1 ');
@@ -45,9 +45,30 @@ function loadComposerGrow({ innerHeight = 900 } = {}) {
     },
     computed: null,
   };
+  if (visualViewportHeight) sandbox.window.visualViewport = { height: visualViewportHeight };
   vm.createContext(sandbox);
-  vm.runInNewContext(`${source}\nthis.api = { computeGrowHeight, applyAutoGrow, COMPOSER_MIN_HEIGHT, COMPOSER_MAX_HEIGHT, COMPOSER_VIEWPORT_RATIO, COMPOSER_VIEWPORT_FLOOR };`, sandbox);
+  vm.runInNewContext(`${source}\nthis.api = { computeGrowHeight, computeLimitBottom, shrinkToFit, applyAutoGrow, COMPOSER_MIN_HEIGHT, COMPOSER_MAX_HEIGHT, COMPOSER_VIEWPORT_RATIO, COMPOSER_VIEWPORT_FLOOR };`, sandbox);
   return { ...sandbox.api, window: sandbox.window };
+}
+
+// A textarea fake that reports real geometry, so the fit-to-viewport loop can run offline.
+function measurable({ scrollHeight = 400, hostBottom, elTop = 400, nav = null, closest = true }) {
+  const el = {
+    scrollHeight,
+    style: {},
+    getBoundingClientRect: () => ({ top: elTop, bottom: elTop + 140, height: 140 }),
+  };
+  const host = { getBoundingClientRect: () => ({ bottom: hostBottom }) };
+  el.parentElement = host;
+  if (closest) {
+    el.closest = (selector) => {
+      if (selector === '.gva-chat-root') {
+        return nav ? { querySelector: (s) => (s === ':scope > nav' ? nav : null) } : null;
+      }
+      return selector === '.gva-composer-bar, .ma-composer' ? host : null;
+    };
+  }
+  return el;
 }
 
 test('computeGrowHeight grows with the content and clamps to the cap', () => {
@@ -120,6 +141,74 @@ test('applyAutoGrow ignores missing or non-textarea targets', () => {
   assert.equal(applyAutoGrow(null), null);
   assert.equal(applyAutoGrow(undefined), null);
   assert.equal(applyAutoGrow({}), null);
+});
+
+test('computeLimitBottom stops at the visible bottom navigation, else the viewport', () => {
+  const { computeLimitBottom } = loadComposerGrow();
+  // No navigation on screen (Task Support, or Full View where it is hidden).
+  assert.equal(computeLimitBottom({ viewportHeight: 844, navTop: 0, navHeight: 0 }), 844);
+  // A visible fixed bottom bar wins: the composer must sit above it.
+  assert.equal(computeLimitBottom({ viewportHeight: 626, navTop: 554, navHeight: 72 }), 554);
+  // The edge is the usable area itself, never a shortened version of it: a composer bar
+  // already sits flush on it, and an invented margin would cancel every grown row.
+  assert.equal(computeLimitBottom({ viewportHeight: 900, navTop: 828, navHeight: 72 }), 828);
+  // Nothing measurable means no clamp at all.
+  assert.equal(computeLimitBottom({ viewportHeight: 0, navTop: 0, navHeight: 0 }), 0);
+  assert.equal(computeLimitBottom(), 0);
+});
+
+test('shrinkToFit takes back only the overlap and never the minimum row', () => {
+  const { shrinkToFit } = loadComposerGrow();
+  // Sitting exactly on the edge is not an overlap.
+  assert.deepEqual({ ...shrinkToFit({ height: 140, barBottom: 554, limitBottom: 554, minHeight: 44 }) }, { height: 140, excess: 0, adjusted: false });
+  assert.deepEqual({ ...shrinkToFit({ height: 140, barBottom: 500, limitBottom: 554, minHeight: 44 }) }, { height: 140, excess: 0, adjusted: false });
+  assert.deepEqual({ ...shrinkToFit({ height: 140, barBottom: 636, limitBottom: 554, minHeight: 44 }) }, { height: 58, excess: 82, adjusted: true });
+  // A composer can never be squeezed below its single readable row.
+  assert.equal(shrinkToFit({ height: 140, barBottom: 900, limitBottom: 554, minHeight: 44 }).height, 44);
+  // Missing or bogus measurements leave the height alone.
+  assert.deepEqual({ ...shrinkToFit({ height: 120, barBottom: NaN, limitBottom: 554 }) }, { height: 120, excess: 0, adjusted: false });
+  assert.deepEqual({ ...shrinkToFit({ height: 120, barBottom: 900, limitBottom: 0 }) }, { height: 120, excess: 0, adjusted: false });
+});
+
+test('applyAutoGrow keeps the send button inside the usable viewport on short screens', () => {
+  const { applyAutoGrow } = loadComposerGrow({ innerHeight: 626 });
+  // Reproduce the live Plan Support case: the tall wrapped header pushes the composer
+  // bar to 636 while the fixed navigation starts at 554.
+  const nav = {
+    getBoundingClientRect: () => ({ top: 554, height: 72 }),
+    __computed: { display: 'block', visibility: 'visible' },
+  };
+  const el = measurable({ hostBottom: 636, nav });
+  const result = applyAutoGrow(el, { minHeight: 44, maxHeight: 140 });
+  assert.ok(result.height < 140, `composer must shrink below the cap, got ${result.height}`);
+  assert.ok(result.height >= 44, `composer must keep its minimum row, got ${result.height}`);
+  assert.equal(el.style.height, `${result.height}px`);
+  // The box stopped growing before its content, so the text scrolls inside it.
+  assert.equal(result.capped, true);
+  assert.equal(el.style.overflowY, 'auto');
+});
+
+test('applyAutoGrow leaves a composer alone when the viewport has room', () => {
+  const { applyAutoGrow } = loadComposerGrow({ innerHeight: 900 });
+  const el = measurable({ hostBottom: 636, nav: { getBoundingClientRect: () => ({ top: 828, height: 72 }), __computed: { display: 'block' } } });
+  assert.equal(applyAutoGrow(el, { minHeight: 44, maxHeight: 140 }).height, 140);
+  // The healthy desktop case: the bar ends exactly on the navigation edge, so growth
+  // must stay untouched - this is what must never be mistaken for an overflow.
+  const flush = measurable({ hostBottom: 828, nav: { getBoundingClientRect: () => ({ top: 828, height: 72 }), __computed: { display: 'block' } } });
+  assert.deepEqual({ ...applyAutoGrow(flush, { minHeight: 44, maxHeight: 140 }) }, { height: 140, capped: true });
+  // Full View hides the navigation, so only the viewport edge applies.
+  const hidden = measurable({ hostBottom: 636, nav: { getBoundingClientRect: () => ({ top: 554, height: 72 }), __computed: { display: 'none' } } });
+  assert.equal(applyAutoGrow(hidden, { minHeight: 44, maxHeight: 140 }).height, 140);
+});
+
+test('the fit logic reads the real composer host and the chat root navigation', () => {
+  assert.match(growSource, /closest\('\.gva-composer-bar, \.ma-composer'\)/);
+  assert.match(growSource, /closest\('\.gva-chat-root'\)/);
+  assert.match(growSource, /querySelector\(':scope > nav'\)/);
+  // A hidden navigation (Full View) must not clamp the composer.
+  assert.match(growSource, /navStyles\.display !== 'none'/);
+  // The visual viewport is the reference, so a keyboard shortens the usable area.
+  assert.match(growSource, /window\.visualViewport/);
 });
 
 test('all three Support composers are wired to the shared auto-grow hook', () => {
