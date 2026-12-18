@@ -1445,3 +1445,13 @@ test('Manager AI is mounted only on the Main Admin admin router and preserves ex
   assert.match(envExample, /AI_MANAGER_ENABLED=false/);
 });
 
+test('Manager AI default service exports the route methods required by the production admin router', () => {
+  const serviceModule = require('../src/services/ai/managerService');
+  for (const method of ['getStatus', 'listConversations', 'getConversation', 'chat']) {
+    assert.equal(typeof serviceModule[method], 'function', `managerService.${method} must be a function`);
+  }
+  const route = readSource('src/routes/adminAiManager.js');
+  assert.match(route, /require\('\.\.\/services\/ai\/managerService'\)/);
+  assert.match(route, /dependencies\.service \|\| defaultService\(\)/);
+});
+

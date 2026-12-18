@@ -802,9 +802,15 @@ function createManagerService(overrides = {}) {
   };
 }
 
+const defaultService = createManagerService();
+
 module.exports = {
   ManagerAiError,
   createManagerService,
   formatConversation,
   formatMessage,
+  getStatus: (...args) => defaultService.getStatus(...args),
+  listConversations: (...args) => defaultService.listConversations(...args),
+  getConversation: (...args) => defaultService.getConversation(...args),
+  chat: (...args) => defaultService.chat(...args),
 };
