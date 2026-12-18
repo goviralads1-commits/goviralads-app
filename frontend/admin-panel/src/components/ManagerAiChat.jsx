@@ -11,6 +11,7 @@ import {
   useManagerContextData,
 } from './ManagerAiContext';
 import './ManagerAiChat.css';
+import { useAutoGrowTextarea } from './chat/composerGrow';
 
 const MANAGER_BASE = '/admin/ai-manager';
 const CHAT_TIMEOUT_MS = 180000;
@@ -75,10 +76,14 @@ const ManagerAiChat = ({ onSwitchTab }) => {
   const [focusError, setFocusError] = useState('');
   const [savingFocus, setSavingFocus] = useState(false);
   const messagesRef = useRef(null);
+  const inputRef = useRef(null);
   const activeIdRef = useRef(null);
   const focusRef = useRef(EMPTY_FOCUS);
   const focusSeqRef = useRef(0);
   const contextData = useManagerContextData();
+  // The Manager AI composer grows with the typed question up to the same cap as the
+  // other Support composers, then scrolls inside the box and resets when sent.
+  useAutoGrowTextarea(inputRef, input, 42, 140);
 
   useEffect(() => {
     activeIdRef.current = activeConversationId;
@@ -463,15 +468,17 @@ const ManagerAiChat = ({ onSwitchTab }) => {
 
           <div className="ma-composer">
             <textarea
-              className="ma-input"
+              ref={inputRef}
+              className="ma-input gva-composer-grow"
               value={input}
               onChange={(event) => setInput(event.target.value)}
               onKeyDown={handleKeyDown}
               placeholder={disabled ? 'Manager AI is disabled' : 'Ask about clients, plans, tasks, orders or wallet…'}
-              rows={2}
+              rows={1}
               maxLength={maxChars}
               disabled={disabled || sending || savingFocus}
               aria-label="Message Manager AI"
+              title="Enter sends the question · Shift+Enter starts a new line"
             />
             <div className="ma-composer-side">
               <div className="ma-counter">{input.length}/{maxChars}</div>

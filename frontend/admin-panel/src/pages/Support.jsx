@@ -10,6 +10,9 @@ import SupportShell from '../components/SupportShell';
 import PlanSupport from '../components/PlanSupport';
 import AiInbox from './AiInbox';
 import ManagerAiChat from '../components/ManagerAiChat';
+import { useAutoGrowTextarea } from '../components/chat/composerGrow';
+import useChatFullView from '../components/chat/useChatFullView';
+import FullViewToggle from '../components/chat/FullViewToggle';
 
 const Support = () => {
   const location = useLocation();
@@ -54,6 +57,12 @@ const Support = () => {
   const lastMessageDateRef = useRef(null);
   const scrollContainerRef = useRef(null);
   const isNearBottomRef = useRef(true);
+  const chatRootRef = useRef(null);
+  const composerInputRef = useRef(null);
+  const { fullView, setFullView, toggleFullView, className: fullViewClass } = useChatFullView(chatRootRef);
+  // The Task Support composer grows with every typed line and collapses back to
+  // one row once the message is sent (messageText returns to '').
+  useAutoGrowTextarea(composerInputRef, messageText);
   const [showNewMsgBadge, setShowNewMsgBadge] = useState(false);
   const [activeTaskId, setActiveTaskId] = useState(null);
 
@@ -386,6 +395,18 @@ const Support = () => {
       messagesEndRef.current?.scrollIntoView({ behavior: instant ? 'instant' : 'auto', block: 'end' });
     }, 350);
   }, []);
+
+  // Full view only toggles a class on the existing chat root, so the history, the
+  // unsent draft and the scroll position are untouched. Because the scroll box
+  // changes height, re-pin to the bottom when the Admin was already reading the
+  // latest message, and leave full view whenever the chat itself is closed.
+  useEffect(() => {
+    if (!selectedTask) {
+      setFullView(false);
+      return;
+    }
+    if (isNearBottomRef.current) scrollToBottom(true);
+  }, [fullView, selectedTask, setFullView, scrollToBottom]);
 
   // Scroll to bottom only when message count increases AND user is near bottom
   useEffect(() => {
@@ -1028,7 +1049,7 @@ Status: ${status}
     };
 
     return (
-      <div className="gva-chat-root" style={{ backgroundColor: '#f8fafc', display: 'flex', flexDirection: 'column' }}>
+      <div ref={chatRootRef} className={`gva-chat-root${fullViewClass}`} style={{ backgroundColor: '#f8fafc', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
         {/* Toast */}
         {toast && (
           <div style={{ position: 'fixed', top: '80px', left: '50%', transform: 'translateX(-50%)', backgroundColor: toast.type === 'error' ? '#ef4444' : '#10b981', color: '#fff', padding: '12px 24px', borderRadius: '12px', fontSize: '14px', fontWeight: '600', boxShadow: '0 8px 24px rgba(0,0,0,0.15)', zIndex: 10000 }}>{toast.message}</div>
@@ -1049,6 +1070,7 @@ Status: ${status}
               ✅ Approvals ({approvals.length})
             </button>
           )}
+          <FullViewToggle fullView={fullView} onToggle={toggleFullView} />
         </div>
 
         {/* Messages */}
@@ -1064,7 +1086,9 @@ Status: ${status}
               New messages
             </button>
           )}
-          {renderChatContent()}
+          <div className="gva-chat-col">
+            {renderChatContent()}
+          </div>
         </div>
 
         {/* Final Approved Decisions Summary */}
@@ -1095,10 +1119,10 @@ Status: ${status}
         {/* Input Section */}
         <div className="gva-composer-bar" style={{ backgroundColor: '#fff', borderTop: '1px solid #e2e8f0', padding: '12px 16px' }}>
           {mediaToast && (
-            <div style={{ marginBottom: '8px', padding: '8px 12px', borderRadius: '10px', backgroundColor: '#fef2f2', border: '1px solid #fecaca', color: '#b91c1c', fontSize: '13px' }}>{mediaToast}</div>
+            <div className="gva-chat-col" style={{ marginBottom: '8px', padding: '8px 12px', borderRadius: '10px', backgroundColor: '#fef2f2', border: '1px solid #fecaca', color: '#b91c1c', fontSize: '13px' }}>{mediaToast}</div>
           )}
           {messageAttachments.length > 0 && (
-            <div style={{ display: 'flex', gap: '6px', marginBottom: '10px', flexWrap: 'wrap' }}>
+            <div className="gva-chat-col" style={{ display: 'flex', gap: '6px', marginBottom: '10px', flexWrap: 'wrap' }}>
               {messageAttachments.map((att, idx) => (
                 <div key={idx} style={{ position: 'relative' }}>
                   <img src={att.previewUrl} alt="" style={{ width: '50px', height: '50px', borderRadius: '6px', objectFit: 'cover' }} />
@@ -1108,9 +1132,9 @@ Status: ${status}
             </div>
           )}
           {isRecording && mediaEnabled ? (
-            <VoiceRecorder onRecorded={handleRecorded} onCancel={handleRecordCancel} onError={handleRecordError} />
+            <div className="gva-chat-col"><VoiceRecorder onRecorded={handleRecorded} onCancel={handleRecordCancel} onError={handleRecordError} /></div>
           ) : (
-          <div className="gva-composer-row" style={{ display: 'flex', gap: '8px', alignItems: 'flex-end' }}>
+          <div className="gva-composer-row gva-chat-col" style={{ display: 'flex', gap: '8px', alignItems: 'flex-end' }}>
             <input type="file" ref={fileInputRef} onChange={handleImageSelect} accept="image/jpeg,image/png,image/webp,image/gif" multiple style={{ display: 'none' }} />
             {mediaEnabled && <input type="file" ref={videoInputRef} onChange={handleVideoSelect} accept={VIDEO_ACCEPT} style={{ display: 'none' }} />}
             <button onClick={() => (mediaEnabled ? setAttachSheetOpen(true) : fileInputRef.current?.click())} disabled={messageAttachments.length >= 5} style={{ padding: '12px', backgroundColor: '#f1f5f9', borderRadius: '14px', border: 'none', cursor: messageAttachments.length >= 5 ? 'not-allowed' : 'pointer', opacity: messageAttachments.length >= 5 ? 0.5 : 1, minWidth: '44px', minHeight: '44px' }} title="Attach">
@@ -1120,7 +1144,7 @@ Status: ${status}
             <button onClick={() => setShowApprovalModal(true)} style={{ padding: '12px', backgroundColor: '#fef3c7', borderRadius: '14px', border: 'none', cursor: 'pointer', minWidth: '44px', minHeight: '44px' }} title="Send Approval Request">
               ✅
             </button>
-            <textarea value={messageText} onChange={(e) => setMessageText(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); handleSendMessage(); }}} placeholder="Reply to client..." className="gva-composer-input" style={{ flex: 1, padding: '12px 16px', fontSize: '14px', border: '2px solid #e2e8f0', borderRadius: '14px', outline: 'none', resize: 'none', lineHeight: 1.5, minHeight: '44px', maxHeight: '120px', overflow: 'auto' }} />
+            <textarea ref={composerInputRef} rows={1} value={messageText} onChange={(e) => setMessageText(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); handleSendMessage(); }}} placeholder="Reply to client..." className="gva-composer-input gva-composer-grow" title="Enter sends the reply · Shift+Enter starts a new line" style={{ flex: 1, padding: '12px 16px', fontSize: '14px', border: '2px solid #e2e8f0', borderRadius: '14px', outline: 'none', resize: 'none', lineHeight: 1.5, minHeight: '44px', maxHeight: '140px', boxSizing: 'border-box' }} />
             <button onClick={handleSendMessage} disabled={(!messageText.trim() && messageAttachments.length === 0) || sendingMessage} style={{ padding: '12px 20px', backgroundColor: (messageText.trim() || messageAttachments.length > 0) ? '#6366f1' : '#e2e8f0', color: (messageText.trim() || messageAttachments.length > 0) ? '#fff' : '#94a3b8', fontSize: '14px', fontWeight: '600', borderRadius: '14px', border: 'none', minHeight: '44px', cursor: (messageText.trim() || messageAttachments.length > 0) && !sendingMessage ? 'pointer' : 'not-allowed', opacity: sendingMessage ? 0.6 : 1 }}>
               {sendingMessage ? '...' : 'Send'}
             </button>

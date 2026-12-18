@@ -2,6 +2,9 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import Header from '../components/Header';
 import api from '../services/api';
 import SupportShell from './SupportShell';
+import { useAutoGrowTextarea } from './chat/composerGrow';
+import useChatFullView from './chat/useChatFullView';
+import FullViewToggle from './chat/FullViewToggle';
 
 /**
  * PlanSupport — Admin view of authenticated Plan Support Chat conversations.
@@ -73,6 +76,12 @@ const PlanSupport = ({ onSwitchTab, initialInquiryId, onConsumeInitialInquiry })
   const [replyText, setReplyText] = useState('');
   const [sending, setSending] = useState(false);
   const scrollRef = useRef(null);
+  const composerRef = useRef(null);
+  const chatRootRef = useRef(null);
+  const { fullView, setFullView, toggleFullView, className: fullViewClass } = useChatFullView(chatRootRef);
+  // The composer grows with every typed line and collapses back to one row when
+  // the reply is sent (replyText returns to ''), so nothing typed is ever hidden.
+  useAutoGrowTextarea(composerRef, replyText);
   // One-shot guard so a deep-linked conversation is auto-opened only once per
   // mount (never re-triggered by list polling or a prop echo).
   const openedInitialRef = useRef(false);
@@ -172,18 +181,22 @@ const PlanSupport = ({ onSwitchTab, initialInquiryId, onConsumeInitialInquiry })
     }
   };
 
-  const backToList = () => { setSelected(null); setReplyText(''); setError(''); fetchList(); };
+  const backToList = () => { setSelected(null); setReplyText(''); setError(''); setFullView(false); fetchList(); };
 
   // ==================== DETAIL VIEW ====================
   if (selected) {
     const messages = selected.messages || [];
     const planLink = selected.plan?.id ? `${clientBaseUrl()}/plans/${selected.plan.id}` : null;
     return (
-      <div style={{ minHeight: '100vh', backgroundColor: '#f8fafc', display: 'flex', flexDirection: 'column' }}>
+      <div
+        ref={chatRootRef}
+        className={`gva-chat-root gva-chat-root--nav${fullViewClass}`}
+        style={{ backgroundColor: '#f8fafc', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}
+      >
         <Header title="Plan Support" />
         {/* Conversation header */}
         <div style={{ backgroundColor: '#fff', borderBottom: '1px solid #e2e8f0', padding: '12px 16px' }}>
-          <div style={{ maxWidth: '820px', margin: '0 auto' }}>
+          <div className="gva-chat-col" style={{ '--gva-chat-col': '820px' }}>
             <button onClick={backToList} style={{
               background: 'none', border: 'none', color: '#3b82f6', cursor: 'pointer',
               fontSize: '13px', fontWeight: '600', padding: 0, marginBottom: '10px',
@@ -218,6 +231,7 @@ const PlanSupport = ({ onSwitchTab, initialInquiryId, onConsumeInitialInquiry })
                   ✓ Converted to Order
                 </span>
               )}
+              <FullViewToggle fullView={fullView} onToggle={toggleFullView} />
             </div>
             {/* Status control */}
             <div style={{ display: 'flex', gap: '6px', marginTop: '12px', flexWrap: 'wrap' }}>
@@ -237,14 +251,14 @@ const PlanSupport = ({ onSwitchTab, initialInquiryId, onConsumeInitialInquiry })
         </div>
 
         {error && (
-          <div style={{ maxWidth: '820px', margin: '8px auto 0', width: '100%', padding: '0 16px' }}>
+          <div className="gva-chat-col" style={{ '--gva-chat-col': '820px', marginTop: '8px', padding: '0 16px' }}>
             <div style={{ backgroundColor: '#fdecea', color: '#b71c1c', fontSize: '12px', padding: '8px 12px', borderRadius: '8px' }}>{error}</div>
           </div>
         )}
 
         {/* Messages */}
         <div ref={scrollRef} style={{ flex: 1, overflowY: 'auto', padding: '16px' }}>
-          <div style={{ maxWidth: '820px', margin: '0 auto' }}>
+          <div className="gva-chat-col" style={{ '--gva-chat-col': '820px' }}>
             {detailLoading ? (
               <div style={{ textAlign: 'center', color: '#64748b', fontSize: '13px', padding: '40px 0' }}>Loading conversation…</div>
             ) : messages.length === 0 ? (
@@ -279,18 +293,21 @@ const PlanSupport = ({ onSwitchTab, initialInquiryId, onConsumeInitialInquiry })
         </div>
 
         {/* Composer */}
-        <div style={{ backgroundColor: '#fff', borderTop: '1px solid #e2e8f0', padding: '12px 16px' }}>
-          <div style={{ maxWidth: '820px', margin: '0 auto', display: 'flex', gap: '10px', alignItems: 'flex-end' }}>
+        <div className="gva-composer-bar" style={{ backgroundColor: '#fff', borderTop: '1px solid #e2e8f0', padding: '12px 16px' }}>
+          <div className="gva-chat-col" style={{ '--gva-chat-col': '820px', display: 'flex', gap: '10px', alignItems: 'flex-end' }}>
             <textarea
+              ref={composerRef}
+              className="gva-composer-grow"
               value={replyText}
               onChange={(e) => setReplyText(e.target.value)}
               onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); handleReply(); } }}
               placeholder="Reply to the client…"
               rows={1}
+              title="Enter sends the reply · Shift+Enter starts a new line"
               style={{
-                flex: 1, resize: 'none', maxHeight: '120px', padding: '10px 14px',
+                flex: 1, resize: 'none', minHeight: '44px', maxHeight: '140px', padding: '10px 14px',
                 borderRadius: '12px', border: '1px solid #dfe2e6', fontSize: '14px',
-                outline: 'none', lineHeight: 1.4, fontFamily: 'inherit',
+                outline: 'none', lineHeight: 1.4, fontFamily: 'inherit', boxSizing: 'border-box',
               }}
             />
             <button onClick={handleReply} disabled={sending || !replyText.trim()} style={{
