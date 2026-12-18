@@ -322,6 +322,17 @@ const AuthProvider = ({ children }) => {
   );
 };
 
+// Legacy /ai-inbox links (notifications, bookmarks) redirect to Support > AI
+// Manager while preserving the draftId so the exact draft still opens.
+const LegacyAiInboxRedirect = () => {
+  const location = useLocation();
+  const draftId = new URLSearchParams(location.search).get('draftId');
+  const target = draftId
+    ? `/support?tab=ai&draftId=${encodeURIComponent(draftId)}`
+    : '/support?tab=ai';
+  return <Navigate to={target} replace />;
+};
+
 // Protected Route Component - waits for auth AND permissions to be ready
 const ProtectedRoute = ({ children, allowedRoles }) => {
   const { isReady, isLoggedIn, userRole, permissionsLoaded } = useAuth();
@@ -543,7 +554,7 @@ const App = () => {
             </ProtectedRoute>
           } />
           {/* Legacy /ai-inbox route — redirect to Support > AI Manager tab */}
-          <Route path="/ai-inbox" element={<Navigate to="/support?tab=ai" replace />} />
+          <Route path="/ai-inbox" element={<LegacyAiInboxRedirect />} />
           <Route path="/plans" element={
             <ProtectedRoute allowedRoles={['ADMIN']}>
               <Plans />

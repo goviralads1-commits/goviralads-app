@@ -111,6 +111,8 @@ router.use(require('./adminPublication').router);
 router.use(require('./adminOrderFinance'));
 // AI draft review inbox — strict Main Admin account guard is applied inside.
 router.use('/ai-drafts', require('./adminAiDrafts'));
+// Manager AI (read-only CRM chat) — strict Main Admin account guard is applied inside.
+router.use('/ai-manager', require('./adminAiManager'));
 
 router.get('/wallets', async (req, res) => {
   try {

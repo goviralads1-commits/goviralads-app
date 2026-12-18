@@ -2,10 +2,12 @@
 
 const { randomUUID } = require('crypto');
 const { AiDraft, AI_DRAFT_CHANNELS, AI_DRAFT_STATUS } = require('../../models/AiDraft');
+const { AiManagerUsage } = require('../../models/AiManagerUsage');
 const { AiBudgetLock, BUDGET_LEASE_ID } = require('../../models/AiBudgetLock');
 const { getAiConfig } = require('./aiConfig');
 const aiPricing = require('./aiPricing');
 const aiContextBuilder = require('./aiContextBuilder');
+const { createSpendService } = require('./aiSpendService');
 const { getPromptTemplate } = require('./aiPromptBuilder');
 const { generateDraft, estimatePromptChars } = require('./aiOpenAIClient');
 
@@ -96,6 +98,11 @@ function errorPatch(error, fallbackCode = 'AI_GENERATION_FAILED') {
 function createAiDraftService(overrides = {}) {
   const deps = {
     AiDraft: overrides.AiDraft || AiDraft,
+    // Tests that inject an offline AiDraft model do not have a manager usage
+    // collection; only the production default includes real Manager AI spend.
+    AiManagerUsage: overrides.AiManagerUsage !== undefined
+      ? overrides.AiManagerUsage
+      : (overrides.AiDraft ? null : AiManagerUsage),
     AiBudgetLock: overrides.AiBudgetLock || AiBudgetLock,
     getAiConfig: overrides.getAiConfig || (() => getAiConfig()),
     buildContext: overrides.buildContext || aiContextBuilder.buildContext,
@@ -110,6 +117,12 @@ function createAiDraftService(overrides = {}) {
     logger: overrides.logger || console,
     now: overrides.now || (() => new Date()),
   };
+  deps.spendService = overrides.spendService || createSpendService({
+    AiDraft: deps.AiDraft,
+    AiManagerUsage: deps.AiManagerUsage,
+    AiBudgetLock: deps.AiBudgetLock,
+    now: deps.now,
+  });
 
   function loggerError(...args) {
     try {
@@ -176,38 +189,9 @@ function createAiDraftService(overrides = {}) {
   }
 
   async function spendSummary(nowDate) {
-    const dayStart = startOfUtcDay(nowDate);
-    const monthStart = startOfUtcMonth(nowDate);
-    const rows = await deps.AiDraft.aggregate([
-      {
-        $match: {
-          'aiMeta.generatedAt': { $gte: monthStart },
-          'aiMeta.estimatedCostUsd': { $gt: 0 },
-        },
-      },
-      {
-        $group: {
-          _id: null,
-          monthCostUsd: { $sum: '$aiMeta.estimatedCostUsd' },
-          dayCostUsd: {
-            $sum: {
-              $cond: [
-                { $gte: ['$aiMeta.generatedAt', dayStart] },
-                '$aiMeta.estimatedCostUsd',
-                0,
-              ],
-            },
-          },
-        },
-      },
-    ]);
-    const row = Array.isArray(rows) && rows[0] ? rows[0] : {};
-    return {
-      dayCostUsd: Math.max(0, Number(row.dayCostUsd) || 0),
-      monthCostUsd: Math.max(0, Number(row.monthCostUsd) || 0),
-      dayStart,
-      monthStart,
-    };
+    // Combined client-draft + Manager AI spend, so neither path can bypass the
+    // shared daily/monthly hard caps.
+    return deps.spendService.spendSummary(nowDate);
   }
 
   function buildBudgetLeaseOwnerId() {

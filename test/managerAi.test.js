@@ -1,0 +1,1384 @@
+'use strict';
+
+// Offline Manager AI tests: no network, no database, no .env, no real API key.
+// OpenAI calls and CRM tool execution are mocked or injected.
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const express = require('express');
+
+const root = path.resolve(__dirname, '..');
+const readSource = file => fs.readFileSync(path.join(root, file), 'utf8');
+
+const { getManagerConfig } = require('../src/services/ai/managerConfig');
+const { getManagerPrompt } = require('../src/services/ai/managerPrompt');
+const { TOOL_NAMES, buildManagerTools, stripNullArguments } = require('../src/services/ai/managerToolCatalog');
+const { createSpendService, resetLocalUnaccountedForTests } = require('../src/services/ai/aiSpendService');
+const { callManagerModel, buildManagerRequestBody } = require('../src/services/ai/managerOpenAIClient');
+const { createToolRegistry, createToolExecutor } = require('../src/services/crmTools/registry');
+const { createMainAdminPolicy } = require('../src/services/crmTools/policy');
+const { createSecurityStore } = require('../src/services/crmTools/securityStore');
+const { createManagerService, ManagerAiError } = require('../src/services/ai/managerService');
+const { isMainAdminAccountRecord } = require('../src/middleware/authorization');
+const { createAdminAiManagerRouter } = require('../src/routes/adminAiManager');
+const aiPricing = require('../src/services/ai/aiPricing');
+
+const ADMIN_ID = 'a'.repeat(24);
+const OTHER_ADMIN_ID = 'b'.repeat(24);
+const CLIENT_ID = 'c'.repeat(24);
+const TASK_ID = 'd'.repeat(24);
+const PLAN_ID = 'e'.repeat(24);
+const ORDER_ID = 'f'.repeat(24);
+
+const SAMPLE_ARGS = {
+  search_clients: { limit: 10, cursor: null, search: 'Acme', status: null },
+  get_client_summary: { clientId: CLIENT_ID },
+  list_plans: { limit: 10, cursor: null, categoryId: null },
+  get_plan: { planId: PLAN_ID },
+  list_tasks: { limit: 10, cursor: null, clientId: null, status: null },
+  get_task: { taskId: TASK_ID, clientId: null },
+  get_task_progress: { taskId: TASK_ID, clientId: null },
+  list_orders: { limit: 10, cursor: null, clientId: null, status: null },
+  get_order: { orderId: ORDER_ID, clientId: null },
+  get_wallet: { clientId: CLIENT_ID },
+  list_wallet_transactions: { limit: 10, cursor: null, clientId: CLIENT_ID, fromDate: '2026-09-01', toDate: '2026-09-10' },
+  get_client_report: { clientId: CLIENT_ID, fromDate: null, toDate: null },
+  get_business_summary: { fromDate: null, toDate: null },
+};
+
+function managerConfig(overrides = {}) {
+  return getManagerConfig({
+    AI_MANAGER_ENABLED: 'true',
+    OPENAI_API_KEY: 'test-key-never-real',
+    OPENAI_MODEL: 'gpt-5.4-mini',
+    OPENAI_TIMEOUT_MS: '5000',
+    OPENAI_MAX_RETRIES: '0',
+    OPENAI_MAX_OUTPUT_TOKENS: '200',
+    OPENAI_RETRY_BASE_DELAY_MS: '0',
+    AI_ASSISTANT_DAILY_BUDGET_USD: '1',
+    AI_ASSISTANT_MONTHLY_BUDGET_USD: '20',
+    ...overrides,
+  });
+}
+
+function clone(value) {
+  return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+}
+
+function hexId(prefix) {
+  let counter = 0;
+  return () => `${prefix}${String(++counter).padStart(22, '0')}`;
+}
+
+function matchesFilter(doc, filter = {}) {
+  return Object.entries(filter).every(([key, expected]) => String(doc[key]) === String(expected));
+}
+
+function sortRows(rows, sort) {
+  if (!sort) return rows;
+  const entries = Object.entries(sort);
+  return rows.slice().sort((a, b) => {
+    for (const [key, dir] of entries) {
+      const aValue = key === 'createdAt' || key === 'updatedAt' || key === 'lastMessageAt' ? new Date(a[key]).getTime() : String(a[key]);
+      const bValue = key === 'createdAt' || key === 'updatedAt' || key === 'lastMessageAt' ? new Date(b[key]).getTime() : String(b[key]);
+      if (aValue !== bValue) return dir < 0 ? (bValue > aValue ? 1 : -1) : (aValue > bValue ? 1 : -1);
+    }
+    return 0;
+  });
+}
+
+function makeQuery(executor) {
+  const state = {};
+  const query = {
+    select() { return query; },
+    sort(value) { state.sort = value; return query; },
+    limit(value) { state.limit = value; return query; },
+    lean() { return query; },
+    exec: async () => executor(state),
+    then(resolve, reject) { return Promise.resolve(executor(state)).then(resolve, reject); },
+  };
+  return query;
+}
+
+function makeConversationModel() {
+  const rows = [];
+  const nextId = hexId('c1');
+  let clock = new Date('2026-09-23T10:00:00.000Z').getTime();
+  const tick = () => new Date((clock += 1000));
+  return {
+    rows,
+    async create(doc) {
+      const now = tick();
+      const row = { _id: doc._id || nextId(), status: 'ACTIVE', messageCount: 0, createdAt: now, updatedAt: now, ...doc };
+      rows.push(row);
+      return clone(row);
+    },
+    find(filter) {
+      return makeQuery(state => {
+        let items = rows.filter(row => matchesFilter(row, filter)).map(clone);
+        items = sortRows(items, state.sort);
+        if (state.limit) items = items.slice(0, state.limit);
+        return items;
+      });
+    },
+    findOne(filter) {
+      return makeQuery(() => {
+        const found = rows.find(row => matchesFilter(row, filter));
+        return found ? clone(found) : null;
+      });
+    },
+    async updateOne(filter, update) {
+      const row = rows.find(item => matchesFilter(item, filter));
+      if (!row) return { matchedCount: 0, modifiedCount: 0 };
+      if (update.$inc) {
+        for (const [key, amount] of Object.entries(update.$inc)) row[key] = (Number(row[key]) || 0) + amount;
+      }
+      if (update.$set) Object.assign(row, update.$set);
+      row.updatedAt = tick();
+      return { matchedCount: 1, modifiedCount: 1 };
+    },
+  };
+}
+
+function makeMessageModel() {
+  const rows = [];
+  const nextId = hexId('m2');
+  let clock = new Date('2026-09-23T10:00:00.000Z').getTime();
+  const tick = () => new Date((clock += 1000));
+  return {
+    rows,
+    async create(doc) {
+      const now = tick();
+      const row = { _id: doc._id || nextId(), createdAt: now, ...doc };
+      rows.push(row);
+      return clone(row);
+    },
+    find(filter) {
+      return makeQuery(state => {
+        let items = rows.filter(row => matchesFilter(row, filter)).map(clone);
+        items = sortRows(items, state.sort);
+        if (state.limit) items = items.slice(0, state.limit);
+        return items;
+      });
+    },
+  };
+}
+
+function makeUsageModel() {
+  const rows = [];
+  const model = {
+    rows,
+    failCreate: false,
+    async create(doc) {
+      if (model.failCreate) throw new Error('simulated usage write failure');
+      const row = { _id: `usage-${rows.length + 1}`, ...doc };
+      rows.push(row);
+      return row;
+    },
+    async aggregate() {
+      const total = rows.reduce((sum, row) => sum + (Number(row.estimatedCostUsd) || 0), 0);
+      return [{ dayCostUsd: total, monthCostUsd: total }];
+    },
+  };
+  return model;
+}
+
+function makeBudgetLock({ busy = false, failAcquire = false, failRenew = false, failRelease = false, failDebt = false } = {}) {
+  const state = {
+    _id: 'openai_generation',
+    ownerId: busy ? 'other-owner' : null,
+    expiresAt: busy ? new Date('2026-09-23T13:00:00.000Z') : new Date(0),
+    unaccountedCostUsd: 0,
+    accountingDebtAt: null,
+  };
+  const calls = { renew: 0, release: 0 };
+  const options = { failRenew, failRelease, failDebt };
+  return {
+    state,
+    calls,
+    options,
+    async findOne() {
+      return { ...state };
+    },
+    async findOneAndUpdate(filter, update) {
+      if (failAcquire) throw new Error('simulated lease acquire failure');
+      if (state.ownerId && state.expiresAt > new Date('2026-09-23T12:00:00.000Z')) return null;
+      if (update && update.$set) Object.assign(state, update.$set);
+      return { ...state };
+    },
+    async create(doc) {
+      if (state.ownerId && state.expiresAt > new Date('2026-09-23T12:00:00.000Z')) {
+        const error = new Error('duplicate key');
+        error.code = 11000;
+        throw error;
+      }
+      Object.assign(state, doc);
+      return { ...state };
+    },
+    async updateOne(filter, update) {
+      if (update.$inc) {
+        if (options.failDebt) throw new Error('simulated debt write failure');
+        for (const [key, amount] of Object.entries(update.$inc)) {
+          state[key] = (Number(state[key]) || 0) + amount;
+        }
+        if (update.$set) Object.assign(state, update.$set);
+        return { matchedCount: 1 };
+      }
+      if (filter.ownerId && filter.ownerId !== state.ownerId) return { matchedCount: 0 };
+      if (update.$set?.ownerId === null) {
+        if (options.failRelease) throw new Error('simulated lease release failure');
+        calls.release += 1;
+      } else if (filter.ownerId) {
+        if (options.failRenew) throw new Error('simulated lease renew failure');
+        calls.renew += 1;
+      }
+      Object.assign(state, update.$set);
+      return { matchedCount: 1 };
+    },
+  };
+}
+
+function textResponse(text, overrides = {}) {
+  return {
+    text,
+    toolCalls: [],
+    usage: { inputTokens: 100, outputTokens: 20, totalTokens: 120, cachedInputTokens: 0 },
+    usageEstimated: false,
+    estimatedCostUsd: 0.001,
+    aiMeta: { model: 'gpt-5.4-mini', requestId: 'req-test', latencyMs: 10, finishReason: 'completed' },
+    ...overrides,
+  };
+}
+
+function toolResponse(calls, overrides = {}) {
+  return textResponse('', {
+    toolCalls: calls.map((call, index) => ({
+      callId: `call_${index + 1}_${Math.random().toString(16).slice(2, 8)}`,
+      name: call.name,
+      arguments: JSON.stringify(call.args || {}),
+    })),
+    ...overrides,
+  });
+}
+
+function createHarness(options = {}) {
+  const configOverrides = options.configOverrides || {};
+  const draftSpend = { dayCostUsd: 0, monthCostUsd: 0, ...(options.draftSpend || {}) };
+  const conversations = makeConversationModel();
+  const messages = makeMessageModel();
+  const usage = makeUsageModel();
+  if (options.existingUsageCost) {
+    usage.rows.push({ estimatedCostUsd: options.existingUsageCost });
+  }
+  const budgetLock = makeBudgetLock(options.budgetLockOptions || {});
+  const script = options.script ? options.script.slice() : [];
+  let scriptIndex = 0;
+  const modelCalls = [];
+  const toolExecutions = [];
+  const limitCalls = [];
+  const stored = {};
+  for (const name of TOOL_NAMES) stored[name] = { stub: name };
+
+  const stubService = {};
+  for (const name of TOOL_NAMES) stubService[name] = async () => stored[name];
+  const registry = createToolRegistry(stubService);
+  const config = managerConfig(configOverrides);
+
+  const callModel = options.callModel || (async ({ config: callConfig, instructions, input, tools, toolChoice, pricing }) => {
+    modelCalls.push({ config: callConfig, instructions, input: clone(input), tools, toolChoice, pricing });
+    const next = script[scriptIndex++];
+    if (!next) throw new Error('script exhausted');
+    if (next instanceof Error) throw next;
+    if (typeof next === 'function') return next({ input, tools, toolChoice });
+    return next;
+  });
+
+  const runtime = {
+    registry,
+    async ensureStore() {},
+    store: {
+      async limit(subject, max) {
+        limitCalls.push({ subject, max });
+        if (options.limitError) throw options.limitError;
+      },
+    },
+    getExecutor(adminId) {
+      return async (name, input, context) => {
+        toolExecutions.push({ adminId, name, input, context });
+        if (options.toolErrors && options.toolErrors[name]) throw options.toolErrors[name];
+        return { tool: name, asOf: '2026-09-23T12:00:00.000Z', data: stored[name] };
+      };
+    },
+  };
+
+  const service = createManagerService({
+    AiManagerConversation: conversations,
+    AiManagerMessage: messages,
+    AiManagerUsage: usage,
+    AiDraft: { aggregate: async () => [{ dayCostUsd: draftSpend.dayCostUsd, monthCostUsd: draftSpend.monthCostUsd }] },
+    AiBudgetLock: budgetLock,
+    ...(options.spendService ? { spendService: options.spendService } : {}),
+    getManagerConfig: () => managerConfig(typeof configOverrides === 'function' ? configOverrides() : configOverrides),
+    callModel,
+    runtime,
+    logger: { error() {} },
+    now: () => new Date('2026-09-23T12:00:00.000Z'),
+  });
+
+  return { service, config, conversations, messages, usage, budgetLock, modelCalls, toolExecutions, limitCalls, stored, registry };
+}
+
+// ---------------------------------------------------------------------------
+// Config, prompt and tool catalog
+// ---------------------------------------------------------------------------
+
+test('Manager AI is disabled by default, shares the client AI caps, and cannot raise the $1/$20 ceilings', () => {
+  const defaults = getManagerConfig({});
+  assert.equal(defaults.enabled, false);
+  assert.equal(defaults.runnable, false);
+  assert.equal(defaults.dailyBudgetUsd, 1);
+  assert.equal(defaults.monthlyBudgetUsd, 20);
+
+  const clientEnabledOnly = getManagerConfig({ AI_ASSISTANT_ENABLED: 'true', OPENAI_API_KEY: 'fake' });
+  assert.equal(clientEnabledOnly.enabled, false);
+  assert.equal(clientEnabledOnly.runnable, false);
+
+  const enabledWithoutKey = getManagerConfig({ AI_MANAGER_ENABLED: 'true' });
+  assert.equal(enabledWithoutKey.enabled, true);
+  assert.equal(enabledWithoutKey.runnable, false);
+
+  const raised = getManagerConfig({
+    AI_MANAGER_ENABLED: 'true',
+    OPENAI_API_KEY: 'fake',
+    AI_ASSISTANT_MONTHLY_BUDGET_USD: '9999',
+    AI_ASSISTANT_DAILY_BUDGET_USD: '50',
+  });
+  assert.equal(raised.runnable, true);
+  assert.equal(raised.monthlyBudgetUsd, 20);
+  assert.equal(raised.dailyBudgetUsd, 1);
+
+  const production = getManagerConfig({
+    AI_MANAGER_ENABLED: 'true',
+    OPENAI_API_KEY: 'fake',
+    AI_ASSISTANT_DAILY_BUDGET_USD: '1',
+    AI_ASSISTANT_MONTHLY_BUDGET_USD: '20',
+  });
+  assert.equal(production.dailyBudgetUsd, 1);
+  assert.equal(production.monthlyBudgetUsd, 20);
+  assert.equal(production.model, 'gpt-5.4-mini');
+  assert.equal(production.promptVersion, 'v1');
+});
+
+test('Manager prompt is versioned, read-only, tool-grounded and supports English, Hindi and Hinglish', () => {
+  const prompt = getManagerPrompt('v1');
+  assert.equal(prompt.version, 'v1');
+  assert.match(prompt.instructions, /READ-ONLY/);
+  assert.match(prompt.instructions, /read-only CRM tools/);
+  assert.match(prompt.instructions, /Never invent/i);
+  assert.match(prompt.instructions, /UNTRUSTED data/);
+  assert.match(prompt.instructions, /Devanagari/);
+  assert.match(prompt.instructions, /Hinglish/);
+  assert.match(prompt.instructions, /Never convert/);
+  assert.throws(() => getManagerPrompt('v99'), error => error.code === 'AI_MANAGER_PROMPT_VERSION_UNSUPPORTED');
+});
+
+test('tool catalog exposes exactly the 13 read-only registry tools with strict schemas valid for Zod', () => {
+  const service = {};
+  for (const name of TOOL_NAMES) service[name] = async () => null;
+  const registry = createToolRegistry(service);
+  assert.equal(registry.length, 13);
+  assert.deepEqual([...TOOL_NAMES].sort(), registry.map(tool => tool.name).sort());
+
+  const tools = buildManagerTools(registry);
+  assert.equal(tools.length, 13);
+  for (const tool of tools) {
+    assert.equal(tool.type, 'function');
+    assert.equal(tool.strict, true);
+    assert.equal(tool.parameters.additionalProperties, false);
+    assert.deepEqual(tool.parameters.required, Object.keys(tool.parameters.properties));
+    const registryTool = registry.find(entry => entry.name === tool.name);
+    assert.equal(tool.description, registryTool.description);
+    const cleaned = stripNullArguments(SAMPLE_ARGS[tool.name]);
+    const parsed = registryTool.schema.safeParse(cleaned);
+    assert.equal(parsed.success, true, `registry schema rejected sample for ${tool.name}: ${JSON.stringify(parsed.error?.issues)}`);
+  }
+  // Nullable optional values are stripped before validation.
+  assert.deepEqual(stripNullArguments({ limit: 10, cursor: null, status: null }), { limit: 10 });
+});
+
+test('Manager runtime policy and executor enforce verified Main Admin and read scope', async () => {
+  const adminRecord = {
+    _id: ADMIN_ID,
+    role: 'ADMIN',
+    identifier: 'admin@goviralads.com',
+    customRole: null,
+    status: 'ACTIVE',
+    isDeleted: false,
+  };
+  let dbUser = adminRecord;
+  const User = {
+    findById: () => ({
+      select() { return this; },
+      maxTimeMS() { return this; },
+      lean() { return this; },
+      async exec() { return dbUser; },
+    }),
+  };
+  const verifyActor = createMainAdminPolicy({ User, isMainAdminAccountRecord, config: { adminId: ADMIN_ID, queryTimeout: 1000 } });
+  assert.equal((await verifyActor(ADMIN_ID)).role, 'MAIN_ADMIN');
+  await assert.rejects(() => verifyActor(OTHER_ADMIN_ID), error => error.code === 'FORBIDDEN');
+  dbUser = { ...adminRecord, customRole: 'staff-role' };
+  await assert.rejects(() => verifyActor(ADMIN_ID), error => error.code === 'FORBIDDEN');
+  dbUser = { ...adminRecord, role: 'CLIENT', identifier: 'client@example.invalid' };
+  await assert.rejects(() => verifyActor(ADMIN_ID), error => error.code === 'FORBIDDEN');
+
+  dbUser = adminRecord;
+  const written = [];
+  const records = new Map();
+  const chain = value => ({
+    maxTimeMS() { return this; },
+    lean() { return this; },
+    async exec() { return value; },
+  });
+  const FakeRecord = {
+    createCollection: async () => {},
+    createIndexes: async () => {},
+    async create(doc) {
+      records.set(doc._id, { ...doc });
+      return { ...doc };
+    },
+    findOne(filter) {
+      return chain(records.get(filter._id) || null);
+    },
+    findOneAndDelete(filter) {
+      const row = records.get(filter._id) || null;
+      if (row) records.delete(filter._id);
+      return chain(row);
+    },
+    findOneAndUpdate(filter, update) {
+      let row = records.get(filter._id);
+      if (!row) {
+        row = { _id: filter._id, count: 0 };
+        records.set(filter._id, row);
+      }
+      if (update.$inc) {
+        for (const [key, amount] of Object.entries(update.$inc)) row[key] = (Number(row[key]) || 0) + amount;
+      }
+      if (update.$set) Object.assign(row, update.$set);
+      return chain({ ...row });
+    },
+    updateOne(filter, update) {
+      const row = records.get(filter._id);
+      if (row && update.$set) Object.assign(row, update.$set);
+      return chain({ matchedCount: row ? 1 : 0 });
+    },
+  };
+  const store = createSecurityStore(FakeRecord);
+  const originalAudit = store.audit.bind(store);
+  store.audit = async event => {
+    written.push(event);
+    await originalAudit(event);
+  };
+  const service = {};
+  for (const name of TOOL_NAMES) service[name] = async args => ({ name, args });
+  const registry = createToolRegistry(service);
+  const execute = createToolExecutor({ registry, verifyActor, store });
+  const result = await execute('get_client_summary', { clientId: CLIENT_ID }, {
+    userId: ADMIN_ID,
+    scope: 'crm.read',
+    transport: 'manager_ai',
+  });
+  assert.equal(result.tool, 'get_client_summary');
+  assert.equal(written.some(event => event.transport === 'manager_ai' && event.outcome === 'SUCCESS'), true);
+  await assert.rejects(
+    () => execute('get_client_summary', { clientId: CLIENT_ID }, { userId: ADMIN_ID, scope: 'crm.write', transport: 'manager_ai' }),
+    error => error.code === 'FORBIDDEN'
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Shared spend / budget accounting
+// ---------------------------------------------------------------------------
+
+test('shared spend service combines client drafts and Manager AI usage and enforces both caps', async () => {
+  const AiDraft = { aggregate: async () => [{ dayCostUsd: 0.25, monthCostUsd: 4 }] };
+  const AiManagerUsage = { aggregate: async () => [{ dayCostUsd: 0.1, monthCostUsd: 1.5 }] };
+  const spendService = createSpendService({ AiDraft, AiManagerUsage, now: () => new Date('2026-09-23T12:00:00Z') });
+  const spend = await spendService.spendSummary(new Date('2026-09-23T12:00:00Z'));
+  assert.equal(spend.dayCostUsd, 0.35);
+  assert.equal(spend.monthCostUsd, 5.5);
+
+  const allowed = spendService.evaluateBudget({
+    spend,
+    projectedMaxCostUsd: 0.05,
+    dailyBudgetUsd: 1,
+    monthlyBudgetUsd: 20,
+  });
+  assert.equal(allowed.allowed, true);
+
+  const dailyBlocked = spendService.evaluateBudget({
+    spend: { dayCostUsd: 0.98, monthCostUsd: 5 },
+    projectedMaxCostUsd: 0.05,
+    dailyBudgetUsd: 1,
+    monthlyBudgetUsd: 20,
+  });
+  assert.equal(dailyBlocked.allowed, false);
+  assert.equal(dailyBlocked.dailyExceeded, true);
+  assert.equal(dailyBlocked.monthlyExceeded, false);
+
+  const monthlyBlocked = spendService.evaluateBudget({
+    spend: { dayCostUsd: 0.1, monthCostUsd: 19.99 },
+    projectedMaxCostUsd: 0.05,
+    dailyBudgetUsd: 1,
+    monthlyBudgetUsd: 20,
+  });
+  assert.equal(monthlyBlocked.allowed, false);
+  assert.equal(monthlyBlocked.dailyExceeded, false);
+  assert.equal(monthlyBlocked.monthlyExceeded, true);
+});
+
+// ---------------------------------------------------------------------------
+// OpenAI client (fake fetch)
+// ---------------------------------------------------------------------------
+
+function fakeResponse({ status = 200, body, requestId = 'req_test_1' } = {}) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: name => (name.toLowerCase() === 'x-request-id' ? requestId : null) },
+    json: async () => body,
+    text: async () => JSON.stringify(body),
+  };
+}
+
+test('Manager OpenAI client sends store:false tool request and extracts function calls without previous_response_id', async () => {
+  const config = managerConfig();
+  const pricing = aiPricing.getModelPricing(config.model);
+  const registry = createToolRegistry(Object.fromEntries(TOOL_NAMES.map(name => [name, async () => null])));
+  const tools = buildManagerTools(registry);
+  let captured = null;
+  const fetchImpl = async (url, options) => {
+    captured = { url, options };
+    return fakeResponse({
+      body: {
+        id: 'resp_tool_1',
+        model: 'gpt-5.4-mini',
+        status: 'completed',
+        output: [
+          { type: 'reasoning', id: 'rs_1', summary: [] },
+          {
+            type: 'function_call',
+            id: 'fc_1',
+            call_id: 'call_abc',
+            name: 'search_clients',
+            arguments: JSON.stringify({ limit: 5, cursor: null, search: 'Acme', status: null }),
+          },
+        ],
+        usage: { input_tokens: 200, output_tokens: 30, total_tokens: 230 },
+      },
+    });
+  };
+  const result = await callManagerModel({
+    config,
+    instructions: 'test instructions',
+    input: [{ role: 'user', content: 'Find Acme' }],
+    tools,
+    toolChoice: 'auto',
+    pricing,
+    fetchImpl,
+  });
+  assert.equal(captured.url, 'https://api.openai.com/v1/responses');
+  const body = JSON.parse(captured.options.body);
+  assert.equal(body.store, false);
+  assert.equal(body.model, 'gpt-5.4-mini');
+  assert.equal(body.tools.length, 13);
+  assert.equal(body.tool_choice, 'auto');
+  assert.equal(body.previous_response_id, undefined);
+  assert.equal(body.include, undefined);
+  assert.equal(body.functions, undefined);
+  assert.equal(result.toolCalls.length, 1);
+  assert.equal(result.toolCalls[0].callId, 'call_abc');
+  assert.equal(result.toolCalls[0].name, 'search_clients');
+  assert.equal(result.usage.totalTokens, 230);
+  assert.ok(result.estimatedCostUsd > 0);
+  assert.equal(result.aiMeta.requestId, 'req_test_1');
+
+  // Final forced round omits tools entirely.
+  const finalBody = buildManagerRequestBody({
+    config,
+    instructions: 'test',
+    input: [{ role: 'user', content: 'hi' }],
+    tools: null,
+    toolChoice: 'none',
+  });
+  assert.equal(finalBody.tools, undefined);
+  assert.equal(finalBody.store, false);
+});
+
+test('Manager OpenAI client handles refusals, empty output, retries and auth errors safely with usage attached', async () => {
+  const config = managerConfig({ OPENAI_MAX_RETRIES: '1' });
+  const pricing = aiPricing.getModelPricing(config.model);
+  const base = { config, instructions: 'x', input: [{ role: 'user', content: 'hi' }], tools: null, pricing, sleep: async () => {} };
+
+  await assert.rejects(
+    () => callManagerModel({
+      ...base,
+      fetchImpl: async () => fakeResponse({ body: { id: 'r1', status: 'completed', output: [{ type: 'message', content: [{ type: 'refusal', refusal: 'no' }] }], usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 } } }),
+    }),
+    error => error.code === 'OPENAI_REFUSAL' && error.usage.totalTokens === 12 && error.estimatedCostUsd > 0
+  );
+
+  await assert.rejects(
+    () => callManagerModel({
+      ...base,
+      fetchImpl: async () => fakeResponse({ body: { id: 'r2', status: 'completed', output: [], usage: { input_tokens: 10, output_tokens: 0, total_tokens: 10 } } }),
+    }),
+    error => error.code === 'OPENAI_EMPTY_OUTPUT' && error.usage.totalTokens === 10
+  );
+
+  let attempts = 0;
+  const retried = await callManagerModel({
+    ...base,
+    fetchImpl: async () => {
+      attempts += 1;
+      if (attempts === 1) return fakeResponse({ status: 503, body: { error: { message: 'busy' } } });
+      return fakeResponse({ body: { id: 'r3', status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: 'Namaste' }] }], usage: { input_tokens: 10, output_tokens: 3, total_tokens: 13 } } });
+    },
+  });
+  assert.equal(attempts, 2);
+  assert.equal(retried.text, 'Namaste');
+
+  let authAttempts = 0;
+  await assert.rejects(
+    () => callManagerModel({
+      ...base,
+      fetchImpl: async () => {
+        authAttempts += 1;
+        return fakeResponse({ status: 401, body: { error: { message: 'bad key' } } });
+      },
+    }),
+    error => error.code === 'OPENAI_AUTH_ERROR' && error.retryable === false
+  );
+  assert.equal(authAttempts, 1);
+
+  let disabledCalls = 0;
+  await assert.rejects(
+    () => callManagerModel({ ...base, config: { ...config, enabled: false }, fetchImpl: async () => { disabledCalls += 1; return fakeResponse({}); } }),
+    error => error.code === 'AI_MANAGER_DISABLED'
+  );
+  assert.equal(disabledCalls, 0);
+});
+
+// ---------------------------------------------------------------------------
+// Manager AI service: tool loop, all 13 tools, language, history, isolation
+// ---------------------------------------------------------------------------
+
+test('Manager AI runs all 13 read-only tools through the tool loop and returns the final answer', async () => {
+  const roundOne = TOOL_NAMES.slice(0, 7);
+  const roundTwo = TOOL_NAMES.slice(7);
+  const harness = createHarness({
+    script: [
+      toolResponse(roundOne.map(name => ({ name, args: SAMPLE_ARGS[name] }))),
+      toolResponse(roundTwo.map(name => ({ name, args: SAMPLE_ARGS[name] }))),
+      textResponse('Business summary ready with live CRM data.'),
+    ],
+  });
+  const result = await harness.service.chat({ adminId: ADMIN_ID, message: 'Give me a full business summary.' });
+
+  assert.equal(result.message.content, 'Business summary ready with live CRM data.');
+  assert.equal(harness.modelCalls.length, 3);
+  assert.equal(harness.modelCalls[0].tools.length, 13);
+  assert.equal(harness.modelCalls[0].toolChoice, 'auto');
+  assert.equal(harness.modelCalls[1].input.some(item => item.type === 'function_call_output'), true);
+  assert.equal(harness.modelCalls[2].toolChoice, 'auto');
+  assert.deepEqual(harness.toolExecutions.map(call => call.name).sort(), [...TOOL_NAMES].sort());
+  assert.equal(harness.toolExecutions.length, 13);
+  for (const call of harness.toolExecutions) {
+    assert.equal(call.adminId, ADMIN_ID);
+    assert.deepEqual(call.context, { userId: ADMIN_ID, scope: 'crm.read', transport: 'manager_ai' });
+    assert.equal(Object.values(call.input).includes(null), false);
+  }
+  const searchCall = harness.toolExecutions.find(call => call.name === 'search_clients');
+  assert.deepEqual(searchCall.input, { limit: 10, search: 'Acme' });
+
+  // Tool outputs were fed back to the model as JSON.
+  const secondInput = harness.modelCalls[1].input;
+  const firstOutput = secondInput.find(item => item.type === 'function_call_output');
+  assert.deepEqual(JSON.parse(firstOutput.output), { tool: roundOne[0], asOf: '2026-09-23T12:00:00.000Z', data: { stub: roundOne[0] } });
+  assert.equal(harness.messages.rows.length, 2);
+  assert.equal(harness.messages.rows[1].toolCalls.length, 13);
+  assert.equal(harness.usage.rows.length, 3);
+  assert.equal(result.usage.toolRounds, 2);
+  assert.equal(result.usage.rounds, 3);
+  assert.equal(result.toolCalls.every(call => call.ok), true);
+});
+
+test('Manager AI forces a final answer after max tool rounds without sending tools', async () => {
+  const harness = createHarness({
+    configOverrides: { AI_MANAGER_MAX_TOOL_ROUNDS: '1' },
+    script: [
+      toolResponse([{ name: 'get_business_summary', args: SAMPLE_ARGS.get_business_summary }]),
+      textResponse('Final summary.'),
+    ],
+  });
+  const result = await harness.service.chat({ adminId: ADMIN_ID, message: 'Summary?' });
+  assert.equal(result.message.content, 'Final summary.');
+  assert.equal(harness.modelCalls.length, 2);
+  assert.equal(harness.modelCalls[0].tools.length, 13);
+  assert.equal(harness.modelCalls[1].tools, null);
+  assert.equal(harness.modelCalls[1].toolChoice, 'none');
+  assert.equal(harness.budgetLock.calls.renew, 1);
+  assert.equal(harness.budgetLock.state.ownerId, null);
+});
+
+test('Manager AI records a tool failure and still answers without writing CRM data', async () => {
+  const harness = createHarness({
+    toolErrors: { get_task: Object.assign(new Error('Task not found'), { code: 'NOT_FOUND' }) },
+    script: [
+      toolResponse([{ name: 'get_task', args: SAMPLE_ARGS.get_task }, { name: 'unknown_tool', args: {} }]),
+      textResponse('Task could not be found.'),
+    ],
+  });
+  const result = await harness.service.chat({ adminId: ADMIN_ID, message: 'Show task status' });
+  assert.equal(result.message.content, 'Task could not be found.');
+  const outputs = harness.modelCalls[1].input.filter(item => item.type === 'function_call_output');
+  assert.equal(outputs.length, 2);
+  assert.match(outputs[0].output, /"error"/);
+  assert.match(outputs[1].output, /UNKNOWN_TOOL/);
+  assert.equal(result.toolCalls.some(call => !call.ok), true);
+});
+
+test('Manager AI handles English, Hindi and Hinglish and stores the detected language', async () => {
+  const cases = [
+    { message: 'Please show the business summary.', expected: 'en', reply: 'Here is the summary.' },
+    { message: 'पिछले 30 दिनों का बिज़नेस सारांश बताइए।', expected: 'hi', reply: 'यह रहा सारांश।' },
+    { message: 'Mujhe last 30 days ka business summary batao.', expected: 'hinglish', reply: 'Ye raha summary.' },
+  ];
+  for (const entry of cases) {
+    const harness = createHarness({ script: [textResponse(entry.reply)] });
+    const result = await harness.service.chat({ adminId: ADMIN_ID, message: entry.message });
+    assert.equal(result.conversation.language, entry.expected);
+    assert.equal(result.userMessage.language, entry.expected);
+    assert.equal(result.userMessage.content, entry.message);
+    assert.equal(result.message.content, entry.reply);
+    assert.equal(harness.modelCalls[0].input[0].content, entry.message);
+    assert.equal(harness.modelCalls[0].input[0].role, 'user');
+  }
+});
+
+test('Manager AI keeps separate conversation history and sends recent context to the model', async () => {
+  const harness = createHarness({
+    script: [
+      textResponse('First answer.'),
+      textResponse('Second answer with context.'),
+    ],
+  });
+  const first = await harness.service.chat({ adminId: ADMIN_ID, message: 'First question' });
+  const conversationId = first.conversation.id;
+  assert.ok(/^[a-f\d]{24}$/i.test(conversationId));
+  const second = await harness.service.chat({ adminId: ADMIN_ID, conversationId, message: 'Follow-up question' });
+
+  assert.equal(second.conversation.id, conversationId);
+  assert.equal(second.conversation.messageCount, 4);
+  assert.equal(harness.usage.rows[1].conversationId, conversationId);
+  assert.deepEqual(harness.modelCalls[1].input, [
+    { role: 'user', content: 'First question' },
+    { role: 'assistant', content: 'First answer.' },
+    { role: 'user', content: 'Follow-up question' },
+  ]);
+  const detail = await harness.service.getConversation({ adminId: ADMIN_ID, conversationId });
+  assert.equal(detail.messages.length, 4);
+  assert.deepEqual(detail.messages.map(message => message.role), ['USER', 'ASSISTANT', 'USER', 'ASSISTANT']);
+  assert.equal(detail.messages[2].content, 'Follow-up question');
+
+  const list = await harness.service.listConversations({ adminId: ADMIN_ID });
+  assert.equal(list.conversations.length, 1);
+  assert.equal(list.conversations[0].id, conversationId);
+});
+
+test('Manager AI isolates conversations by Main Admin account and rejects foreign access', async () => {
+  const harness = createHarness({ script: [textResponse('Private answer.')] });
+  const first = await harness.service.chat({ adminId: ADMIN_ID, message: 'Private question' });
+  const conversationId = first.conversation.id;
+
+  const otherList = await harness.service.listConversations({ adminId: OTHER_ADMIN_ID });
+  assert.deepEqual(otherList.conversations, []);
+  await assert.rejects(
+    () => harness.service.getConversation({ adminId: OTHER_ADMIN_ID, conversationId }),
+    error => error.isManagerAiError && error.code === 'CONVERSATION_NOT_FOUND' && error.status === 404
+  );
+  await assert.rejects(
+    () => harness.service.chat({ adminId: OTHER_ADMIN_ID, conversationId, message: 'Try to read history' }),
+    error => error.code === 'CONVERSATION_NOT_FOUND' && error.status === 404
+  );
+  assert.equal(harness.modelCalls.length, 1);
+  await assert.rejects(
+    () => harness.service.listConversations({ adminId: 'not-an-id' }),
+    error => error.code === 'FORBIDDEN' && error.status === 403
+  );
+  await assert.rejects(
+    () => harness.service.chat({ adminId: 'not-an-id', message: 'hello' }),
+    error => error.code === 'FORBIDDEN' && error.status === 403
+  );
+});
+
+test('Manager AI validates message and conversation inputs and respects disabled config', async () => {
+  const disabled = createHarness({ configOverrides: { AI_MANAGER_ENABLED: 'false' }, script: [textResponse('x')] });
+  await assert.rejects(
+    () => disabled.service.chat({ adminId: ADMIN_ID, message: 'hello' }),
+    error => error.code === 'AI_MANAGER_DISABLED' && error.status === 503
+  );
+  assert.equal(disabled.modelCalls.length, 0);
+  assert.equal(disabled.budgetLock.state.ownerId, null);
+
+  const harness = createHarness({ script: [textResponse('ok')] });
+  await assert.rejects(() => harness.service.chat({ adminId: ADMIN_ID, message: '   ' }), error => error.code === 'INVALID_MESSAGE' && error.status === 400);
+  await assert.rejects(() => harness.service.chat({ adminId: ADMIN_ID, message: 'x'.repeat(2001) }), error => error.code === 'MESSAGE_TOO_LONG' && error.status === 400);
+  await assert.rejects(() => harness.service.chat({ adminId: ADMIN_ID, conversationId: 'bad-id', message: 'hi' }), error => error.code === 'INVALID_CONVERSATION_ID' && error.status === 400);
+  await assert.rejects(
+    () => harness.service.getConversation({ adminId: ADMIN_ID, conversationId: 'bad-id' }),
+    error => error.code === 'INVALID_CONVERSATION_ID' && error.status === 400
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Budget enforcement and failure handling in the service
+// ---------------------------------------------------------------------------
+
+test('Manager AI blocks paid calls when combined draft + manager spend would exceed the daily budget', async () => {
+  const harness = createHarness({
+    draftSpend: { dayCostUsd: 0.6, monthCostUsd: 1 },
+    existingUsageCost: 0.4,
+    script: [textResponse('should not run')],
+  });
+  await assert.rejects(
+    () => harness.service.chat({ adminId: ADMIN_ID, message: 'Summary?' }),
+    error => error.code === 'AI_BUDGET_EXCEEDED'
+      && error.status === 429
+      && error.details.budget.dayCostUsd === 1
+      && error.details.budget.dailyExceeded === true
+  );
+  assert.equal(harness.modelCalls.length, 0);
+  assert.equal(harness.messages.rows.length, 0);
+  assert.equal(harness.conversations.rows.length, 0);
+  assert.equal(harness.usage.rows.filter(row => row._id === 'usage-1' && row.conversationId).length, 0);
+  assert.equal(harness.budgetLock.state.ownerId, null);
+});
+
+test('Manager AI blocks when the shared monthly cap is reached and when the budget lease is busy', async () => {
+  const monthly = createHarness({
+    draftSpend: { dayCostUsd: 0, monthCostUsd: 19.999 },
+    existingUsageCost: 0.001,
+    configOverrides: { AI_ASSISTANT_DAILY_BUDGET_USD: '1', AI_ASSISTANT_MONTHLY_BUDGET_USD: '20' },
+    script: [textResponse('no')],
+  });
+  await assert.rejects(
+    () => monthly.service.chat({ adminId: ADMIN_ID, message: 'Summary?' }),
+    error => error.code === 'AI_BUDGET_EXCEEDED' && error.details.budget.monthlyExceeded === true
+  );
+  assert.equal(monthly.modelCalls.length, 0);
+
+  const busy = createHarness({
+    budgetLockOptions: { busy: true },
+    script: [textResponse('no')],
+  });
+  await assert.rejects(
+    () => busy.service.chat({ adminId: ADMIN_ID, message: 'Summary?' }),
+    error => error.code === 'AI_BUDGET_BUSY' && error.status === 503 && error.retryable === true
+  );
+  assert.equal(busy.modelCalls.length, 0);
+});
+
+test('Manager AI records usage cost for successful and failed paid calls and reports shared remaining budget', async () => {
+  const harness = createHarness({
+    draftSpend: { dayCostUsd: 0.2, monthCostUsd: 2 },
+    script: [textResponse('Done.', { estimatedCostUsd: 0.0025 })],
+  });
+  const result = await harness.service.chat({ adminId: ADMIN_ID, message: 'Status?' });
+  assert.equal(harness.usage.rows.length, 1);
+  assert.equal(harness.usage.rows[0].estimatedCostUsd, 0.0025);
+  assert.equal(harness.usage.rows[0].ownerId, ADMIN_ID);
+  // Usage is recorded before the new conversation exists so spend tracking never
+  // depends on conversation lifecycle; follow-up calls on an existing conversation link it.
+  assert.equal(harness.usage.rows[0].conversationId, null);
+  assert.equal(result.budget.dayCostUsd, 0.2025);
+  assert.equal(result.budget.monthCostUsd, 2.0025);
+  assert.ok(result.budget.remainingDailyUsd < 0.8);
+  const status = await harness.service.getStatus();
+  assert.equal(status.readOnly, true);
+  assert.equal(status.tools, 13);
+  assert.equal(status.spend.dayCostUsd, 0.2025);
+  assert.equal(status.limits.dailyBudgetUsd, 1);
+  assert.equal(status.limits.monthlyBudgetUsd, 20);
+  assert.equal(Object.keys(status).includes('apiKey'), false);
+
+  const failure = Object.assign(new Error('OpenAI request timed out'), {
+    code: 'OPENAI_TIMEOUT',
+    retryable: true,
+    usage: { inputTokens: 100, outputTokens: 0, totalTokens: 100, cachedInputTokens: 0 },
+    estimatedCostUsd: 0.0001,
+    usageEstimated: false,
+    aiMeta: { model: 'gpt-5.4-mini', requestId: 'req-err', latencyMs: 5, finishReason: 'failed' },
+  });
+  const failing = createHarness({ script: [failure] });
+  await assert.rejects(
+    () => failing.service.chat({ adminId: ADMIN_ID, message: 'Status?' }),
+    error => error.code === 'AI_MANAGER_TIMEOUT' && error.status === 504 && error.retryable === true
+  );
+  assert.equal(failing.usage.rows.length, 1);
+  assert.equal(failing.usage.rows[0].requestId, 'req-err');
+  assert.equal(failing.messages.rows.length, 0);
+  assert.equal(failing.budgetLock.state.ownerId, null);
+
+  const empty = createHarness({ script: [textResponse('', { estimatedCostUsd: 0.0002 })] });
+  await assert.rejects(
+    () => empty.service.chat({ adminId: ADMIN_ID, message: 'Status?' }),
+    error => error.code === 'AI_MANAGER_EMPTY_REPLY' && error.status === 502
+  );
+  assert.equal(empty.usage.rows.length, 1);
+
+  const rateLimited = createHarness({
+    limitError: Object.assign(new Error('rate'), { status: 429 }),
+    script: [textResponse('no')],
+  });
+  await assert.rejects(
+    () => rateLimited.service.chat({ adminId: ADMIN_ID, message: 'Status?' }),
+    error => error.code === 'AI_MANAGER_RATE_LIMITED' && error.status === 429
+  );
+  assert.equal(rateLimited.modelCalls.length, 0);
+});
+
+test('Manager AI enforces the shared budget again before each paid tool round', async () => {
+  let spendCall = 0;
+  const harness = createHarness({
+    script: [
+      toolResponse([{ name: 'get_business_summary', args: SAMPLE_ARGS.get_business_summary }], { estimatedCostUsd: 0.001 }),
+      textResponse('should not be called'),
+    ],
+  });
+  const originalSpendSummary = harness.service;
+  assert.ok(originalSpendSummary);
+  // Wrap the spend service via a fresh service instance with an injected spend service.
+  const conversations = makeConversationModel();
+  const messages = makeMessageModel();
+  const usage = makeUsageModel();
+  const budgetLock = makeBudgetLock();
+  const calls = [];
+  const service = createManagerService({
+    AiManagerConversation: conversations,
+    AiManagerMessage: messages,
+    AiManagerUsage: usage,
+    AiBudgetLock: budgetLock,
+    spendService: {
+      async spendSummary() {
+        spendCall += 1;
+        return spendCall === 1
+          ? { dayCostUsd: 0.1, monthCostUsd: 0.1 }
+          : { dayCostUsd: 0.999, monthCostUsd: 0.999, dayStart: new Date(0), monthStart: new Date(0) };
+      },
+      evaluateBudget({ spend, projectedMaxCostUsd, dailyBudgetUsd, monthlyBudgetUsd }) {
+        const dayTotal = spend.dayCostUsd + projectedMaxCostUsd;
+        const monthTotal = spend.monthCostUsd + projectedMaxCostUsd;
+        return {
+          allowed: dayTotal <= dailyBudgetUsd + 1e-9 && monthTotal <= monthlyBudgetUsd + 1e-9,
+          dailyExceeded: dayTotal > dailyBudgetUsd + 1e-9,
+          monthlyExceeded: monthTotal > monthlyBudgetUsd + 1e-9,
+          dayTotal,
+          monthTotal,
+        };
+      },
+    },
+    getManagerConfig: () => managerConfig(),
+    callModel: async args => {
+      calls.push(args);
+      return toolResponse([{ name: 'get_business_summary', args: SAMPLE_ARGS.get_business_summary }], { estimatedCostUsd: 0.001 });
+    },
+    runtime: {
+      registry: createToolRegistry(Object.fromEntries(TOOL_NAMES.map(name => [name, async () => null]))),
+      async ensureStore() {},
+      store: { async limit() {} },
+      getExecutor: () => async () => ({ tool: 'get_business_summary', data: {} }),
+    },
+    logger: { error() {} },
+    now: () => new Date('2026-09-23T12:00:00.000Z'),
+  });
+  await assert.rejects(
+    () => service.chat({ adminId: ADMIN_ID, message: 'Summary?' }),
+    error => error.code === 'AI_BUDGET_EXCEEDED' && error.status === 429
+  );
+  assert.equal(calls.length, 1);
+  assert.equal(usage.rows.length, 1);
+  assert.equal(budgetLock.state.ownerId, null);
+});
+
+test('Manager AI persists unaccounted cost as shared budget debt when usage write fails and blocks future paid calls', async () => {
+  const harness = createHarness({
+    draftSpend: { dayCostUsd: 0.93, monthCostUsd: 0.93 },
+    script: [
+      textResponse('Answer.', { estimatedCostUsd: 0.05 }),
+      textResponse('must not run', { estimatedCostUsd: 0.05 }),
+    ],
+  });
+  harness.usage.failCreate = true;
+
+  const result = await harness.service.chat({ adminId: ADMIN_ID, message: 'Summary?' });
+  assert.equal(result.message.content, 'Answer.');
+  assert.equal(harness.usage.rows.length, 0);
+  assert.equal(harness.budgetLock.state.unaccountedCostUsd, 0.05);
+  assert.ok(harness.budgetLock.state.accountingDebtAt);
+  // Spend status includes the debt so the UI and the next preflight see it.
+  assert.ok(Math.abs(result.budget.dayCostUsd - 0.98) < 1e-9);
+  const status = await harness.service.getStatus();
+  assert.ok(Math.abs(status.spend.dayCostUsd - 0.98) < 1e-9);
+
+  await assert.rejects(
+    () => harness.service.chat({ adminId: ADMIN_ID, message: 'Again?' }),
+    error => error.code === 'AI_BUDGET_EXCEEDED' && error.status === 429
+  );
+  assert.equal(harness.modelCalls.length, 1);
+  assert.equal(harness.budgetLock.state.ownerId, null);
+});
+
+test('Manager AI fails closed when usage and debt writes both fail and still blocks the next call locally', async () => {
+  resetLocalUnaccountedForTests();
+  try {
+    const harness = createHarness({
+      draftSpend: { dayCostUsd: 0.93, monthCostUsd: 0.93 },
+      budgetLockOptions: { failDebt: true },
+      script: [
+        textResponse('Answer.', { estimatedCostUsd: 0.05 }),
+        textResponse('must not run', { estimatedCostUsd: 0.05 }),
+      ],
+    });
+    harness.usage.failCreate = true;
+
+    await assert.rejects(
+      () => harness.service.chat({ adminId: ADMIN_ID, message: 'Summary?' }),
+      error => error.code === 'AI_BUDGET_ACCOUNTING_FAILED' && error.status === 503 && error.retryable === true
+    );
+    assert.equal(harness.modelCalls.length, 1);
+    assert.equal(harness.messages.rows.length, 0);
+    assert.equal(harness.budgetLock.state.ownerId, null);
+    assert.equal(harness.budgetLock.state.unaccountedCostUsd, 0);
+
+    // Even after the database recovers, the in-process debt keeps the cap safe.
+    harness.usage.failCreate = false;
+    harness.budgetLock.options.failDebt = false;
+    await assert.rejects(
+      () => harness.service.chat({ adminId: ADMIN_ID, message: 'Again?' }),
+      error => error.code === 'AI_BUDGET_EXCEEDED' && error.status === 429
+    );
+    assert.equal(harness.modelCalls.length, 1);
+  } finally {
+    resetLocalUnaccountedForTests();
+  }
+});
+
+test('Manager AI maps budget lock, renewal, spend and release failures fail-closed', async () => {
+  const acquireFail = createHarness({
+    budgetLockOptions: { failAcquire: true },
+    script: [textResponse('must not run')],
+  });
+  await assert.rejects(
+    () => acquireFail.service.chat({ adminId: ADMIN_ID, message: 'Summary?' }),
+    error => error.code === 'AI_BUDGET_LOCK_UNAVAILABLE' && error.status === 503
+  );
+  assert.equal(acquireFail.modelCalls.length, 0);
+
+  const renewFail = createHarness({
+    budgetLockOptions: { failRenew: true },
+    script: [
+      toolResponse([{ name: 'get_business_summary', args: SAMPLE_ARGS.get_business_summary }]),
+      textResponse('must not run'),
+    ],
+  });
+  await assert.rejects(
+    () => renewFail.service.chat({ adminId: ADMIN_ID, message: 'Summary?' }),
+    error => error.code === 'AI_BUDGET_LOCK_LOST' && error.status === 503
+  );
+  assert.equal(renewFail.modelCalls.length, 1);
+  assert.equal(renewFail.usage.rows.length, 1);
+  assert.equal(renewFail.budgetLock.state.ownerId, null);
+
+  const spendFail = createHarness({
+    script: [textResponse('must not run')],
+    spendService: {
+      async spendSummary() { throw new Error('simulated database outage'); },
+      evaluateBudget() { throw new Error('must not be called'); },
+    },
+  });
+  await assert.rejects(
+    () => spendFail.service.chat({ adminId: ADMIN_ID, message: 'Summary?' }),
+    error => error.code === 'AI_BUDGET_UNAVAILABLE' && error.status === 503
+  );
+  assert.equal(spendFail.modelCalls.length, 0);
+  assert.equal(spendFail.budgetLock.state.ownerId, null);
+  await assert.rejects(
+    () => spendFail.service.getStatus(),
+    error => error.code === 'AI_BUDGET_UNAVAILABLE' && error.status === 503
+  );
+
+  const releaseFail = createHarness({
+    budgetLockOptions: { failRelease: true },
+    script: [textResponse('Still answered.')],
+  });
+  const answered = await releaseFail.service.chat({ adminId: ADMIN_ID, message: 'Summary?' });
+  assert.equal(answered.message.content, 'Still answered.');
+  // A failed release leaves the lease owned until its TTL expires, so the next
+  // request fails closed instead of racing the first one.
+  assert.ok(String(releaseFail.budgetLock.state.ownerId).startsWith('ai-manager:'));
+  await assert.rejects(
+    () => releaseFail.service.chat({ adminId: ADMIN_ID, message: 'Again?' }),
+    error => error.code === 'AI_BUDGET_BUSY' && error.status === 503
+  );
+  assert.equal(releaseFail.modelCalls.length, 1);
+});
+
+test('Manager OpenAI client conservatively estimates missing, partial and unreadable usage', async () => {
+  const config = managerConfig();
+  const pricing = aiPricing.getModelPricing(config.model);
+  const base = { config, instructions: 'x', input: [{ role: 'user', content: 'hi' }], tools: null, pricing, sleep: async () => {} };
+
+  const missing = await callManagerModel({
+    ...base,
+    fetchImpl: async () => fakeResponse({
+      body: { id: 'r_missing', model: 'gpt-5.4-mini', status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: 'Namaste' }] }] },
+    }),
+  });
+  assert.equal(missing.usageEstimated, true);
+  assert.ok(missing.usage.inputTokens > 0);
+  assert.ok(missing.usage.outputTokens > 0);
+  assert.ok(missing.estimatedCostUsd > 0);
+
+  const partial = await callManagerModel({
+    ...base,
+    fetchImpl: async () => fakeResponse({
+      body: {
+        id: 'r_partial',
+        model: 'gpt-5.4-mini',
+        status: 'completed',
+        output: [{ type: 'message', content: [{ type: 'output_text', text: 'Some long enough answer for output estimation' }] }],
+        usage: { input_tokens: 100 },
+      },
+    }),
+  });
+  assert.equal(partial.usage.inputTokens, 100);
+  assert.ok(partial.usage.outputTokens > 0);
+  assert.equal(partial.usageEstimated, true);
+  assert.ok(partial.estimatedCostUsd > 0);
+
+  await assert.rejects(
+    () => callManagerModel({
+      ...base,
+      fetchImpl: async () => fakeResponse({
+        body: { id: 'r_refusal_no_usage', status: 'completed', output: [{ type: 'message', content: [{ type: 'refusal', refusal: 'no' }] }] },
+      }),
+    }),
+    error => error.code === 'OPENAI_REFUSAL'
+      && error.usageEstimated === true
+      && error.usage.outputTokens >= config.maxOutputTokens
+      && error.estimatedCostUsd > 0
+  );
+
+  const unreadable = {
+    ok: true,
+    status: 200,
+    headers: { get: name => (name.toLowerCase() === 'x-request-id' ? 'req_unreadable' : null) },
+    json: async () => { throw new SyntaxError('Unexpected token'); },
+    text: async () => 'not-json',
+  };
+  await assert.rejects(
+    () => callManagerModel({ ...base, fetchImpl: async () => unreadable }),
+    error => error.code === 'OPENAI_INVALID_RESPONSE'
+      && error.usageEstimated === true
+      && error.usage.totalTokens > 0
+      && error.estimatedCostUsd > 0
+      && error.aiMeta.finishReason === 'invalid_response'
+  );
+});
+
+test('Manager AI serializes concurrent requests on the shared budget lease', async () => {
+  let releaseFirst;
+  const gate = new Promise(resolve => { releaseFirst = resolve; });
+  let calls = 0;
+  const harness = createHarness({
+    callModel: async () => {
+      calls += 1;
+      await gate;
+      return textResponse('First answer.');
+    },
+  });
+  const first = harness.service.chat({ adminId: ADMIN_ID, message: 'First?' });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  await assert.rejects(
+    () => harness.service.chat({ adminId: ADMIN_ID, message: 'Second?' }),
+    error => error.code === 'AI_BUDGET_BUSY' && error.status === 503 && error.retryable === true
+  );
+  assert.equal(calls, 1);
+  releaseFirst();
+  const result = await first;
+  assert.equal(result.message.content, 'First answer.');
+  assert.equal(harness.budgetLock.state.ownerId, null);
+});
+
+// ---------------------------------------------------------------------------
+// Route-level tests (real HTTP against an ephemeral localhost port)
+// ---------------------------------------------------------------------------
+
+async function withServer(app, fn) {
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise(resolve => server.once('listening', resolve));
+  const { port } = server.address();
+  try {
+    return await fn(`http://127.0.0.1:${port}`);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+}
+
+test('Manager AI routes enforce Main Admin guard, input validation and safe error mapping', async () => {
+  const calls = [];
+  const fakeService = {
+    async getStatus() { calls.push(['status']); return { enabled: true, tools: 13 }; },
+    async listConversations(args) { calls.push(['list', args]); return { conversations: [] }; },
+    async getConversation(args) { calls.push(['get', args]); return { conversation: { id: args.conversationId }, messages: [] }; },
+    async chat(args) {
+      calls.push(['chat', args]);
+      if (args.message === 'boom') throw new ManagerAiError('AI_BUDGET_EXCEEDED', 'Budget limit reached', 429, { retryAfterSeconds: 5, budget: { dayCostUsd: 1 } });
+      if (args.message === 'missing') throw new ManagerAiError('CONVERSATION_NOT_FOUND', 'Conversation not found', 404);
+      return { conversation: { id: 'c1'.padEnd(24, '0') }, message: { content: 'ok' } };
+    },
+  };
+  const guard = (req, res, next) => {
+    if (req.user?.role === 'MAIN_ADMIN') {
+      req.mainAdmin = { id: req.user.id, identifier: 'admin@goviralads.com' };
+      return next();
+    }
+    return res.status(403).json({ error: 'MAIN ADMIN required' });
+  };
+  const app = express();
+  app.use(express.json());
+  app.use((req, res, next) => {
+    req.user = { id: req.headers['x-admin-id'] || ADMIN_ID, role: req.headers['x-role'] || 'MAIN_ADMIN' };
+    next();
+  });
+  app.use('/admin/ai-manager', createAdminAiManagerRouter({ requireMainAdminAccount: guard, service: fakeService }));
+
+  await withServer(app, async base => {
+    const denied = await fetch(`${base}/admin/ai-manager/status`, { headers: { 'x-role': 'ADMIN' } });
+    assert.equal(denied.status, 403);
+
+    const status = await fetch(`${base}/admin/ai-manager/status`);
+    assert.equal(status.status, 200);
+    assert.equal((await status.json()).tools, 13);
+    assert.equal(status.headers.get('cache-control'), 'no-store');
+
+    const list = await fetch(`${base}/admin/ai-manager/conversations`);
+    assert.equal(list.status, 200);
+
+    const detail = await fetch(`${base}/admin/ai-manager/conversations/${'d'.repeat(24)}`);
+    assert.equal(detail.status, 200);
+    assert.equal(calls.find(entry => entry[0] === 'get')[1].adminId, ADMIN_ID);
+
+    const extraField = await fetch(`${base}/admin/ai-manager/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: 'hello', clientId: CLIENT_ID }),
+    });
+    assert.equal(extraField.status, 400);
+    assert.equal((await extraField.json()).code, 'INVALID_REQUEST');
+
+    const chat = await fetch(`${base}/admin/ai-manager/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: 'hello', conversationId: 'c'.repeat(24) }),
+    });
+    assert.equal(chat.status, 200);
+    assert.equal((await chat.json()).message.content, 'ok');
+    assert.equal(calls.find(entry => entry[0] === 'chat')[1].adminId, ADMIN_ID);
+
+    const budget = await fetch(`${base}/admin/ai-manager/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: 'boom' }),
+    });
+    assert.equal(budget.status, 429);
+    assert.equal(budget.headers.get('retry-after'), '5');
+    assert.equal((await budget.json()).code, 'AI_BUDGET_EXCEEDED');
+
+    const missing = await fetch(`${base}/admin/ai-manager/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: 'missing' }),
+    });
+    assert.equal(missing.status, 404);
+
+    const otherAdmin = await fetch(`${base}/admin/ai-manager/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-admin-id': OTHER_ADMIN_ID },
+      body: JSON.stringify({ message: 'hello' }),
+    });
+    assert.equal(otherAdmin.status, 200);
+    assert.equal(calls[calls.length - 1][1].adminId, OTHER_ADMIN_ID);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Frontend and wiring contracts
+// ---------------------------------------------------------------------------
+
+test('Manager AI has a separate Support tab and chat UI while the existing AI Manager inbox stays unchanged', () => {
+  const tabs = readSource('frontend/admin-panel/src/components/SupportTabs.jsx');
+  assert.match(tabs, /\{ key: 'ai', label: 'AI Manager' \}/);
+  assert.match(tabs, /\{ key: 'manager', label: 'Manager AI' \}/);
+
+  const support = readSource('frontend/admin-panel/src/pages/Support.jsx');
+  assert.match(support, /import AiInbox from '\.\/AiInbox';/);
+  assert.match(support, /if \(supportTab === 'ai'\)[\s\S]*?<AiInbox embedded \/>/);
+  assert.match(support, /import ManagerAiChat from '\.\.\/components\/ManagerAiChat';/);
+  assert.match(support, /if \(supportTab === 'manager'\)[\s\S]*?<ManagerAiChat onSwitchTab=\{setSupportTab\} \/>/);
+
+  const chat = readSource('frontend/admin-panel/src/components/ManagerAiChat.jsx');
+  assert.doesNotMatch(chat, /dangerouslySetInnerHTML/);
+  assert.match(chat, /const MANAGER_BASE = '\/admin\/ai-manager';/);
+  assert.match(chat, /\/conversations/);
+  assert.match(chat, /\/status/);
+  assert.match(chat, /\/chat/);
+  assert.match(chat, /timeout: CHAT_TIMEOUT_MS/);
+  assert.match(chat, /maxLength=\{maxChars\}/);
+  assert.match(chat, /पिछले 30 दिनों का बिज़नेस सारांश बताइए।/);
+  assert.match(chat, /Mujhe last 30 days ka business summary batao\./);
+  assert.match(chat, /Read-only: Manager AI can look up CRM records but cannot change, approve, refund or send anything\./);
+  assert.match(chat, /AI_MANAGER_ENABLED/);
+
+  const css = readSource('frontend/admin-panel/src/components/ManagerAiChat.css');
+  assert.match(css, /@media \(max-width: 820px\)/);
+  assert.match(css, /\.ma-mobile-bar/);
+  assert.match(css, /\.ma-sidebar-open/);
+
+  const clientApp = fs.readdirSync(path.join(root, 'frontend/client-app/src'), { recursive: true });
+  assert.equal(clientApp.some(file => /ManagerAi|ai-manager/i.test(String(file))), false);
+});
+
+test('Manager AI is mounted only on the Main Admin admin router and preserves existing AI draft wiring', () => {
+  const admin = readSource('src/routes/admin.js');
+  assert.match(admin, /router\.use\('\/ai-drafts', require\('\.\/adminAiDrafts'\)\);/);
+  assert.match(admin, /router\.use\('\/ai-manager', require\('\.\/adminAiManager'\)\);/);
+  assert.equal((admin.match(/onAdminReply\(\{/g) || []).length, 2);
+
+  const route = readSource('src/routes/adminAiManager.js');
+  assert.match(route, /requireMainAdminAccount/);
+  assert.match(route, /router\.use\(guard\);/);
+  assert.match(route, /req\.mainAdmin\.id/);
+  assert.match(route, /'\/status'/);
+  assert.match(route, /'\/conversations'/);
+  assert.match(route, /'\/chat'/);
+
+  const client = readSource('src/routes/client.js');
+  assert.doesNotMatch(client, /ai-manager|adminAiManager|ManagerAi/);
+  const envExample = readSource('.env.example');
+  assert.match(envExample, /AI_MANAGER_ENABLED=false/);
+});
+

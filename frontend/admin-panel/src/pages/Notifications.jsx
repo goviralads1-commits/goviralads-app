@@ -71,7 +71,7 @@ const Notifications = () => {
     const entityId = notification.relatedEntity?.entityId;
     
     if (entityType === 'AI_DRAFT' || notification.type === 'AI_DRAFT_READY') {
-      navigate(entityId ? `/ai-inbox?draftId=${encodeURIComponent(entityId)}` : '/ai-inbox');
+      navigate(entityId ? `/support?tab=ai&draftId=${encodeURIComponent(entityId)}` : '/support?tab=ai');
     } else if (entityType === 'ORDER' && entityId) {
       // Plan payments are reviewed in Credits -> Plan Requests; the order id keeps
       // the matching card highlighted (never the recharge queue).

@@ -9,6 +9,7 @@ import { probeMediaEnabled, putToR2, mbToBytes, limitFor, VIDEO_ACCEPT, VIDEO_MI
 import SupportTabs from '../components/SupportTabs';
 import PlanSupport from '../components/PlanSupport';
 import AiInbox from './AiInbox';
+import ManagerAiChat from '../components/ManagerAiChat';
 
 const Support = () => {
   const location = useLocation();
@@ -221,7 +222,18 @@ const Support = () => {
       navigate('/support', { replace: true });
     } else if (tab === 'ai') {
       setSupportTab('ai');
-      navigate('/support', { replace: true });
+      // Preserve the tab + draftId query so AI-draft notification deep links
+      // can select the exact draft and a refresh keeps the AI tab.
+      const draftId = params.get('draftId');
+      const nextSearch = draftId ? `?tab=ai&draftId=${encodeURIComponent(draftId)}` : '?tab=ai';
+      if (location.search !== nextSearch) {
+        navigate(`/support${nextSearch}`, { replace: true });
+      }
+    } else if (tab === 'manager') {
+      setSupportTab('manager');
+      if (location.search !== '?tab=manager') {
+        navigate('/support?tab=manager', { replace: true });
+      }
     }
   }, [location.search]);
   
@@ -863,6 +875,25 @@ Status: ${status}
           <SupportTabs value={supportTab} onChange={setSupportTab} />
         </div>
         <AiInbox embedded />
+      </div>
+    );
+  }
+
+  // ==================== MANAGER AI CHAT TAB ====================
+  // Separate read-only conversational assistant; the existing AI Manager draft
+  // approval inbox above stays unchanged.
+  if (supportTab === 'manager') {
+    return (
+      <div style={{ minHeight: '100vh', backgroundColor: '#f8fafc' }}>
+        <Header title="Support" />
+        <div style={{ maxWidth: '1100px', margin: '0 auto', padding: '20px 20px 0' }}>
+          <div style={{ marginBottom: '20px' }}>
+            <h1 style={{ fontSize: '20px', fontWeight: '700', color: '#0f172a', margin: '0 0 4px 0' }}>Support</h1>
+            <p style={{ fontSize: '13px', color: '#64748b', margin: 0 }}>Manager AI — read-only CRM assistant</p>
+          </div>
+          <SupportTabs value={supportTab} onChange={setSupportTab} />
+        </div>
+        <ManagerAiChat onSwitchTab={setSupportTab} />
       </div>
     );
   }

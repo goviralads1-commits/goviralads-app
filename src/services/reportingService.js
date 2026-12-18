@@ -98,7 +98,20 @@ async function getTopSpenders(limit = 10) {
 }
 
 // 4. Task Analytics by Status
-async function getTaskAnalyticsByStatus() {
+async function getTaskAnalyticsByStatus(options) {
+  // Bounded connector callers use the same metric definitions without loading
+  // every Task. Existing callers retain their original behavior.
+  if (options) {
+    const rows = await Task.aggregate([
+      { $match: { isDeleted: { $ne: true }, isListedInPlans: { $ne: true },
+        createdAt: { $gte: options.startDate, $lte: options.endDate } } },
+      { $group: { _id: '$status', count: { $sum: 1 } } },
+    ]).option({ maxTimeMS: options.maxTimeMS }).exec();
+    const statusDistribution = Object.fromEntries(rows.map(row => [row._id, row.count]));
+    const totalTasks = rows.reduce((sum, row) => sum + row.count, 0);
+    return { statusDistribution, totalTasks,
+      completionRate: totalTasks > 0 ? Math.round(((statusDistribution.COMPLETED || 0) / totalTasks) * 100) : 0 };
+  }
   const tasks = await Task.find({ isDeleted: { $ne: true }, isListedInPlans: { $ne: true } }).exec();
 
   const statusDistribution = {};
@@ -173,10 +186,13 @@ async function getClientWalletSummary(clientId) {
 }
 
 // 7. Client Task Summary (optimized: uses aggregation instead of fetching all tasks)
-async function getClientTaskSummary(clientId) {
+async function getClientTaskSummary(clientId, options = {}) {
+  const match = { clientId: new mongoose.Types.ObjectId(clientId), isDeleted: { $ne: true } };
+  if (options.excludePlans) match.isListedInPlans = { $ne: true };
+  if (options.startDate && options.endDate) match.createdAt = { $gte: options.startDate, $lte: options.endDate };
   // Single aggregation replaces fetching ALL tasks + JS counting
-  const aggResult = await Task.aggregate([
-    { $match: { clientId: new mongoose.Types.ObjectId(clientId), isDeleted: { $ne: true } } },
+  const query = Task.aggregate([
+    { $match: match },
     {
       $group: {
         _id: '$status',
@@ -184,6 +200,8 @@ async function getClientTaskSummary(clientId) {
       }
     }
   ]);
+  if (options.maxTimeMS) query.option({ maxTimeMS: options.maxTimeMS });
+  const aggResult = await query;
 
   const tasksByStatus = {};
   let totalTasks = 0;
@@ -239,6 +257,7 @@ async function getClientRecentActivity(clientId, days = 7) {
 }
 
 module.exports = {
+  calcBalance,
   getSystemOverview,
   getCreditFlowByPeriod,
   getTopSpenders,

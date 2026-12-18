@@ -1,7 +1,9 @@
 'use strict';
 
-// Offline contracts for the Phase 2 Admin AI Approval Inbox frontend:
-//  - AI Inbox route is ADMIN-protected and only exists in the admin panel
+// Offline contracts for the Admin AI Approval Inbox frontend (now embedded in
+// the unified Support page):
+//  - Legacy /ai-inbox links redirect to the ADMIN-only Support > AI Manager tab
+//    and keep the draftId so the exact draft opens
 //  - Navigation entry + pending badge are gated strictly by canAccessAiInbox
 //  - No client-facing AI chat surface exists
 //  - The page never renders raw HTML or calls client messaging endpoints directly
@@ -18,14 +20,27 @@ const header = read('frontend/admin-panel/src/components/Header.jsx');
 const app = read('frontend/admin-panel/src/App.jsx');
 const inbox = read('frontend/admin-panel/src/pages/AiInbox.jsx');
 const notificationsPage = read('frontend/admin-panel/src/pages/Notifications.jsx');
+const supportPage = read('frontend/admin-panel/src/pages/Support.jsx');
 const clientApp = read('frontend/client-app/src/App.jsx');
 
-test('admin /ai-inbox route is protected and lazy-loads the AI Inbox page', () => {
-  assert.match(app, /const AiInbox = lazyWithReload\(\(\) => import\('\.\/pages\/AiInbox'\)\);/);
+test('legacy /ai-inbox redirects to the ADMIN-protected Support AI tab and keeps draftId', () => {
   assert.match(
     app,
-    /<Route path="\/ai-inbox" element=\{\s*<ProtectedRoute allowedRoles=\{\['ADMIN'\]\}>\s*<AiInbox \/>\s*<\/ProtectedRoute>\s*\} \/>/
+    /const LegacyAiInboxRedirect = \(\) => \{[\s\S]*?new URLSearchParams\(location\.search\)\.get\('draftId'\)[\s\S]*?`\/support\?tab=ai&draftId=\$\{encodeURIComponent\(draftId\)\}`[\s\S]*?:\s*'\/support\?tab=ai'/
   );
+  assert.match(app, /<Route path="\/ai-inbox" element=\{<LegacyAiInboxRedirect \/>\} \/>/);
+  assert.match(
+    app,
+    /<Route path="\/support" element=\{\s*<ProtectedRoute allowedRoles=\{\['ADMIN'\]\}>\s*<Support \/>\s*<\/ProtectedRoute>\s*\} \/>/
+  );
+  // The inbox itself is embedded directly in the Support AI tab.
+  assert.match(supportPage, /import AiInbox from '\.\/AiInbox';/);
+  assert.match(supportPage, /<AiInbox embedded \/>/);
+  // Support keeps the draftId query when switching to the AI tab instead of
+  // stripping it with a bare navigate('/support').
+  assert.match(supportPage, /const draftId = params\.get\('draftId'\);/);
+  assert.match(supportPage, /`\?tab=ai&draftId=\$\{encodeURIComponent\(draftId\)\}`/);
+  assert.doesNotMatch(supportPage, /setSupportTab\('ai'\);\s*navigate\('\/support', \{ replace: true \}\);/);
 });
 
 test('AI Inbox navigation entry and badge are rendered only when canAccessAiInbox is true', () => {
@@ -35,21 +50,21 @@ test('AI Inbox navigation entry and badge are rendered only when canAccessAiInbo
   const navBlock = header.slice(navStart, header.indexOf('</nav>', navStart));
   assert.match(
     navBlock,
-    /\.\.\.\(canAccessAiInbox \? \[\{ to: '\/ai-inbox', label: 'AI Inbox',[^\]]*badge: aiPendingCount \}\] : \[\]\)/
+    /\.\.\.\(canAccessAiInbox \? \[\{ to: '\/support\?tab=ai', label: 'AI Inbox',[^\]]*badge: aiPendingCount \}\] : \[\]\)/
   );
   // Badge fetch is guarded by the same strict flag.
   assert.match(header, /if \(getPermissions\(\)\?\.canAccessAiInbox !== true\) \{\s*setAiPendingCount\(0\);\s*return;\s*\}/);
   assert.match(header, /api\.get\('\/admin\/ai-drafts\/counts'\)/);
 });
 
-test('AI draft notifications deep-link to the admin inbox', () => {
+test('AI draft notifications deep-link to the Support AI tab with the draftId', () => {
   assert.match(
     header,
-    /if \(entityType === 'AI_DRAFT' \|\| notif\.type === 'AI_DRAFT_READY'\) \{\s*navigate\(entityId \? `\/ai-inbox\?draftId=\$\{encodeURIComponent\(entityId\)\}` : '\/ai-inbox'\);/
+    /if \(entityType === 'AI_DRAFT' \|\| notif\.type === 'AI_DRAFT_READY'\) \{\s*navigate\(entityId \? `\/support\?tab=ai&draftId=\$\{encodeURIComponent\(entityId\)\}` : '\/support\?tab=ai'\);/
   );
   assert.match(
     notificationsPage,
-    /if \(entityType === 'AI_DRAFT' \|\| notification\.type === 'AI_DRAFT_READY'\) \{\s*navigate\(entityId \? `\/ai-inbox\?draftId=\$\{encodeURIComponent\(entityId\)\}` : '\/ai-inbox'\);/
+    /if \(entityType === 'AI_DRAFT' \|\| notification\.type === 'AI_DRAFT_READY'\) \{\s*navigate\(entityId \? `\/support\?tab=ai&draftId=\$\{encodeURIComponent\(entityId\)\}` : '\/support\?tab=ai'\);/
   );
 });
 
