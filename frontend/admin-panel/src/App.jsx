@@ -60,7 +60,6 @@ const Employees = React.lazy(() => import('./pages/Employees')); // WIP page —
 const EmployeeDetail = lazyWithReload(() => import('./pages/EmployeeDetail'));
 const LegalPages = lazyWithReload(() => import('./pages/LegalPages'));
 const ClientNotifications = lazyWithReload(() => import('./pages/ClientNotifications'));
-const AiInbox = lazyWithReload(() => import('./pages/AiInbox'));
 const Tickets = lazyWithReload(() => import('./pages/Tickets'));
 const NotFound = lazyWithReload(() => import('./pages/NotFound'));
 import { initPushNotifications, setupForegroundHandler } from './services/pushService';
@@ -543,11 +542,8 @@ const App = () => {
               <Notifications />
             </ProtectedRoute>
           } />
-          <Route path="/ai-inbox" element={
-            <ProtectedRoute allowedRoles={['ADMIN']}>
-              <AiInbox />
-            </ProtectedRoute>
-          } />
+          {/* Legacy /ai-inbox route — redirect to Support > AI Manager tab */}
+          <Route path="/ai-inbox" element={<Navigate to="/support?tab=ai" replace />} />
           <Route path="/plans" element={
             <ProtectedRoute allowedRoles={['ADMIN']}>
               <Plans />

@@ -8,9 +8,10 @@ import React from 'react';
 const TABS = [
   { key: 'task', label: 'Task Support' },
   { key: 'plan', label: 'Plan Support' },
+  { key: 'ai', label: 'AI Manager' },
 ];
 
-const SupportTabs = ({ value, onChange, unreadPlan = 0 }) => {
+const SupportTabs = ({ value, onChange, unreadPlan = 0, aiPending = 0 }) => {
   return (
     <div style={{
       display: 'flex', gap: '8px', marginBottom: '18px',
@@ -19,6 +20,7 @@ const SupportTabs = ({ value, onChange, unreadPlan = 0 }) => {
       {TABS.map((tab) => {
         const active = value === tab.key;
         const showBadge = tab.key === 'plan' && unreadPlan > 0;
+        const showAiBadge = tab.key === 'ai' && aiPending > 0;
         return (
           <button
             key={tab.key}
@@ -41,6 +43,15 @@ const SupportTabs = ({ value, onChange, unreadPlan = 0 }) => {
                 display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
               }}>
                 {unreadPlan > 99 ? '99+' : unreadPlan}
+              </span>
+            )}
+            {showAiBadge && (
+              <span style={{
+                minWidth: '18px', height: '18px', padding: '0 5px', borderRadius: '9px',
+                backgroundColor: '#f59e0b', color: '#fff', fontSize: '11px', fontWeight: '700',
+                display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+              }}>
+                {aiPending > 99 ? '99+' : aiPending}
               </span>
             )}
           </button>

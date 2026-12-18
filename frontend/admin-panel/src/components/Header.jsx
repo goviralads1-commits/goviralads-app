@@ -219,7 +219,7 @@ const Header = ({ title }) => {
     
     // Navigate based on entity type
     if (entityType === 'AI_DRAFT' || notif.type === 'AI_DRAFT_READY') {
-      navigate(entityId ? `/ai-inbox?draftId=${encodeURIComponent(entityId)}` : '/ai-inbox');
+      navigate(entityId ? `/support?tab=ai&draftId=${encodeURIComponent(entityId)}` : '/support?tab=ai');
     } else if (entityType === 'ORDER') {
       // Plan payments are reviewed in Credits -> Plan Requests, a record type of
       // its own. Keep the order id so the matching plan payment card is
@@ -377,7 +377,7 @@ const Header = ({ title }) => {
           <nav className="admin-main-nav" aria-label="Admin main navigation">
             {[
               { to: '/clients', label: 'Clients', icon: '🏢', active: location.pathname === '/clients' || location.pathname.startsWith('/clients/') },
-              ...(canAccessAiInbox ? [{ to: '/ai-inbox', label: 'AI Inbox', icon: '🤖', active: location.pathname === '/ai-inbox', badge: aiPendingCount }] : []),
+              ...(canAccessAiInbox ? [{ to: '/support?tab=ai', label: 'AI Inbox', icon: '🤖', active: location.pathname === '/support' && new URLSearchParams(location.search).get('tab') === 'ai', badge: aiPendingCount }] : []),
               { to: '/client-notifications', label: 'Client Notifications', icon: '🔔', active: location.pathname === '/client-notifications' },
               { to: '/profile', state: { activeTab: 'users' }, label: 'User Manager', icon: '👥', active: location.pathname === '/profile' && location.state?.activeTab === 'users' },
             ].map(item => (

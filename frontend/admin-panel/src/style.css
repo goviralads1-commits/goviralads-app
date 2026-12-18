@@ -1,6 +1,9 @@
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+@import "tailwindcss";
+
+/* Legacy directives kept for reference — Tailwind v4 uses @import above */
+/* @tailwind base; */
+/* @tailwind components; */
+/* @tailwind utilities; */
 
 /* ============================================
    MOBILE APP-LIKE BEHAVIOR - SCROLL FIX

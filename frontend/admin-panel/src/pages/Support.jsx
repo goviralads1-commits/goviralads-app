@@ -8,6 +8,7 @@ import VoiceRecorder, { isRecordingSupported } from '../components/chat/VoiceRec
 import { probeMediaEnabled, putToR2, mbToBytes, limitFor, VIDEO_ACCEPT, VIDEO_MIME_TYPES, deleteMedia } from '../components/chat/mediaUpload';
 import SupportTabs from '../components/SupportTabs';
 import PlanSupport from '../components/PlanSupport';
+import AiInbox from './AiInbox';
 
 const Support = () => {
   const location = useLocation();
@@ -217,6 +218,9 @@ const Support = () => {
     if (tab === 'plan' || inquiryId) {
       setSupportTab('plan');
       if (inquiryId) setPendingInquiryId(inquiryId);
+      navigate('/support', { replace: true });
+    } else if (tab === 'ai') {
+      setSupportTab('ai');
       navigate('/support', { replace: true });
     }
   }, [location.search]);
@@ -845,6 +849,24 @@ Status: ${status}
     );
   }
 
+  // ==================== AI MANAGER TAB ====================
+  // Embeds the redesigned AI Inbox as a tab inside Support.
+  if (supportTab === 'ai') {
+    return (
+      <div style={{ minHeight: '100vh', backgroundColor: '#f8fafc' }}>
+        <Header title="Support" />
+        <div style={{ maxWidth: '900px', margin: '0 auto', padding: '20px' }}>
+          <div style={{ marginBottom: '20px' }}>
+            <h1 style={{ fontSize: '20px', fontWeight: '700', color: '#0f172a', margin: '0 0 4px 0' }}>Support</h1>
+            <p style={{ fontSize: '13px', color: '#64748b', margin: 0 }}>Client conversations</p>
+          </div>
+          <SupportTabs value={supportTab} onChange={setSupportTab} />
+        </div>
+        <AiInbox embedded />
+      </div>
+    );
+  }
+
   // ==================== LEVEL 3: CHAT VIEW ====================
   if (selectedTask) {
     const messages = selectedTask.messages || [];
@@ -1248,7 +1270,7 @@ Status: ${status}
           <p style={{ fontSize: '13px', color: '#64748b', margin: 0 }}>Client conversations</p>
         </div>
 
-        <SupportTabs value="task" onChange={setSupportTab} />
+        <SupportTabs value={supportTab} onChange={setSupportTab} />
 
         {loading && (
           <div style={{ textAlign: 'center', padding: '60px 20px' }}>
