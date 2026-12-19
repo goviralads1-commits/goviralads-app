@@ -418,6 +418,44 @@ test('Action tools join the catalog without weakening the read-only guarantees',
   );
 });
 
+test('Every Manager AI tool schema satisfies OpenAI strict object rules at every depth', () => {
+  const registry = createToolRegistry(Object.fromEntries(TOOL_NAMES.map(name => [name, async () => ({})])));
+  const actionRegistry = createActionRegistry({});
+  const tools = buildManagerTools(registry, actionRegistry);
+  const audited = [];
+
+  function assertStrictObject(node, pathLabel) {
+    if (!node || typeof node !== 'object') return;
+    const types = Array.isArray(node.type) ? node.type : [node.type];
+    if (types.includes('object')) {
+      assert.equal(node.additionalProperties, false, `${pathLabel} must set additionalProperties:false`);
+      assert.ok(Array.isArray(node.required), `${pathLabel} must declare a required array`);
+      const keys = Object.keys(node.properties || {});
+      assert.deepEqual([...node.required].sort(), keys.sort(), `${pathLabel} required must list every property`);
+      audited.push(pathLabel);
+      for (const [key, child] of Object.entries(node.properties || {})) {
+        assertStrictObject(child, `${pathLabel}.${key}`);
+      }
+    }
+    if (node.items) assertStrictObject(node.items, `${pathLabel}[]`);
+  }
+
+  for (const tool of tools) {
+    assert.equal(tool.strict, true, `${tool.name} must be strict`);
+    assertStrictObject(tool.parameters, tool.name);
+  }
+
+  const updateClient = tools.find(tool => tool.name === 'propose_update_client');
+  const preferences = updateClient.parameters.properties.preferences;
+  assert.equal(preferences.type, 'object');
+  assert.equal(preferences.additionalProperties, false);
+  assert.deepEqual([...preferences.required].sort(), ['emailNotifications', 'inAppNotifications', 'marketingEmails']);
+  for (const key of ['emailNotifications', 'inAppNotifications', 'marketingEmails']) {
+    assert.deepEqual(preferences.properties[key].type, ['boolean', 'null']);
+  }
+  assert.ok(audited.includes('propose_update_client.preferences'), 'nested preferences object must be audited');
+});
+
 test('Prompt v2 states the confirmation protocol and never claims a completed change', () => {
   const v1 = getManagerPrompt('v1');
   const v2 = getManagerPrompt('v2');
@@ -544,6 +582,37 @@ test('Client update proposals show current and proposed values and forbid the lo
   await assert.rejects(
     () => execute('propose_update_client', { clientId: CLIENT_ID, name: 'Acme Studio' }, proposalContext()),
     error => error.code === 'NO_CHANGES'
+  );
+});
+
+test('Client update proposals accept strict-mode null preference placeholders without treating them as changes', async () => {
+  const stack = makeActionStack();
+  const execute = stack.service.getProposalExecutor(ADMIN_ID);
+
+  const result = await execute('propose_update_client', {
+    clientId: CLIENT_ID,
+    preferences: { emailNotifications: null, inAppNotifications: null, marketingEmails: true },
+  }, proposalContext());
+  assert.equal(result.output.changes.length, 1);
+  assert.equal(result.output.changes[0].field, 'Preference: marketingEmails');
+  assert.equal(result.output.changes[0].from, 'false');
+  assert.equal(result.output.changes[0].to, 'true');
+  assert.equal(stack.actionModel.rows.at(-1).args.preferences.marketingEmails, true);
+
+  const nameOnly = await execute('propose_update_client', {
+    clientId: CLIENT_ID,
+    name: 'Acme Films',
+    preferences: { emailNotifications: null, inAppNotifications: null, marketingEmails: null },
+  }, proposalContext());
+  assert.equal(nameOnly.output.changes.length, 1);
+  assert.equal(nameOnly.output.changes[0].field, 'Name');
+
+  await assert.rejects(
+    () => execute('propose_update_client', {
+      clientId: CLIENT_ID,
+      preferences: { emailNotifications: null, inAppNotifications: null, marketingEmails: null },
+    }, proposalContext()),
+    error => error.code === 'INVALID_ARGUMENTS'
   );
 });
 

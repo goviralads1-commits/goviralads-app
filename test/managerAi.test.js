@@ -348,6 +348,7 @@ function createHarness(options = {}) {
     },
   };
 
+  const logs = [];
   const service = createManagerService({
     AiManagerConversation: conversations,
     AiManagerMessage: messages,
@@ -358,11 +359,11 @@ function createHarness(options = {}) {
     getManagerConfig: () => managerConfig(typeof configOverrides === 'function' ? configOverrides() : configOverrides),
     callModel,
     runtime,
-    logger: { error() {} },
+    logger: { error(...args) { logs.push(args); } },
     now: () => new Date('2026-09-23T12:00:00.000Z'),
   });
 
-  return { service, config, conversations, messages, usage, budgetLock, draftSpend, modelCalls, toolExecutions, limitCalls, contextResolutions, stored, registry };
+  return { service, config, conversations, messages, usage, budgetLock, draftSpend, modelCalls, toolExecutions, limitCalls, contextResolutions, stored, registry, logs };
 }
 
 // ---------------------------------------------------------------------------
@@ -1943,5 +1944,442 @@ test('Manager AI default service exports the route methods required by the produ
   assert.match(route, /require\('\.\.\/services\/ai\/managerService'\)/);
   assert.match(route, /dependencies\.service \|\| defaultService\(\)/);
   assert.match(route, /'\/conversations\/:conversationId\/context'/);
+});
+
+// ---------------------------------------------------------------------------
+// Provider diagnostics and budget reservation behaviour on failures
+// ---------------------------------------------------------------------------
+
+test('Manager OpenAI client captures safe provider diagnostics for 400, 401, 429, 5xx, timeout, network and malformed responses', async () => {
+  const config = managerConfig();
+  const pricing = aiPricing.getModelPricing(config.model);
+  const base = { config, instructions: 'x', input: [{ role: 'user', content: 'hi' }], tools: null, pricing, sleep: async () => {} };
+
+  await assert.rejects(
+    () => callManagerModel({
+      ...base,
+      fetchImpl: async () => fakeResponse({
+        status: 400,
+        requestId: 'req_400',
+        body: {
+          error: {
+            message: "Invalid schema for function 'propose_update_client' (Bearer sk-live-secret123456 api_key=supersecret)",
+            type: 'invalid_request_error',
+            param: 'tools[13].parameters.properties.preferences',
+            code: 'invalid_json_schema',
+          },
+        },
+      }),
+    }),
+    error => error.code === 'OPENAI_API_ERROR'
+      && error.status === 400
+      && error.retryable === false
+      && error.unbilled === true
+      && error.failureKind === 'http'
+      && error.attempts === 1
+      && error.providerErrorType === 'invalid_request_error'
+      && error.providerErrorCode === 'invalid_json_schema'
+      && error.providerErrorParam === 'tools[13].parameters.properties.preferences'
+      && error.requestId === 'req_400'
+      && error.message.includes('[redacted')
+      && !error.message.includes('secret123456')
+      && !error.message.includes('supersecret')
+  );
+
+  await assert.rejects(
+    () => callManagerModel({
+      ...base,
+      fetchImpl: async () => fakeResponse({
+        status: 401,
+        requestId: null,
+        body: {
+          error: { message: 'Incorrect API key provided', type: 'invalid_request_error', code: 'invalid_api_key' },
+          request_id: 'req_body_401',
+        },
+      }),
+    }),
+    error => error.code === 'OPENAI_AUTH_ERROR'
+      && error.status === 401
+      && error.retryable === false
+      && error.unbilled === true
+      && error.requestId === 'req_body_401'
+      && error.providerErrorCode === 'invalid_api_key'
+  );
+
+  const retryConfig = { ...config, maxRetries: 1 };
+  let limitedAttempts = 0;
+  await assert.rejects(
+    () => callManagerModel({
+      ...base,
+      config: retryConfig,
+      fetchImpl: async () => {
+        limitedAttempts += 1;
+        return fakeResponse({
+          status: 429,
+          requestId: `req_429_${limitedAttempts}`,
+          body: { error: { message: 'Rate limit reached', type: 'rate_limit_error', code: 'rate_limit_exceeded' } },
+        });
+      },
+    }),
+    error => error.code === 'OPENAI_RATE_LIMITED'
+      && error.status === 429
+      && error.retryable === true
+      && error.unbilled === true
+      && error.attempts === 2
+      && error.requestId === 'req_429_2'
+      && error.providerErrorType === 'rate_limit_error'
+      && error.providerErrorCode === 'rate_limit_exceeded'
+  );
+  assert.equal(limitedAttempts, 2);
+
+  let serverAttempts = 0;
+  await assert.rejects(
+    () => callManagerModel({
+      ...base,
+      config: retryConfig,
+      fetchImpl: async () => {
+        serverAttempts += 1;
+        return fakeResponse({
+          status: 502,
+          requestId: 'req_502',
+          body: { error: { message: 'Upstream error', type: 'server_error' } },
+        });
+      },
+    }),
+    error => error.code === 'OPENAI_API_ERROR'
+      && error.status === 502
+      && error.retryable === true
+      && error.unbilled === false
+      && error.attempts === 2
+      && error.failureKind === 'http'
+      && error.providerErrorType === 'server_error'
+      && error.providerErrorCode === null
+  );
+  assert.equal(serverAttempts, 2);
+
+  const timeoutConfig = { ...config, timeoutMs: 10, maxRetries: 0 };
+  await assert.rejects(
+    () => callManagerModel({
+      ...base,
+      config: timeoutConfig,
+      fetchImpl: (url, options) => new Promise((resolve, reject) => {
+        void resolve;
+        options.signal.addEventListener('abort', () => {
+          const abortError = new Error('The operation was aborted');
+          abortError.name = 'AbortError';
+          reject(abortError);
+        });
+      }),
+    }),
+    error => error.code === 'OPENAI_TIMEOUT'
+      && error.failureKind === 'timeout'
+      && error.timeoutMs === 10
+      && error.retryable === true
+      && error.networkError === null
+      && error.attempts === 1
+  );
+
+  await assert.rejects(
+    () => callManagerModel({
+      ...base,
+      config: { ...config, maxRetries: 0 },
+      fetchImpl: async () => {
+        const error = new Error('connect ECONNREFUSED 127.0.0.1:443 for Bearer sk-live-secret123456');
+        error.code = 'ECONNREFUSED';
+        throw error;
+      },
+    }),
+    error => error.code === 'OPENAI_NETWORK_ERROR'
+      && error.failureKind === 'network'
+      && error.retryable === true
+      && error.timeoutMs === 5000
+      && error.networkError
+      && error.networkError.code === 'ECONNREFUSED'
+      && error.networkError.message.includes('[redacted')
+      && !error.networkError.message.includes('secret123456')
+  );
+
+  await assert.rejects(
+    () => callManagerModel({
+      ...base,
+      fetchImpl: async () => fakeResponse({
+        body: {
+          id: 'r_incomplete',
+          status: 'incomplete',
+          incomplete_details: { reason: 'max_output_tokens' },
+          output: [],
+          usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+        },
+      }),
+    }),
+    error => error.code === 'OPENAI_INCOMPLETE'
+      && error.failureKind === 'incomplete'
+      && error.incompleteReason === 'max_output_tokens'
+      && error.status === 200
+      && error.unbilled === false
+      && error.estimatedCostUsd > 0
+  );
+
+  await assert.rejects(
+    () => callManagerModel({
+      ...base,
+      fetchImpl: async () => fakeResponse({
+        body: {
+          id: 'r_bad_call',
+          status: 'completed',
+          output: [{ type: 'function_call', call_id: '', name: 'search_clients', arguments: '{}' }],
+        },
+      }),
+    }),
+    error => error.code === 'OPENAI_INVALID_RESPONSE'
+      && error.failureKind === 'malformed_tool_call'
+      && error.status === 200
+  );
+
+  await assert.rejects(
+    () => callManagerModel({
+      ...base,
+      fetchImpl: async () => fakeResponse({
+        body: { id: 'r_refusal', status: 'completed', output: [{ type: 'message', content: [{ type: 'refusal', refusal: 'no' }] }] },
+      }),
+    }),
+    error => error.code === 'OPENAI_REFUSAL' && error.failureKind === 'refusal'
+  );
+});
+
+test('Manager AI releases the budget reservation and logs safe diagnostics when the provider rejects a request (4xx), then recovers', async () => {
+  let attempt = 0;
+  const harness = createHarness({
+    callModel: ({ config, instructions, input, tools, toolChoice, pricing }) => callManagerModel({
+      config,
+      instructions,
+      input,
+      tools,
+      toolChoice,
+      pricing,
+      fetchImpl: async () => {
+        attempt += 1;
+        if (attempt === 1) {
+          return fakeResponse({
+            status: 400,
+            requestId: 'req_prod_400',
+            body: {
+              error: {
+                message: "Invalid schema for function 'propose_update_client' (Bearer sk-live-secret123456)",
+                type: 'invalid_request_error',
+                param: 'tools[13].parameters.properties.preferences',
+                code: 'invalid_json_schema',
+              },
+            },
+          });
+        }
+        return fakeResponse({
+          requestId: 'req_prod_200',
+          body: {
+            id: 'resp_ok',
+            model: 'gpt-5.4-mini',
+            status: 'completed',
+            output: [{ type: 'message', content: [{ type: 'output_text', text: 'Recovered answer.' }] }],
+            usage: { input_tokens: 100, output_tokens: 20, total_tokens: 120 },
+          },
+        });
+      },
+    }),
+  });
+
+  await assert.rejects(
+    () => harness.service.chat({ adminId: ADMIN_ID, message: 'Summarise the business' }),
+    error => error.code === 'AI_MANAGER_PROVIDER_ERROR' && error.status === 502 && error.retryable === false
+  );
+  assert.equal(attempt, 1);
+  assert.equal(harness.usage.rows.length, 0, 'a rejected 4xx request must not create phantom usage spend');
+  assert.equal(harness.budgetLock.state.reservedCostUsd, 0, 'the pre-call reservation must be released');
+  assert.equal(harness.budgetLock.state.ownerId, null, 'the shared budget lease must be released');
+  assert.equal(harness.budgetLock.calls.reserve, 1);
+  assert.equal(harness.budgetLock.calls.settle, 1);
+  assert.equal(harness.messages.rows.length, 0);
+  assert.equal(harness.conversations.rows.length, 0);
+
+  const failureLog = harness.logs.find(args => args[0] === '[AI MANAGER] provider request failed:');
+  assert.ok(failureLog, 'provider failure must be logged on the server');
+  const diagnostic = failureLog[1];
+  assert.equal(diagnostic.httpStatus, 400);
+  assert.equal(diagnostic.providerErrorType, 'invalid_request_error');
+  assert.equal(diagnostic.providerErrorCode, 'invalid_json_schema');
+  assert.equal(diagnostic.providerErrorParam, 'tools[13].parameters.properties.preferences');
+  assert.equal(diagnostic.providerRequestId, 'req_prod_400');
+  assert.equal(diagnostic.failureKind, 'http');
+  assert.equal(diagnostic.round, 1);
+  assert.equal(diagnostic.model, 'gpt-5.4-mini');
+  assert.equal(diagnostic.billed, false);
+  assert.equal(diagnostic.reservation, 'RELEASED');
+  const serialized = JSON.stringify(harness.logs);
+  assert.equal(serialized.includes('test-key-never-real'), false);
+  assert.equal(serialized.includes('secret123456'), false);
+  assert.equal(serialized.includes('Bearer sk-'), false);
+
+  const recovered = await harness.service.chat({ adminId: ADMIN_ID, message: 'Summarise again' });
+  assert.equal(recovered.message.content, 'Recovered answer.');
+  assert.equal(attempt, 2);
+  assert.equal(harness.usage.rows.length, 1);
+  assert.equal(harness.budgetLock.state.reservedCostUsd, 0);
+  assert.equal(harness.budgetLock.state.ownerId, null);
+});
+
+test('Manager AI keeps conservative accounting for timeout and 5xx failures while still releasing the reservation', async () => {
+  const timedOut = createHarness({
+    callModel: ({ config, instructions, input, tools, toolChoice, pricing }) => callManagerModel({
+      config,
+      instructions,
+      input,
+      tools,
+      toolChoice,
+      pricing,
+      fetchImpl: async () => {
+        // Simulates the AbortController timeout without waiting for the real timer.
+        const abortError = new Error('The operation was aborted');
+        abortError.name = 'AbortError';
+        throw abortError;
+      },
+    }),
+  });
+  await assert.rejects(
+    () => timedOut.service.chat({ adminId: ADMIN_ID, message: 'Slow?' }),
+    error => error.code === 'AI_MANAGER_TIMEOUT' && error.status === 504 && error.retryable === true
+  );
+  assert.equal(timedOut.usage.rows.length, 1);
+  assert.ok(timedOut.usage.rows[0].estimatedCostUsd > 0);
+  assert.equal(timedOut.usage.rows[0].usageEstimated, true);
+  assert.equal(timedOut.budgetLock.state.reservedCostUsd, 0);
+  assert.equal(timedOut.budgetLock.state.ownerId, null);
+  const timeoutLog = timedOut.logs.find(args => args[0] === '[AI MANAGER] provider request failed:');
+  assert.ok(timeoutLog);
+  assert.equal(timeoutLog[1].failureKind, 'timeout');
+  assert.equal(timeoutLog[1].timeoutMs, timedOut.config.timeoutMs);
+  assert.equal(timeoutLog[1].billed, 'unknown');
+  assert.equal(timeoutLog[1].reservation, 'RELEASED');
+  assert.equal(JSON.stringify(timedOut.logs).includes('test-key-never-real'), false);
+
+  let attempts = 0;
+  const serverError = createHarness({
+    configOverrides: { OPENAI_MAX_RETRIES: '1' },
+    callModel: ({ config, instructions, input, tools, toolChoice, pricing }) => callManagerModel({
+      config,
+      instructions,
+      input,
+      tools,
+      toolChoice,
+      pricing,
+      sleep: async () => {},
+      fetchImpl: async () => {
+        attempts += 1;
+        return fakeResponse({
+          status: 503,
+          requestId: `req_503_${attempts}`,
+          body: { error: { message: 'Service temporarily unavailable', type: 'server_error' } },
+        });
+      },
+    }),
+  });
+  await assert.rejects(
+    () => serverError.service.chat({ adminId: ADMIN_ID, message: 'Retry?' }),
+    error => error.code === 'AI_MANAGER_PROVIDER_ERROR' && error.status === 503 && error.retryable === true
+  );
+  assert.equal(attempts, 2);
+  assert.equal(serverError.usage.rows.length, 1);
+  assert.ok(serverError.usage.rows[0].estimatedCostUsd > 0);
+  assert.equal(serverError.budgetLock.state.reservedCostUsd, 0);
+  assert.equal(serverError.budgetLock.state.ownerId, null);
+  const serverLog = serverError.logs.find(args => args[0] === '[AI MANAGER] provider request failed:');
+  assert.ok(serverLog);
+  assert.equal(serverLog[1].httpStatus, 503);
+  assert.equal(serverLog[1].providerErrorType, 'server_error');
+  assert.equal(serverLog[1].attempts, 2);
+  assert.equal(serverLog[1].providerRequestId, 'req_503_2');
+  assert.equal(serverLog[1].reservation, 'RELEASED');
+});
+
+test('Manager AI reports and keeps the reservation when releasing it fails after a provider rejection', async () => {
+  const harness = createHarness({
+    budgetLockOptions: { failSettle: true },
+    callModel: ({ config, instructions, input, tools, toolChoice, pricing }) => callManagerModel({
+      config,
+      instructions,
+      input,
+      tools,
+      toolChoice,
+      pricing,
+      fetchImpl: async () => fakeResponse({
+        status: 400,
+        requestId: 'req_keep',
+        body: { error: { message: 'Invalid schema', type: 'invalid_request_error', code: 'invalid_json_schema' } },
+      }),
+    }),
+  });
+  await assert.rejects(
+    () => harness.service.chat({ adminId: ADMIN_ID, message: 'Reject?' }),
+    error => error.code === 'AI_MANAGER_PROVIDER_ERROR' && error.status === 502
+  );
+  assert.equal(harness.usage.rows.length, 0);
+  assert.ok(harness.budgetLock.state.reservedCostUsd > 0, 'failed release must keep the conservative reservation');
+  assert.equal(harness.budgetLock.state.ownerId, null);
+  const failureLog = harness.logs.find(args => args[0] === '[AI MANAGER] provider request failed:');
+  assert.ok(failureLog);
+  assert.equal(failureLog[1].reservation, 'RETAINED');
+  assert.equal(failureLog[1].providerErrorCode, 'invalid_json_schema');
+});
+
+test('Manager AI keeps the reservation and logs its state when usage accounting fails closed after a provider error', async () => {
+  const harness = createHarness({
+    budgetLockOptions: { failDebt: true },
+    script: [Object.assign(new Error('provider 500'), {
+      code: 'OPENAI_API_ERROR',
+      status: 500,
+      retryable: true,
+      failureKind: 'http',
+      attempts: 1,
+    })],
+  });
+  harness.usage.failCreate = true;
+  await assert.rejects(
+    () => harness.service.chat({ adminId: ADMIN_ID, message: 'Account?' }),
+    error => error.code === 'AI_BUDGET_ACCOUNTING_FAILED' && error.status === 503
+  );
+  assert.ok(harness.budgetLock.state.reservedCostUsd > 0);
+  assert.equal(harness.budgetLock.state.ownerId, null);
+  const failureLog = harness.logs.find(args => args[0] === '[AI MANAGER] provider request failed:');
+  assert.ok(failureLog);
+  assert.equal(failureLog[1].reservation, 'RETAINED');
+  assert.equal(failureLog[1].usageError, 'AI_BUDGET_ACCOUNTING_FAILED');
+  assert.equal(failureLog[1].httpStatus, 500);
+});
+
+test('Manager AI logs who holds a busy shared budget lease without exposing the owner token, and recovers after expiry', async () => {
+  const busy = createHarness({
+    budgetLockOptions: { busy: true },
+    script: [textResponse('no')],
+  });
+  busy.budgetLock.state.ownerId = 'ai-worker:private-owner-uuid-123';
+  busy.budgetLock.state.expiresAt = new Date('2026-09-23T12:02:00.000Z');
+  await assert.rejects(
+    () => busy.service.chat({ adminId: ADMIN_ID, message: 'Summary?' }),
+    error => error.code === 'AI_BUDGET_BUSY' && error.status === 503 && error.details.retryAfterSeconds === 5
+  );
+  const busyLog = busy.logs.find(args => args[0] === '[AI MANAGER] shared budget lease busy:');
+  assert.ok(busyLog, 'a busy shared lease must be logged');
+  assert.equal(busyLog[1].reason, 'BUDGET_LEASE_BUSY');
+  assert.equal(busyLog[1].holderKind, 'client-ai-worker');
+  assert.equal(busyLog[1].holderExpiresAt, '2026-09-23T12:02:00.000Z');
+  assert.equal(JSON.stringify(busy.logs).includes('private-owner-uuid-123'), false);
+  assert.equal(busy.modelCalls.length, 0);
+
+  // An expired lease left behind by a crashed process is taken over and released.
+  const stale = createHarness({ script: [textResponse('Recovered after stale lease.')] });
+  stale.budgetLock.state.ownerId = 'ai-worker:crashed-owner';
+  stale.budgetLock.state.expiresAt = new Date('2026-09-23T11:59:00.000Z');
+  const result = await stale.service.chat({ adminId: ADMIN_ID, message: 'Summary?' });
+  assert.equal(result.message.content, 'Recovered after stale lease.');
+  assert.equal(stale.budgetLock.state.ownerId, null);
+  assert.equal(stale.budgetLock.state.reservedCostUsd, 0);
 });
 

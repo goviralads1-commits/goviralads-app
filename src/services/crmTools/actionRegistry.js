@@ -186,17 +186,17 @@ function buildUpdateClientShape() {
 
 function buildUpdatePreferencesShape() {
   return {
-    emailNotifications: z.boolean().optional(),
-    inAppNotifications: z.boolean().optional(),
-    marketingEmails: z.boolean().optional(),
+    emailNotifications: z.boolean().nullable().optional(),
+    inAppNotifications: z.boolean().nullable().optional(),
+    marketingEmails: z.boolean().nullable().optional(),
   };
 }
 
 function createRegistryEmptyGuard(name, args) {
   if (name === 'propose_update_client') {
     const touched = UPDATE_CLIENT_FIELDS.filter(field => args[field.key] !== undefined);
-    const preferences = args.preferences || {};
-    const touchedPreferences = Object.keys(preferences).filter(key => preferences[key] !== undefined);
+    const preferences = withoutNulls(args.preferences);
+    const touchedPreferences = Object.keys(preferences);
     if (touched.length === 0 && touchedPreferences.length === 0) {
       throw crmError('INVALID_ARGUMENTS', 'Specify at least one field to change', 400);
     }
@@ -497,10 +497,9 @@ function createActionRegistry(deps = {}) {
         }
         if (args.status !== undefined) proposed.status = args.status;
 
-        const preferences = args.preferences || {};
+        const preferences = withoutNulls(args.preferences);
         const preferenceChanges = [];
         for (const key of Object.keys(preferences)) {
-          if (preferences[key] === undefined) continue;
           if (String(before[key]) !== String(preferences[key])) {
             preferenceChanges.push({
               field: `Preference: ${key}`,
@@ -531,11 +530,9 @@ function createActionRegistry(deps = {}) {
         for (const field of UPDATE_CLIENT_FIELDS) {
           if (args[field.key] !== undefined) patch[field.key] = String(args[field.key]).trim();
         }
-        if (args.preferences) {
-          patch.preferences = {};
-          for (const key of Object.keys(args.preferences)) {
-            if (args.preferences[key] !== undefined) patch.preferences[key] = args.preferences[key];
-          }
+        const preferences = withoutNulls(args.preferences);
+        if (Object.keys(preferences).length > 0) {
+          patch.preferences = preferences;
         }
 
         const { user, before, after } = await updateClientAccount({ userId: args.clientId, patch }, crmDeps);

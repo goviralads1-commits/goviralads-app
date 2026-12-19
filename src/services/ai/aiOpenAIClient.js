@@ -15,6 +15,18 @@ class AiOpenAIError extends Error {
     this.estimatedCostUsd = options.estimatedCostUsd || 0;
     this.usageEstimated = Boolean(options.usageEstimated);
     this.aiMeta = options.aiMeta || null;
+    // Additive, diagnostics-only fields. Existing callers that do not provide
+    // them keep their exact previous behaviour.
+    this.providerErrorType = options.providerErrorType || null;
+    this.providerErrorCode = options.providerErrorCode || null;
+    this.providerErrorParam = options.providerErrorParam || null;
+    this.providerErrorMessage = options.providerErrorMessage || null;
+    this.failureKind = options.failureKind || null;
+    this.unbilled = Boolean(options.unbilled);
+    this.timeoutMs = options.timeoutMs ?? null;
+    this.networkError = options.networkError || null;
+    this.attempts = options.attempts ?? null;
+    this.incompleteReason = options.incompleteReason || null;
   }
 }
 

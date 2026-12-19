@@ -193,14 +193,15 @@ const ACTION_PARAMETER_BUILDERS = Object.freeze({
       'New account status, or null to leave unchanged.'
     ),
     preferences: {
-      type: ['object', 'null'],
+      type: 'object',
       additionalProperties: false,
-      description: 'Notification preferences to change, or null to leave them unchanged.',
+      description: 'Notification preferences to change. Set every preference to null to leave it unchanged.',
       properties: {
         emailNotifications: { type: ['boolean', 'null'], description: 'Enable email notifications, or null to leave unchanged.' },
         inAppNotifications: { type: ['boolean', 'null'], description: 'Enable in-app notifications, or null to leave unchanged.' },
         marketingEmails: { type: ['boolean', 'null'], description: 'Enable marketing emails, or null to leave unchanged.' },
       },
+      required: ['emailNotifications', 'inAppNotifications', 'marketingEmails'],
     },
   }),
   propose_wallet_adjustment: () => ({

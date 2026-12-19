@@ -21,7 +21,7 @@ const { applyFocusToActionArgs, applyFocusToToolArgs, hasContextIds } = require(
 const { createSpendService } = require('./aiSpendService');
 const aiPricing = require('./aiPricing');
 const { detectLanguageStyle } = require('./aiPromptBuilder');
-const { callManagerModel, estimateManagerInputChars } = require('./managerOpenAIClient');
+const { callManagerModel, estimateManagerInputChars, sanitizeProviderMessage } = require('./managerOpenAIClient');
 const { createManagerRuntime, MANAGER_TOOL_SCOPE, MANAGER_TRANSPORT } = require('./managerRuntime');
 
 const OBJECT_ID_REGEX = /^[a-f\d]{24}$/i;
@@ -49,6 +49,15 @@ function toIdString(value) {
 
 function isObjectIdString(value) {
   return typeof value === 'string' && OBJECT_ID_REGEX.test(value);
+}
+
+// Only the lease holder family is logged; the full owner token stays private.
+function describeLeaseHolder(ownerId) {
+  const value = String(ownerId || '');
+  if (value.startsWith('ai-worker:')) return 'client-ai-worker';
+  if (value.startsWith('ai-manager:')) return 'manager-chat';
+  if (!value) return 'none';
+  return 'other';
 }
 
 function buildTitle(message) {
@@ -209,7 +218,25 @@ function createManagerService(overrides = {}) {
       await deps.AiBudgetLock.create({ _id: BUDGET_LEASE_ID, ...set });
       return { acquired: true, ownerId, expiresAt };
     } catch (error) {
-      if (error && error.code === 11000) return { acquired: false, reason: 'BUDGET_LEASE_BUSY' };
+      if (error && error.code === 11000) {
+        const busy = { acquired: false, reason: 'BUDGET_LEASE_BUSY' };
+        // Best-effort diagnostics only: read who holds the lease and until when.
+        try {
+          let holder = deps.AiBudgetLock.findOne({ _id: BUDGET_LEASE_ID });
+          if (holder && typeof holder.lean === 'function') holder = holder.lean();
+          if (holder && typeof holder.exec === 'function') holder = await holder.exec();
+          else if (holder && typeof holder.then === 'function') holder = await holder;
+          if (holder && typeof holder === 'object') {
+            busy.holderKind = describeLeaseHolder(holder.ownerId);
+            busy.holderExpiresAt = holder.expiresAt instanceof Date
+              ? holder.expiresAt.toISOString()
+              : (holder.expiresAt ? String(holder.expiresAt) : null);
+          }
+        } catch (readError) {
+          // Never let diagnostics change the busy outcome.
+        }
+        return busy;
+      }
       throw error;
     }
   }
@@ -353,18 +380,36 @@ function createManagerService(overrides = {}) {
     // durably stored (usage row or shared debt). If any write fails, the
     // reservation is intentionally left on the lock document so a restarted
     // process still counts the paid request against the shared budget.
+    const reservedAmount = Math.max(0, Number(reservedCostUsd) || 0);
     async function releaseReservation() {
-      const amount = Math.max(0, Number(reservedCostUsd) || 0);
-      if (!(amount > 0)) return;
-      if (!deps.spendService || typeof deps.spendService.releaseReservedCost !== 'function') return;
+      if (!(reservedAmount > 0)) return 'NONE';
+      if (!deps.spendService || typeof deps.spendService.releaseReservedCost !== 'function') return 'RETAINED';
       try {
-        const result = await deps.spendService.releaseReservedCost({ costUsd: amount });
+        const result = await deps.spendService.releaseReservedCost({ costUsd: reservedAmount });
         if (!result?.released) {
-          loggerError('[AI MANAGER] reservation release not confirmed; keeping reserved budget:', result?.reason || 'unknown');
+          loggerError('[AI MANAGER] reservation release not confirmed; keeping reserved budget:', {
+            reservation: 'RETAINED',
+            reason: result?.reason || 'unknown',
+          });
+          return 'RETAINED';
         }
+        return 'RELEASED';
       } catch (error) {
-        loggerError('[AI MANAGER] reservation release failed; keeping reserved budget:', error?.message || error);
+        loggerError('[AI MANAGER] reservation release failed; keeping reserved budget:', {
+          reservation: 'RETAINED',
+          reason: error?.message || String(error),
+        });
+        return 'RETAINED';
       }
+    }
+
+    // A provider 4xx rejection (other than a timeout/abort) was refused before
+    // inference and carries no billable usage. It must neither create a usage
+    // row nor consume the conservative fallback charge; only its own pre-call
+    // reservation is released.
+    if (source?.unbilled === true) {
+      const reservation = await releaseReservation();
+      return { recorded: false, skipped: 'unbilled', reservation };
     }
 
     const usage = source?.usage;
@@ -377,8 +422,8 @@ function createManagerService(overrides = {}) {
     const useFallback = !usage || (totalTokens <= 0 && explicitCost <= 0) || explicitCost <= 0;
     const estimatedCostUsd = useFallback ? Math.max(explicitCost, fallback) : explicitCost;
     if (!(estimatedCostUsd > 0)) {
-      await releaseReservation();
-      return;
+      const reservation = await releaseReservation();
+      return { recorded: false, reservation };
     }
     const usageDoc = useFallback && (!usage || totalTokens <= 0)
       ? { inputTokens: 0, outputTokens: 0, totalTokens: 0, cachedInputTokens: 0 }
@@ -404,8 +449,8 @@ function createManagerService(overrides = {}) {
     };
     try {
       await deps.AiManagerUsage.create(doc);
-      await releaseReservation();
-      return;
+      const reservation = await releaseReservation();
+      return { recorded: true, reservation };
     } catch (error) {
       loggerError('[AI MANAGER] usage record failed; recording shared budget debt:', error?.message || error);
     }
@@ -422,12 +467,41 @@ function createManagerService(overrides = {}) {
       }
     }
     if (debt && debt.persisted) {
-      await releaseReservation();
-      return;
+      const reservation = await releaseReservation();
+      return { recorded: false, debt: 'PERSISTED', reservation };
     }
     // Debt could not be persisted: leave the durable pre-call reservation in
     // place (it is at least the conservative maximum cost) and fail closed.
     throw new ManagerAiError('AI_BUDGET_ACCOUNTING_FAILED', 'AI usage could not be recorded; request cancelled to protect the shared budget.', 503, { retryable: true });
+  }
+
+  // Safe, structured provider diagnostics for server logs. Never includes the
+  // API key, authorization headers, prompts or CRM payloads.
+  function buildProviderDiagnostics(error, { config, round, reservation } = {}) {
+    const rawMessage = error?.providerErrorMessage || error?.message || '';
+    const httpStatus = error?.status ?? null;
+    let billed = 'unknown';
+    if (error?.unbilled === true) billed = false;
+    else if (httpStatus === 200) billed = true;
+    return {
+      code: error?.code || 'OPENAI_API_ERROR',
+      httpStatus,
+      providerErrorType: error?.providerErrorType || null,
+      providerErrorCode: error?.providerErrorCode || null,
+      providerErrorParam: error?.providerErrorParam || null,
+      providerMessage: sanitizeProviderMessage(rawMessage) || null,
+      providerRequestId: error?.requestId || null,
+      failureKind: error?.failureKind || null,
+      retryable: Boolean(error?.retryable),
+      attempts: error?.attempts ?? null,
+      timeoutMs: error?.timeoutMs ?? null,
+      networkError: error?.networkError || null,
+      incompleteReason: error?.incompleteReason || null,
+      model: config?.model || null,
+      round: Number(round) || null,
+      billed,
+      reservation: reservation || 'NONE',
+    };
   }
 
   function mapModelError(error) {
@@ -687,6 +761,13 @@ function createManagerService(overrides = {}) {
     }
     if (!lease.acquired) {
       if (lease.reason === 'BUDGET_LEASE_BUSY') {
+        loggerError('[AI MANAGER] shared budget lease busy:', {
+          reason: 'BUDGET_LEASE_BUSY',
+          holderKind: lease.holderKind || 'unknown',
+          holderExpiresAt: lease.holderExpiresAt || null,
+          now: nowDate.toISOString(),
+          retryAfterSeconds: 5,
+        });
         throw new ManagerAiError('AI_BUDGET_BUSY', 'Another AI request is using the shared budget lock. Please retry shortly.', 503, { retryable: true, retryAfterSeconds: 5 });
       }
       throw new ManagerAiError('AI_BUDGET_LOCK_UNAVAILABLE', 'AI budget lock is unavailable', 503, { retryable: true });
@@ -798,17 +879,33 @@ function createManagerService(overrides = {}) {
             pricing,
           });
         } catch (error) {
-          await recordUsage({
-            adminId: ownerId,
-            conversationId: conversation?._id || null,
+          const round = modelRounds + 1;
+          let usageOutcome;
+          try {
+            usageOutcome = await recordUsage({
+              adminId: ownerId,
+              conversationId: conversation?._id || null,
+              config,
+              prompt,
+              source: error,
+              nowDate: deps.now(),
+              toolRounds,
+              fallbackCostUsd: projectedMaxCostUsd,
+              reservedCostUsd: projectedMaxCostUsd,
+            });
+          } catch (usageError) {
+            // The reservation is deliberately retained when accounting fails closed.
+            loggerError('[AI MANAGER] provider request failed:', {
+              ...buildProviderDiagnostics(error, { config, round, reservation: 'RETAINED' }),
+              usageError: usageError?.code || 'AI_BUDGET_ACCOUNTING_FAILED',
+            });
+            throw usageError;
+          }
+          loggerError('[AI MANAGER] provider request failed:', buildProviderDiagnostics(error, {
             config,
-            prompt,
-            source: error,
-            nowDate: deps.now(),
-            toolRounds,
-            fallbackCostUsd: projectedMaxCostUsd,
-            reservedCostUsd: projectedMaxCostUsd,
-          });
+            round,
+            reservation: usageOutcome?.reservation || 'NONE',
+          }));
           throw mapModelError(error);
         }
         modelRounds += 1;
