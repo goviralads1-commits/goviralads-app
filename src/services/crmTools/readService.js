@@ -9,6 +9,10 @@ const taskFields = '_id clientId planId orderId title status progress progressMo
 const planFields = `${taskFields} categoryId isActivePlan visibility offerPrice creditCost upiPrice purchaseMode`;
 const walletFields = '_id clientId walletCredits subscriptionCredits subscriptionExpiresAt updatedAt';
 const orderFields = '_id orderId clientId orderStatus paymentStatus paymentMethod totalAmount createdAt updatedAt';
+// Everything an Admin needs in order to propose a task change without guessing:
+// the current assignment, the editable detail fields and the progress counters.
+const taskDetailFields = `${taskFields} progressTarget progressAchieved internalNotes specialInstructions assignedTo assignedUsers`;
+const planDetailFields = `${planFields} description publicNotes internalNotes deliveryDuration quantity progressTarget milestones planIncluded planExcluded planRevisions allowAssignedMilestoneEdit defaultAssignedUsers`;
 const clientView = row => ({ id: id(row._id), name: plainText(row.profile?.name, 120), status: row.status,
   createdAt: row.createdAt, updatedAt: row.updatedAt });
 const taskView = row => ({ id: id(row._id), clientId: id(row.clientId), planId: id(row.planId), orderId: id(row.orderId),
@@ -24,12 +28,39 @@ const orderView = row => ({ id: id(row._id), orderId: row.orderId, clientId: id(
 
 // Fixed, domain-specific queries only. No caller-supplied filters, projections,
 // model names, aggregation pipelines, URLs, or CRM write methods are accepted.
-function createReadService({ User, Task, Order, Wallet, WalletTransaction, reporting, config }) {
+function createReadService({ User, Task, Order, Wallet, WalletTransaction, reporting, config, PlanInquiry }) {
   const finish = query => query.maxTimeMS(config.queryTimeout).lean().exec();
   const activeClientFilter = { role: 'CLIENT', isDeleted: { $ne: true } };
   const tasksFilter = { isListedInPlans: { $ne: true }, isDeleted: { $ne: true } };
   const plansFilter = { isListedInPlans: true, clientId: null, isDeleted: { $ne: true } };
   const ordersFilter = { archivedAt: null };
+  // Mirrors the Plan Support workflow vocabulary in models/PlanInquiry.js.
+  const openInquiryFilter = { $in: ['OPEN', 'IN_PROGRESS', 'AWAITING_CLIENT'] };
+  async function resolveUserNames(ids) {
+    const unique = [...new Set(ids.map(value => value || '').filter(Boolean))];
+    if (!unique.length) return new Map();
+    const rows = await finish(User.find({ _id: { $in: unique } }).select('_id profile.name identifier'));
+    return new Map(rows.map(row => [id(row._id), plainText(row.profile?.name || row.identifier, 120)]));
+  }
+  function assignmentView(row, names) {
+    const member = userId => ({ id: userId, name: names.get(userId) || '(unknown user)' });
+    return {
+      assignedTo: id(row.assignedTo) ? member(id(row.assignedTo)) : null,
+      assignedUsers: (row.assignedUsers || []).map(user => ({ ...member(id(user.userId)), percentage: Number(user.percentage) || 0 })),
+    };
+  }
+  async function planUsage(planId) {
+    if (!PlanInquiry) {
+      const purchasedTasks = await Task.countDocuments({ planId, isListedInPlans: false })
+        .maxTimeMS(config.queryTimeout).exec();
+      return { purchasedTasks, openInquiries: null };
+    }
+    const [purchasedTasks, openInquiries] = await Promise.all([
+      Task.countDocuments({ planId, isListedInPlans: false }).maxTimeMS(config.queryTimeout).exec(),
+      PlanInquiry.countDocuments({ planId, status: openInquiryFilter }).maxTimeMS(config.queryTimeout).exec(),
+    ]);
+    return { purchasedTasks, openInquiries };
+  }
   async function requireClient(clientId) {
     const row = await finish(User.findOne({ ...activeClientFilter, _id: clientId }).select(clientFields));
     if (!row) throw crmError('NOT_FOUND', 'Client not found', 404);
@@ -73,9 +104,12 @@ function createReadService({ User, Task, Order, Wallet, WalletTransaction, repor
       return page(Task, filter, taskFields, args, taskView);
     },
     async get_task(args) {
-      const row = await getTask(args, `${taskFields} description publicNotes progressTarget`);
+      const row = await getTask(args, taskDetailFields);
+      const names = await resolveUserNames([id(row.assignedTo), ...(row.assignedUsers || []).map(user => id(user.userId))]);
       return { task: { ...taskView(row), description: plainText(row.description, 2000),
-        publicNotes: plainText(row.publicNotes, 1000), progressTarget: row.progressTarget } };
+        publicNotes: plainText(row.publicNotes, 1000), internalNotes: plainText(row.internalNotes, 1000),
+        specialInstructions: plainText(row.specialInstructions, 1000), progressTarget: row.progressTarget,
+        progressAchieved: row.progressAchieved, assignment: assignmentView(row, names) } };
     },
     async get_task_progress(args) {
       const row = await getTask(args, { ...Object.fromEntries(taskFields.split(' ').map(field => [field, 1])),
@@ -89,13 +123,30 @@ function createReadService({ User, Task, Order, Wallet, WalletTransaction, repor
     async list_plans(args) {
       const filter = { ...plansFilter };
       if (args.categoryId) filter.categoryId = args.categoryId;
+      if (args.isActivePlan !== undefined) filter.isActivePlan = args.isActivePlan;
+      if (args.search) {
+        const literal = args.search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        filter.title = { $regex: literal, $options: 'i' };
+      }
       return page(Task, filter, planFields, args, planView);
     },
     async get_plan(args) {
-      const row = await finish(Task.findOne({ ...plansFilter, _id: args.planId }).select(`${planFields} description publicNotes deliveryDuration`));
+      const row = await finish(Task.findOne({ ...plansFilter, _id: args.planId }).select(planDetailFields));
       if (!row) throw crmError('NOT_FOUND', 'Plan not found', 404);
+      const names = await resolveUserNames((row.defaultAssignedUsers || []).map(user => id(user.userId)));
       return { plan: { ...planView(row), description: plainText(row.description, 2000),
-        publicNotes: plainText(row.publicNotes, 1000), deliveryDuration: row.deliveryDuration } };
+        publicNotes: plainText(row.publicNotes, 1000), internalNotes: plainText(row.internalNotes, 1000),
+        deliveryDuration: row.deliveryDuration ?? null, quantity: row.quantity ?? null,
+        progressMode: row.progressMode, progressTarget: row.progressTarget ?? null,
+        allowAssignedMilestoneEdit: row.allowAssignedMilestoneEdit === true,
+        planIncluded: (row.planIncluded || []).slice(0, 30).map(item => plainText(item, 200)),
+        planExcluded: (row.planExcluded || []).slice(0, 30).map(item => plainText(item, 200)),
+        planRevisions: row.planRevisions ?? null,
+        milestoneCount: (row.milestones || []).length,
+        milestones: (row.milestones || []).slice(0, 20).map(m => ({ name: plainText(m.name, 120), percentage: m.percentage })),
+        defaultAssignedUsers: (row.defaultAssignedUsers || []).map(user => ({ ...({ id: id(user.userId), name: names.get(id(user.userId)) || '(unknown user)' }), percentage: Number(user.percentage) || 0 })),
+        usage: await planUsage(id(row._id)) },
+        note: 'usage counts referencing tasks and open Plan Support threads; a plan with purchases is archived rather than deleted.' };
     },
     async list_orders(args) {
       if (args.clientId) await requireClient(args.clientId);

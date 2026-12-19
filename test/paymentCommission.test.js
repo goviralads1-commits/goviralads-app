@@ -1063,8 +1063,16 @@ test('only the three verified payment events call the payment distributor', () =
   // Both admin completion paths use the shared eligibility gate.
   assert.equal(countOccurrences(admin, 'isPlanCommissionEligible(task)'), 2);
   assert.ok(!admin.includes("task.commissionSource !== 'PAYMENT'"));
-  // The generic task PATCH must never re-enable plan commission.
-  assert.ok(admin.includes('delete updates.commissionSource;'));
+  // The generic task PATCH must never re-enable plan commission. The strip now
+  // runs through the shared immutable-field list that the Admin route iterates
+  // and the Manager AI path imports, so the pin follows it: the route must clear
+  // every field in that list, and the list must still name commissionSource.
+  assert.ok(admin.includes('for (const field of TASK_IMMUTABLE_FIELDS) delete updates[field];'));
+  assert.match(
+    read('src/services/crmActions/taskActions.js'),
+    /const TASK_IMMUTABLE_FIELDS = Object\.freeze\(\[[^\]]*'commissionSource'/,
+    'commissionSource must stay in the shared immutable-field list',
+  );
 });
 
 test('credits-funded task creation is tagged at every wallet-deducting path', () => {

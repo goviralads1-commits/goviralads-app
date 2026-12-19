@@ -1,5 +1,14 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import api from '../services/api';
+import ManagerAiActionCard, { isTerminal as isTerminalAction } from './ManagerAiActionCard';
+import {
+  isRetainableFailure,
+  mergeActionRecords,
+  pendingProposalIds,
+  seedPendingRecords,
+  settledActionIds,
+  splitProposals,
+} from './managerActionState';
 import {
   EMPTY_FOCUS,
   FocusBar,
@@ -12,6 +21,8 @@ import {
 } from './ManagerAiContext';
 import './ManagerAiChat.css';
 import { useAutoGrowTextarea } from './chat/composerGrow';
+import useChatFullView from './chat/useChatFullView';
+import FullViewToggle from './chat/FullViewToggle';
 
 const MANAGER_BASE = '/admin/ai-manager';
 const CHAT_TIMEOUT_MS = 180000;
@@ -75,12 +86,34 @@ const ManagerAiChat = ({ onSwitchTab }) => {
   const [focus, setFocus] = useState(EMPTY_FOCUS);
   const [focusError, setFocusError] = useState('');
   const [savingFocus, setSavingFocus] = useState(false);
+  // Confirmation cards. `actionRecords` mirrors the backend audit queue keyed by
+  // action id, so a card only ever shows a status the server actually reported.
+  const [actionRecords, setActionRecords] = useState({});
+  const [actionHydrated, setActionHydrated] = useState(true);
+  const [busyActions, setBusyActions] = useState([]);
+  const [actionFeedback, setActionFeedback] = useState({});
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const [tokenView, setTokenView] = useState(0);
+  // actionId -> one-time confirmation token. Held in a ref so it is never part of
+  // `messages` or any persisted/state object: no chat history, no browser storage,
+  // no log line can carry it. Tokens are deleted as soon as they are spent.
+  const confirmTokensRef = useRef(new Map());
+  // Synchronous per-action claim, so two rapid clicks can never start two requests.
+  const inFlightRef = useRef(new Set());
   const messagesRef = useRef(null);
   const inputRef = useRef(null);
   const activeIdRef = useRef(null);
   const focusRef = useRef(EMPTY_FOCUS);
   const focusSeqRef = useRef(0);
+  // Full View reuses the shared Support-chat hook: it only adds a class to the
+  // existing shell element, so the conversation, the Focus selection, the pending
+  // action cards and the unsent draft all survive entering and leaving it.
+  const shellRef = useRef(null);
+  const { fullView, toggleFullView, className: fullViewClass } = useChatFullView(shellRef);
   const contextData = useManagerContextData();
+  // Re-derived whenever the token map is bumped, so the render can ask "does this
+  // card still have a usable token?" without the token itself reaching React state.
+  const tokenIds = useMemo(() => new Set(confirmTokensRef.current.keys()), [tokenView]);
   // The Manager AI composer grows with the typed question up to the same cap as the
   // other Support composers, then scrolls inside the box and resets when sent.
   useAutoGrowTextarea(inputRef, input, 42, 140);
@@ -219,6 +252,188 @@ const ManagerAiChat = ({ onSwitchTab }) => {
     } : prev));
   };
 
+  // ---------------------------------------------------------------------------
+  // Change confirmation. The card status always comes from the backend audit
+  // queue; the one-time token never leaves confirmTokensRef until it is spent.
+  // ---------------------------------------------------------------------------
+
+  const noteFor = useCallback((actionId, feedback) => {
+    setActionFeedback(prev => {
+      const next = { ...prev };
+      if (feedback) next[actionId] = feedback;
+      else delete next[actionId];
+      return next;
+    });
+  }, []);
+
+  const applyRecord = useCallback((record) => {
+    if (!record || !record.id) return;
+    setActionRecords(prev => ({ ...prev, [record.id]: record }));
+    // A settled action can never run again, so its token is destroyed for good.
+    if (isTerminalAction(record.status) && confirmTokensRef.current.delete(record.id)) {
+      setTokenView(value => value + 1);
+    }
+  }, []);
+
+  // After a confirm or a cancel the card state is re-read from the server, so it
+  // reports what the CRM actually did rather than what we hoped.
+  const refreshAction = useCallback(async (actionId) => {
+    try {
+      const response = await api.get(`${MANAGER_BASE}/actions/${encodeURIComponent(actionId)}`);
+      applyRecord(response.data?.action);
+    } catch (err) {
+      // A failed re-read must not contradict the settled record the mutation
+      // response already carried.
+    }
+  }, [applyRecord]);
+
+  // The chat response is the only carrier of the one-time token. splitProposals
+  // hands back the two halves separately: records go to state, tokens go to the ref.
+  const collectProposalTokens = useCallback((liveProposals) => {
+    const { records, tokens } = splitProposals(liveProposals);
+    const freshIds = Object.keys(tokens);
+    if (freshIds.length > 0) {
+      for (const actionId of freshIds) confirmTokensRef.current.set(actionId, tokens[actionId]);
+      setTokenView(value => value + 1);
+    }
+    if (Object.keys(records).length > 0) {
+      setActionRecords(prev => seedPendingRecords(prev, records));
+      setNowTick(Date.now());
+    }
+  }, []);
+
+  // One lock per action id, taken synchronously before the first await, so a
+  // double click can never queue a second confirmation.
+  const withActionLock = useCallback(async (actionId, worker) => {
+    if (!actionId || inFlightRef.current.has(actionId)) return;
+    inFlightRef.current.add(actionId);
+    setBusyActions(prev => (prev.includes(actionId) ? prev : [...prev, actionId]));
+    noteFor(actionId, null);
+    try {
+      await worker();
+    } finally {
+      inFlightRef.current.delete(actionId);
+      setBusyActions(prev => prev.filter(id => id !== actionId));
+      setNowTick(Date.now());
+    }
+  }, [noteFor]);
+
+  const confirmProposal = useCallback(async (actionId, password) => {
+    await withActionLock(actionId, async () => {
+      const token = confirmTokensRef.current.get(actionId);
+      if (typeof token !== 'string' || !token) {
+        noteFor(actionId, { tone: 'warn', text: 'This browser no longer holds the one-time token. Ask for a fresh one, then confirm.' });
+        return;
+      }
+      // Spend it before the request leaves: whatever comes back, this token is dead.
+      confirmTokensRef.current.delete(actionId);
+      setTokenView(value => value + 1);
+      try {
+        const body = { token };
+        if (password) body.password = password;
+        const response = await api.post(`${MANAGER_BASE}/actions/${encodeURIComponent(actionId)}/confirm`, body);
+        applyRecord(response.data?.action);
+        await refreshAction(actionId);
+      } catch (err) {
+        // A pre-claim rejection (rate limit / unusable audit store) left the action
+        // pending, so the token is still good. Anything else burns it.
+        if (isRetainableFailure(err?.response?.data?.code)) {
+          confirmTokensRef.current.set(actionId, token);
+          setTokenView(value => value + 1);
+        }
+        await refreshAction(actionId);
+        noteFor(actionId, { tone: 'danger', text: safeErrorMessage(err, 'The change was not applied. Nothing was confirmed.') });
+      }
+    });
+  }, [applyRecord, noteFor, refreshAction, withActionLock]);
+
+  const cancelProposal = useCallback(async (actionId) => {
+    await withActionLock(actionId, async () => {
+      try {
+        const response = await api.post(`${MANAGER_BASE}/actions/${encodeURIComponent(actionId)}/cancel`, {
+          reason: 'cancelled from the confirmation card',
+        });
+        applyRecord(response.data?.action);
+        await refreshAction(actionId);
+        noteFor(actionId, { tone: 'ok', text: 'Cancelled. Nothing was written to the CRM.' });
+      } catch (err) {
+        await refreshAction(actionId);
+        noteFor(actionId, { tone: 'danger', text: safeErrorMessage(err, 'The change could not be cancelled. Nothing was applied.') });
+      }
+    });
+  }, [applyRecord, noteFor, refreshAction, withActionLock]);
+
+  const reissueProposalToken = useCallback(async (actionId) => {
+    await withActionLock(actionId, async () => {
+      try {
+        const response = await api.post(`${MANAGER_BASE}/actions/${encodeURIComponent(actionId)}/token`, {});
+        const fresh = response.data?.confirmToken;
+        if (typeof fresh === 'string' && fresh) {
+          // Only the previous token is invalidated; the change still needs a
+          // separate, explicit Confirm.
+          confirmTokensRef.current.set(actionId, fresh);
+          setTokenView(value => value + 1);
+          noteFor(actionId, { tone: 'ok', text: 'A fresh one-time token is ready. Press Confirm to apply the change.' });
+        }
+        await refreshAction(actionId);
+      } catch (err) {
+        await refreshAction(actionId);
+        noteFor(actionId, { tone: 'danger', text: safeErrorMessage(err, 'A new confirmation token could not be issued. Nothing was changed.') });
+      }
+    });
+  }, [noteFor, refreshAction, withActionLock]);
+
+  // Re-read the audit queue whenever the opened conversation changes, so a card
+  // restored from history shows its real state instead of the state it had when
+  // the preview was first drawn.
+  useEffect(() => {
+    if (!activeConversationId) {
+      setActionHydrated(true);
+      return undefined;
+    }
+    if (status && status.actionsEnabled === false) {
+      setActionHydrated(true);
+      return undefined;
+    }
+    let discarded = false;
+    setActionHydrated(false);
+    (async () => {
+      try {
+        const response = await api.get(`${MANAGER_BASE}/actions`, {
+          params: { conversationId: activeConversationId, limit: 50 },
+        });
+        if (discarded) return;
+        const rows = Array.isArray(response.data?.actions) ? response.data.actions : [];
+        // The audit queue is the authority for this conversation, so its rows
+        // replace the local map. Anything already settled loses its token.
+        for (const actionId of settledActionIds(rows)) {
+          if (confirmTokensRef.current.delete(actionId)) setTokenView(value => value + 1);
+        }
+        setActionRecords(mergeActionRecords(null, rows));
+        setActionFeedback({});
+      } catch (err) {
+        // Unreachable queue: fall back to the preview payload and let the
+        // Confirm call itself be the authority.
+        if (!discarded) setActionRecords({});
+      } finally {
+        if (!discarded) setActionHydrated(true);
+      }
+    })();
+    return () => { discarded = true; };
+  }, [activeConversationId, status?.actionsEnabled]);
+
+  // The countdown only needs to breathe while something is still awaiting a decision.
+  const hasPendingProposal = useMemo(
+    () => pendingProposalIds(messages, actionRecords).length > 0,
+    [messages, actionRecords]
+  );
+
+  useEffect(() => {
+    if (!hasPendingProposal) return undefined;
+    const timer = setInterval(() => setNowTick(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [hasPendingProposal]);
+
   const sendMessage = async (textOverride) => {
     const text = String(textOverride !== undefined ? textOverride : input).trim();
     if (!text || sending || savingFocus) return;
@@ -254,6 +469,7 @@ const ManagerAiChat = ({ onSwitchTab }) => {
       }
       const response = await api.post(`${MANAGER_BASE}/chat`, payload, { timeout: CHAT_TIMEOUT_MS });
       const data = response.data || {};
+      collectProposalTokens(data.proposals);
       setMessages(prev => {
         const withoutTemp = prev.filter(item => item.id !== tempId);
         const next = [...withoutTemp];
@@ -291,9 +507,12 @@ const ManagerAiChat = ({ onSwitchTab }) => {
   const maxChars = status?.limits?.maxMessageChars || 2000;
   const activeConversation = conversations.find(item => item.id === activeConversationId) || null;
   const focusActive = hasFocus(focus);
+  // Admin actions stay invisible until the backend says they are switched on, so a
+  // disabled environment renders exactly the read-only chat it did before.
+  const actionsEnabled = status?.actionsEnabled === true;
 
   return (
-    <div className="ma-shell">
+    <div ref={shellRef} className={`ma-shell${fullViewClass}`}>
       <div className="ma-topbar">
         <div className="ma-title-row">
           <div className="ma-title-wrap">
@@ -310,12 +529,17 @@ const ManagerAiChat = ({ onSwitchTab }) => {
             {showInfo ? (
               <div className="ma-info-pop" role="dialog" aria-label="Manager AI information">
                 <div className="ma-info-line">
-                  Read-only CRM assistant for the Main Admin
+                  {actionsEnabled
+                    ? 'CRM assistant with change previews for the Main Admin'
+                    : 'Read-only CRM assistant for the Main Admin'}
                   {status?.model ? ` · ${status.model}` : ''}
                   {status?.tools ? ` · ${status.tools} read tools` : ''}
+                  {actionsEnabled && status?.actionTools ? ` · ${status.actionTools} proposal tools` : ''}
                 </div>
                 <div className="ma-footnote">
-                  Read-only: Manager AI can look up CRM records but cannot change, approve, refund or send anything.
+                  {actionsEnabled
+                    ? 'Nothing is written until you press Confirm on a preview card. Manager AI only proposes; the backend re-checks your confirmation.'
+                    : 'Read-only: Manager AI can look up CRM records but cannot change, approve, refund or send anything.'}
                 </div>
               </div>
             ) : null}
@@ -333,6 +557,8 @@ const ManagerAiChat = ({ onSwitchTab }) => {
               </button>
             ) : null}
           </div>
+          {/* Esc or the same button restores the normal view; nothing is remounted. */}
+          <FullViewToggle fullView={fullView} onToggle={toggleFullView} />
         </div>
         {statusError ? <div className="ma-banner ma-banner-error">{statusError}</div> : null}
         {disabled && !statusError ? (
@@ -449,6 +675,33 @@ const ManagerAiChat = ({ onSwitchTab }) => {
                         ))}
                       </div>
                     ) : null}
+                    {!isUser && Array.isArray(message.meta?.proposals) && message.meta.proposals.length > 0 ? (
+                      actionsEnabled ? (
+                        <div className="ma-actions">
+                          {message.meta.proposals.map(proposal => (proposal && proposal.actionId ? (
+                            <ManagerAiActionCard
+                              key={proposal.actionId}
+                              proposal={proposal}
+                              record={actionRecords[proposal.actionId] || null}
+                              tokenAvailable={tokenIds.has(proposal.actionId)}
+                              busy={busyActions.includes(proposal.actionId)}
+                              hydrated={actionHydrated}
+                              now={nowTick}
+                              feedback={actionFeedback[proposal.actionId] || null}
+                              onConfirm={confirmProposal}
+                              onCancel={cancelProposal}
+                              onReissue={reissueProposalToken}
+                            />
+                          ) : null))}
+                        </div>
+                      ) : (
+                        <div className="ma-action ma-action-muted">
+                          <div className="ma-action-note">
+                            A change was previewed here, but admin actions are switched off in this environment, so it cannot be confirmed.
+                          </div>
+                        </div>
+                      )
+                    ) : null}
                     <div className="ma-msg-time">{formatTime(message.createdAt)}</div>
                   </div>
                 </div>
@@ -493,7 +746,9 @@ const ManagerAiChat = ({ onSwitchTab }) => {
             </div>
           </div>
           <div className="ma-footnote">
-            Read-only: Manager AI can look up CRM records but cannot change, approve, refund or send anything.
+            {actionsEnabled
+              ? 'Nothing is written until you press Confirm on a preview card. Manager AI only proposes; the backend re-checks your confirmation.'
+              : 'Read-only: Manager AI can look up CRM records but cannot change, approve, refund or send anything.'}
           </div>
         </section>
       </div>

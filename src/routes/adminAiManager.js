@@ -5,9 +5,14 @@
 //
 // STRICT MAIN ADMIN ONLY. The parent admin router already applies
 // authenticateJWT + requireAdmin; this router additionally enforces the
-// DB-backed requireMainAdminAccount guard. Manager AI is a separate,
-// read-only conversational assistant with its own conversation history,
-// prompt and tool loop; it never touches the client AI draft review inbox.
+// DB-backed requireMainAdminAccount guard. Manager AI is a separate
+// conversational assistant with its own conversation history, prompt and tool
+// loop; it never touches the client AI draft review inbox.
+//
+// The /actions/* endpoints manage the confirmation queue for admin write
+// proposals. They are reachable only while AI_MANAGER_ACTIONS_ENABLED is set,
+// and the CRM mutation itself happens exclusively on POST /actions/:id/confirm -
+// deterministic authenticated code with no model involvement.
 // =============================================================================
 
 const express = require('express');
@@ -20,10 +25,17 @@ function defaultService() {
   return require('../services/ai/managerService');
 }
 
+function defaultActionService() {
+  return require('../services/ai/managerActions');
+}
+
 function createAdminAiManagerRouter(dependencies = {}) {
   const router = express.Router();
   const guard = dependencies.requireMainAdminAccount || defaultRequireMainAdminAccount();
   const service = dependencies.service || defaultService();
+  const actions = dependencies.actions || defaultActionService();
+  const actionsEnabled = dependencies.actionsEnabled
+    || (() => { try { return Boolean(service.actionsEnabled && service.actionsEnabled()); } catch (error) { return false; } });
 
   router.use(express.json({ limit: '32kb', inflate: false }));
   router.use((req, res, next) => {
@@ -47,8 +59,30 @@ function createAdminAiManagerRouter(dependencies = {}) {
         ...(err.details || {}),
       });
     }
+    // Action service failures use the shared CRM error shape.
+    if (err && err.isCrmToolError) {
+      return res.status(err.status || 400).json({ error: err.message, code: err.code });
+    }
     console.error('[AI MANAGER] unexpected error:', err?.message || err);
     return res.status(500).json({ error: 'Manager AI request failed', code: 'AI_MANAGER_INTERNAL_ERROR' });
+  }
+
+  function refuseIfActionsDisabled(res) {
+    if (actionsEnabled()) return false;
+    res.status(503).json({
+      error: 'Admin actions are not enabled on this deployment',
+      code: 'AI_MANAGER_ACTIONS_DISABLED',
+    });
+    return true;
+  }
+
+  function readBody(req, allowedKeys) {
+    const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+    const unknown = Object.keys(body).filter(key => !allowedKeys.has(key));
+    if (unknown.length > 0) {
+      return { error: `Only ${Array.from(allowedKeys).join(', ')} are accepted` };
+    }
+    return { body };
   }
 
   // GET /admin/ai-manager/status — enabled state, shared budget and remaining cap
@@ -87,7 +121,7 @@ function createAdminAiManagerRouter(dependencies = {}) {
     }
   });
 
-  // POST /admin/ai-manager/chat — ask Manager AI (read-only CRM tools only)
+  // POST /admin/ai-manager/chat — ask Manager AI (CRM read tools + change proposals)
   router.post('/chat', async (req, res) => {
     try {
       const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
@@ -127,6 +161,94 @@ function createAdminAiManagerRouter(dependencies = {}) {
         adminId: req.mainAdmin.id,
         conversationId: req.params.conversationId,
         context: body.context,
+      });
+      return res.status(200).json(result);
+    } catch (err) {
+      return handleError(res, err);
+    }
+  });
+
+  // GET /admin/ai-manager/actions — the Admin's own proposal/audit queue.
+  // Never returns a confirmation token.
+  router.get('/actions', async (req, res) => {
+    try {
+      if (refuseIfActionsDisabled(res)) return undefined;
+      const result = await actions.listActions({
+        adminId: req.mainAdmin.id,
+        conversationId: req.query.conversationId,
+        limit: req.query.limit,
+      });
+      return res.status(200).json(result);
+    } catch (err) {
+      return handleError(res, err);
+    }
+  });
+
+  // GET /admin/ai-manager/actions/:actionId — one owner-scoped action record
+  router.get('/actions/:actionId', async (req, res) => {
+    try {
+      if (refuseIfActionsDisabled(res)) return undefined;
+      const result = await actions.getAction({
+        adminId: req.mainAdmin.id,
+        actionId: req.params.actionId,
+      });
+      return res.status(200).json(result);
+    } catch (err) {
+      return handleError(res, err);
+    }
+  });
+
+  // POST /admin/ai-manager/actions/:actionId/confirm
+  // The ONLY endpoint in Manager AI that can change CRM data. It requires the
+  // one-time token issued with the preview, so a chat message alone can never
+  // confirm anything. `password` is a confirm-time secret: it is forwarded to
+  // the CRM operation once and is never stored on the action record.
+  router.post('/actions/:actionId/confirm', async (req, res) => {
+    try {
+      if (refuseIfActionsDisabled(res)) return undefined;
+      const { body, error } = readBody(req, new Set(['token', 'password']));
+      if (error) return res.status(400).json({ error, code: 'INVALID_REQUEST' });
+      const secrets = {};
+      if (typeof body.password === 'string' && body.password) secrets.password = body.password;
+      const result = await actions.confirmAction({
+        adminId: req.mainAdmin.id,
+        actionId: req.params.actionId,
+        token: typeof body.token === 'string' ? body.token : null,
+        secrets,
+      });
+      return res.status(200).json(result);
+    } catch (err) {
+      return handleError(res, err);
+    }
+  });
+
+  // POST /admin/ai-manager/actions/:actionId/cancel — drop a pending proposal
+  router.post('/actions/:actionId/cancel', async (req, res) => {
+    try {
+      if (refuseIfActionsDisabled(res)) return undefined;
+      const { body, error } = readBody(req, new Set(['reason']));
+      if (error) return res.status(400).json({ error, code: 'INVALID_REQUEST' });
+      const result = await actions.cancelAction({
+        adminId: req.mainAdmin.id,
+        actionId: req.params.actionId,
+        reason: typeof body.reason === 'string' ? body.reason : '',
+      });
+      return res.status(200).json(result);
+    } catch (err) {
+      return handleError(res, err);
+    }
+  });
+
+  // POST /admin/ai-manager/actions/:actionId/token — reissue a lost token. This
+  // invalidates the previous token and still does not execute anything.
+  router.post('/actions/:actionId/token', async (req, res) => {
+    try {
+      if (refuseIfActionsDisabled(res)) return undefined;
+      const { body, error } = readBody(req, new Set());
+      if (error) return res.status(400).json({ error, code: 'INVALID_REQUEST' });
+      const result = await actions.reissueToken({
+        adminId: req.mainAdmin.id,
+        actionId: req.params.actionId,
       });
       return res.status(200).json(result);
     } catch (err) {

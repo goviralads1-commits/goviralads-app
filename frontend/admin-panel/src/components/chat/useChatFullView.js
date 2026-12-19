@@ -25,6 +25,28 @@ export default function useChatFullView(rootRef) {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [fullView]);
 
+  // Full View is a whole-viewport workspace: the page behind must not scroll,
+  // and its scrollbar must not narrow the overlay by a gutter. The global
+  // stylesheet forces overflow on html/body with !important, so the lock has to
+  // be inline !important too, and the previous inline values are handed back on
+  // exit.
+  useEffect(() => {
+    if (!fullView) return undefined;
+    const nodes = [document.documentElement, document.body];
+    const previous = nodes.map((node) => ({
+      node,
+      value: node.style.getPropertyValue('overflow'),
+      priority: node.style.getPropertyPriority('overflow'),
+    }));
+    nodes.forEach((node) => node.style.setProperty('overflow', 'hidden', 'important'));
+    return () => {
+      previous.forEach(({ node, value, priority }) => {
+        if (value) node.style.setProperty('overflow', value, priority);
+        else node.style.removeProperty('overflow');
+      });
+    };
+  }, [fullView]);
+
   // The root is kept as tall as the *visual* viewport whenever that matters: while
   // full view is on, and while a text field inside the chat is focused. A mobile
   // keyboard does not shrink 100dvh on iOS, so without the pin the composer would

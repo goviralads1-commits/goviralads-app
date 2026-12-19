@@ -14,6 +14,32 @@ const toolCallSchema = new mongoose.Schema(
   { _id: false }
 );
 
+// Render copy of a pending admin action preview. It is display data only: the
+// confirmation token lives solely on the AiManagerAction record as a digest and
+// is handed to the browser in the live chat response, never stored here.
+const proposalCardSchema = new mongoose.Schema(
+  {
+    actionId: { type: String, required: true, maxlength: 24 },
+    action: { type: String, required: true, maxlength: 60 },
+    riskLevel: { type: String, enum: ['LOW', 'HIGH'], default: 'HIGH' },
+    summary: { type: String, default: '', maxlength: 400 },
+    changes: {
+      type: [
+        {
+          field: { type: String, maxlength: 80 },
+          from: { type: String, maxlength: 300 },
+          to: { type: String, maxlength: 300 },
+        },
+      ],
+      default: [],
+    },
+    impact: { type: mongoose.Schema.Types.Mixed, default: () => ({}) },
+    expiresAt: { type: Date, default: null },
+    reused: { type: Boolean, default: false },
+  },
+  { _id: false }
+);
+
 const aiManagerMessageSchema = new mongoose.Schema(
   {
     conversationId: {
@@ -40,6 +66,7 @@ const aiManagerMessageSchema = new mongoose.Schema(
       inputTokens: { type: Number, default: 0 },
       outputTokens: { type: Number, default: 0 },
       toolRounds: { type: Number, default: 0 },
+      proposals: { type: [proposalCardSchema], default: [] },
     },
   },
   { timestamps: true }

@@ -13,6 +13,18 @@ const root = path.resolve(__dirname, '..');
 const read = file => fs.readFileSync(path.join(root, file), 'utf8');
 const ADMIN = 'src/routes/admin.js';
 
+// The generic task PATCH enforces its guards through the shared field lists and
+// validators in crmActions/taskActions.js, which the Manager AI action path
+// imports as well. The handler sandbox is handed the real exports, so these
+// tests prove the route refuses exactly the fields production refuses instead
+// of maintaining a second copy of the list that can drift out of sync.
+const {
+  TASK_IMMUTABLE_FIELDS,
+  TASK_FINANCIAL_FIELDS,
+  TASK_COMPLETED_BLOCKED_FIELDS,
+  assignmentValidationError,
+} = require('../src/services/crmActions/taskActions');
+
 const ID = {
   order: 'a'.repeat(24),
   task: 'b'.repeat(24),
@@ -148,6 +160,8 @@ function fixture({ order = null, task = null, paymentTx = null, refundTx = null 
     createNotification: async payload => { calls.notifications.push(payload); },
     pushNotificationService: { sendToUser: async (userId, payload) => { calls.pushes.push({ userId, payload }); } },
     reverseCommissionForTask: async (id, reason) => { calls.commissionReversals.push({ id, reason }); },
+    TASK_IMMUTABLE_FIELDS, TASK_FINANCIAL_FIELDS, TASK_COMPLETED_BLOCKED_FIELDS,
+    assignmentValidationError,
     require: name => {
       if (name === '../models/Wallet') return Wallet;
       if (name === '../models/WalletTransaction') return WalletTransaction;
@@ -1180,15 +1194,26 @@ test('manual admin credit grants still credit the selected pool', async () => {
   const Wallet = {
     findOne: () => ({ exec: async () => wallet }),
     findByIdAndUpdate: async (id, update) => { increments.push(plain(update)); return { ...wallet, ...update.$inc }; },
+    // D1 moved the balance change into a single conditional update keyed by a
+    // filter rather than an id, so the double has to accept that shape. The
+    // assertion below still proves the pool selection through `increments`.
+    findOneAndUpdate: async (filter, update) => { increments.push(plain(update)); return { ...wallet, ...update.$inc }; },
   };
   const WalletTransaction = {
     create: async doc => { writes.push(doc); return { ...doc, _id: ID.refund, createdAt: new Date(0) }; },
   };
+  const createNotification = async payload => { notifications.push(payload); };
+  // The route delegates the mutation to the extracted wallet service, which the
+  // AI action path calls too. The same fakes are handed to that service so this
+  // still proves the real pool selection, ledger row and client notification.
+  const { applyWalletAdjustment, WalletActionError } = require('../src/services/crmActions/walletActions');
   const handler = loadHandler('post', '/wallets/:clientId/adjust', {
     User, Wallet, WalletTransaction,
     ROLES: { CLIENT: 'CLIENT' },
-    createNotification: async payload => { notifications.push(payload); },
+    createNotification,
     TRANSACTION_TYPES, NOTIFICATION_TYPES, ENTITY_TYPES,
+    WalletActionError,
+    applyWalletAdjustment: input => applyWalletAdjustment(input, { User, Wallet, WalletTransaction, createNotification }),
   });
   const res = response();
   await handler({
@@ -1474,11 +1499,16 @@ test('admin UI only promises refunds that the server can issue', () => {
   assert.match(tasks, /approvalRefundInfo\.charged > 0 && !approvalRefundInfo\.hasSourceSplit/);
   assert.doesNotMatch(tasks, /Number\(approvalModal\.task\?\.creditsUsed\) > 0/);
 
-  // Credit fields are derived state: a generic edit must reject them.
+  // Credit fields are derived state: a generic edit must reject them. The list
+  // lives in the shared guard module now, so the pin checks both halves: the
+  // exported list still covers every credit/refund field, and the route refuses
+  // every field that list contains rather than a hardcoded handful.
   const update = routeSource('patch', '/tasks/:taskId');
   for (const field of ['creditsUsed', 'subscriptionCreditsUsed', 'walletCreditsUsed', 'creditsRefunded', 'creditsRefundedAt']) {
-    assert.match(update, new RegExp(`'${field}'`), `${field} must be in the protected list`);
+    assert.ok(TASK_FINANCIAL_FIELDS.includes(field), `${field} must be in the protected list`);
   }
+  assert.match(update, /TASK_FINANCIAL_FIELDS\.filter\(field => updates\[field\] !== undefined\)/);
+  assert.match(update, /if \(attemptedFinancialFields\.length > 0\)/);
   assert.ok(
     update.indexOf('attemptedFinancialFields') < update.indexOf('Object.keys(updates).forEach'),
     'the financial guard must run before the generic field apply',

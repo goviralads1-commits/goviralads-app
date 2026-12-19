@@ -2,6 +2,22 @@ const express = require('express');
 const mongoose = require('mongoose');
 const Wallet = require('../models/Wallet');
 const creditLots = require('../services/creditLotService');
+// Extracted wallet/client business operations. Shared verbatim with the Manager
+// AI action layer so an AI-confirmed change and this HTTP endpoint run one and
+// the same implementation (same pattern already used for commissionService).
+const { applyWalletAdjustment, WalletActionError } = require('../services/crmActions/walletActions');
+const { createClientAccount, updateClientAccount, ClientActionError } = require('../services/crmActions/clientActions');
+// Task guard sets shared with the Manager AI action layer. The route keeps its own
+// control flow; it only stops re-listing the protected fields by hand, so a rule
+// added for the AI cannot silently diverge from the Admin panel.
+const {
+  TASK_COMPLETED_BLOCKED_FIELDS,
+  TASK_FINANCIAL_FIELDS,
+  TASK_IMMUTABLE_FIELDS,
+  assignmentValidationError,
+  validateTaskCreation,
+} = require('../services/crmActions/taskActions');
+const { validatePlanCreation } = require('../services/crmActions/planActions');
 const { WalletTransaction, TRANSACTION_TYPES } = require('../models/WalletTransaction');
 const { RechargeRequest, RECHARGE_STATUS } = require('../models/RechargeRequest');
 const { Task, TASK_STATUS } = require('../models/Task');
@@ -237,89 +253,35 @@ router.post('/wallets/:clientId/adjust', async (req, res) => {
       return res.status(403).json({ error: 'Access denied: Only main admin can adjust wallets' });
     }
 
-    if (creditAmount === undefined || creditAmount === null) {
-      return res.status(400).json({ error: 'credits is required' });
-    }
+    try {
+      const applied = await applyWalletAdjustment({
+        clientId,
+        credits: creditAmount,
+        description,
+        isHidden,
+        targetPool,
+      });
 
-    if (typeof creditAmount !== 'number' || creditAmount === 0) {
-      return res.status(400).json({ error: 'credits must be a non-zero number' });
-    }
-
-    if (!description || typeof description !== 'string' || description.trim().length === 0) {
-      return res.status(400).json({ error: 'description is required and must be a non-empty string' });
-    }
-
-    const client = await User.findById(clientId).exec();
-
-    if (!client || client.role !== ROLES.CLIENT) {
-      return res.status(404).json({ error: 'Client not found' });
-    }
-
-    const wallet = await Wallet.findOne({ clientId }).exec();
-
-    if (!wallet) {
-      return res.status(404).json({ error: 'Wallet not found for this client' });
-    }
-
-    // Determine which pool to adjust
-    const pool = targetPool === 'subscription' ? 'subscriptionCredits' : 'walletCredits';
-    const currentValue = wallet[pool] || 0;
-    
-    // Safety: don't allow negative credits
-    if (currentValue + creditAmount < 0) {
-      return res.status(400).json({ error: 'Insufficient credits for this adjustment' });
-    }
-
-    // Atomic update
-    const updatedWallet = await Wallet.findByIdAndUpdate(
-      wallet._id,
-      { $inc: { [pool]: creditAmount } },
-      { new: true }
-    );
-
-    const transaction = await WalletTransaction.create({
-      walletId: wallet._id,
-      type: TRANSACTION_TYPES.ADMIN_ADJUSTMENT,
-      amount: 0,
-      credits: creditAmount,
-      description: description.trim(),
-      isHidden: isHidden === true,
-      referenceId: null,
-    });
-
-    // Only notify if NOT hidden
-    if (!isHidden) {
-      try {
-        await createNotification({
-          recipientId: clientId,
-          type: NOTIFICATION_TYPES.WALLET_ADJUSTED,
-          title: 'Credits Adjusted',
-          message: `Your credits were adjusted by ${creditAmount > 0 ? '+' : ''}${creditAmount}. Reason: ${description.trim()}`,
-          relatedEntity: {
-            entityType: ENTITY_TYPES.WALLET,
-            entityId: wallet._id,
-          },
-          notifyByPush: true,
-        });
-      } catch (err) {
-        console.error('Failed to notify client of wallet adjustment:', err.message);
+      return res.status(200).json({
+        clientId: applied.client._id.toString(),
+        clientIdentifier: applied.client.identifier,
+        walletCredits: applied.wallet.walletCredits,
+        subscriptionCredits: applied.wallet.subscriptionCredits,
+        adjustment: {
+          id: applied.transaction._id.toString(),
+          credits: applied.transaction.credits,
+          pool: applied.pool,
+          isHidden: applied.transaction.isHidden,
+          description: applied.transaction.description,
+          createdAt: applied.transaction.createdAt,
+        },
+      });
+    } catch (err) {
+      if (err instanceof WalletActionError) {
+        return res.status(err.status).json({ error: err.message });
       }
+      return res.status(500).json({ error: 'Failed to adjust wallet credits' });
     }
-
-    return res.status(200).json({
-      clientId: client._id.toString(),
-      clientIdentifier: client.identifier,
-      walletCredits: updatedWallet.walletCredits,
-      subscriptionCredits: updatedWallet.subscriptionCredits,
-      adjustment: {
-        id: transaction._id.toString(),
-        credits: transaction.credits,
-        pool: pool,
-        isHidden: transaction.isHidden,
-        description: transaction.description,
-        createdAt: transaction.createdAt,
-      },
-    });
   } catch (err) {
     return res.status(500).json({ error: 'Failed to adjust wallet credits' });
   }
@@ -1651,13 +1613,7 @@ router.patch('/tasks/:taskId', async (req, res) => {
     const updates = req.body || {};
     
     // Safety: Remove sensitive or immutable fields
-    delete updates._id;
-    delete updates.clientId; // Client is fixed once assigned
-    delete updates.assignedBy;
-    // INTERNAL: the commission source is fixed at creation (PLAN / PAYMENT /
-    // CREDITS). A generic edit must never re-enable plan commission on a
-    // credits-funded or already-commissioned purchase.
-    delete updates.commissionSource;
+    for (const field of TASK_IMMUTABLE_FIELDS) delete updates[field];
 
     // FINANCIAL GUARD: the per-pool deduction snapshot and the refund marker
     // are written only by the purchase, assignment and refund flows. A generic
@@ -1665,14 +1621,7 @@ router.patch('/tasks/:taskId', async (req, res) => {
     // rejected for credits that were never deducted. Reject the request instead
     // of silently dropping the fields so the attempt is visible. This runs on
     // the route itself, so it applies to every caller, including sub-admins.
-    const financialFields = [
-      'creditsUsed',
-      'subscriptionCreditsUsed',
-      'walletCreditsUsed',
-      'creditsRefunded',
-      'creditsRefundedAt',
-    ];
-    const attemptedFinancialFields = financialFields.filter(field => updates[field] !== undefined);
+    const attemptedFinancialFields = TASK_FINANCIAL_FIELDS.filter(field => updates[field] !== undefined);
     if (attemptedFinancialFields.length > 0) {
       return res.status(400).json({
         error: `Cannot modify ${attemptedFinancialFields.join(', ')} through task editing. These fields are written only by the purchase and refund flows.`,
@@ -1698,8 +1647,7 @@ router.patch('/tasks/:taskId', async (req, res) => {
 
     // Safety: block financial/assignment field edits on completed tasks
     if (task.status === 'COMPLETED') {
-      const blockedFields = ['assignedUsers', 'assignedTo', 'commissionValue', 'commissionType', 'commissionBaseAmount', 'defaultCommissionRoles', 'costBreakdown'];
-      const attempted = blockedFields.filter(f => updates[f] !== undefined);
+      const attempted = TASK_COMPLETED_BLOCKED_FIELDS.filter(f => updates[f] !== undefined);
       if (attempted.length > 0) {
         return res.status(400).json({ error: `Cannot modify ${attempted.join(', ')} on completed tasks.` });
       }
@@ -1712,11 +1660,8 @@ router.patch('/tasks/:taskId', async (req, res) => {
 
     // Phase 1: assignedUsers validation on PATCH
     if (updates.assignedUsers && Array.isArray(updates.assignedUsers) && updates.assignedUsers.length > 0) {
-      const totalPct = updates.assignedUsers.reduce((sum, u) => sum + (Number(u.percentage) || 0), 0);
-      if (totalPct > 100) return res.status(400).json({ error: 'VALIDATION FAILED: assignedUsers total percentage cannot exceed 100.' });
-      for (const u of updates.assignedUsers) {
-        if ((Number(u.percentage) || 0) < 0) return res.status(400).json({ error: 'VALIDATION FAILED: assignedUsers percentage cannot be negative.' });
-      }
+      const shareError = assignmentValidationError(updates.assignedUsers);
+      if (shareError) return res.status(400).json({ error: shareError });
     }
 
     // Step 3: defaultAssignedUsers validation on PATCH (plan edit)
@@ -2702,154 +2647,23 @@ router.post('/tasks/assign', async (req, res) => {
     if (isListedInPlans === true) {
       console.log('--- VALIDATING PLAN ---');
       
-      // 1. Plan Required Fields
-      if (!title || title.trim().length === 0) return res.status(400).json({ error: 'PLAN VALIDATION FAILED: Title is required for marketplace listings.' });
-      // PRICING: two independent denominations.
-      //   Base Price (INR)      -> upiPrice    (optional; no conversion)
-      //   Offer Price (Credits) -> offerPrice  (also becomes creditCost on new plans)
-      // Never derive one from the other.
-      let planUpiPrice = null;
-      if (upiPrice !== undefined && upiPrice !== null && upiPrice !== '') {
-        const parsedUpiPrice = Number(upiPrice);
-        if (!Number.isFinite(parsedUpiPrice) || parsedUpiPrice < 1
-          || Math.abs(parsedUpiPrice * 100 - Math.round(parsedUpiPrice * 100)) > 0.000001) {
-          return res.status(400).json({ error: 'PLAN VALIDATION FAILED: Base Price must be at least ₹1 with no more than two decimal places.' });
-        }
-        planUpiPrice = parsedUpiPrice;
+      // 1. - 2f. Required fields, the two independent price denominations, the
+      // forbidden scheduling fields and every default team / cost / commission-role
+      // rule come from the same validator the Manager AI plan action uses, which
+      // also returns the exact document body to store. Keeping one copy means an
+      // AI-proposed listing can never be priced or shaped differently from this form.
+      let planDocument;
+      try {
+        planDocument = validatePlanCreation(payload);
+      } catch (err) {
+        // The validator reports the route's own wording and status; anything else
+        // is a genuine server fault and keeps falling through to the crash handler.
+        if (!err || Number(err.status) !== 400) throw err;
+        return res.status(400).json({ error: err.message });
       }
 
-      let planOfferPrice;
-      if (offerPrice !== undefined && offerPrice !== null && offerPrice !== '') {
-        const parsedOfferPrice = Number(offerPrice);
-        if (!Number.isFinite(parsedOfferPrice) || parsedOfferPrice <= 0) {
-          return res.status(400).json({ error: 'PLAN VALIDATION FAILED: Offer Price must be a positive number of credits.' });
-        }
-        planOfferPrice = parsedOfferPrice;
-      }
-
-      // New plans take creditCost from the validated Offer Price. Existing plans
-      // are untouched by this branch because it only runs on create.
-      const planCreditCost = planOfferPrice !== undefined ? planOfferPrice : Number(creditCost);
-      if (!Number.isFinite(planCreditCost) || planCreditCost < 0) {
-        return res.status(400).json({ error: 'PLAN VALIDATION FAILED: Offer Price (credits) is required for marketplace listings.' });
-      }
-      if (!progressTarget || progressTarget <= 0) return res.status(400).json({ error: 'PLAN VALIDATION FAILED: Progress Target Goal is required for marketplace listings.' });
-
-      // 2. Plan Forbidden Fields
-      if (clientId) return res.status(400).json({ error: 'PLAN VALIDATION FAILED: Product listings cannot have a clientId. Use TASK mode for client assignments.' });
-      if (startDate) return res.status(400).json({ error: 'PLAN VALIDATION FAILED: Product listings cannot have a startDate. They are evergreen products.' });
-      if (endDate) return res.status(400).json({ error: 'PLAN VALIDATION FAILED: Product listings cannot have an endDate. They are evergreen products.' });
-
-      // 2b. Validate defaultAssignedUsers (Plan default commission)
-      if (defaultAssignedUsers && Array.isArray(defaultAssignedUsers) && defaultAssignedUsers.length > 0) {
-        const seenIds = new Set();
-        const totalPct = defaultAssignedUsers.reduce((sum, u) => sum + (Number(u.percentage) || 0), 0);
-        if (totalPct > 100) return res.status(400).json({ error: 'PLAN VALIDATION FAILED: defaultAssignedUsers total percentage cannot exceed 100.' });
-        for (const u of defaultAssignedUsers) {
-          if ((Number(u.percentage) || 0) < 0) return res.status(400).json({ error: 'PLAN VALIDATION FAILED: defaultAssignedUsers percentage cannot be negative.' });
-          if (seenIds.has(u.userId)) return res.status(400).json({ error: 'PLAN VALIDATION FAILED: Duplicate userId in defaultAssignedUsers.' });
-          if (u.userId) seenIds.add(u.userId);
-        }
-      }
-      // 2c. Validate defaultCostBreakdown
-      if (defaultCostBreakdown) {
-        if ((Number(defaultCostBreakdown.expenses) || 0) < 0 || (Number(defaultCostBreakdown.tax) || 0) < 0 || (Number(defaultCostBreakdown.other) || 0) < 0) {
-          return res.status(400).json({ error: 'PLAN VALIDATION FAILED: defaultCostBreakdown values cannot be negative.' });
-        }
-      }
-
-      // 2d. Validate defaultCommissionRoles
-      if (defaultCommissionRoles && Array.isArray(defaultCommissionRoles) && defaultCommissionRoles.length > 0) {
-        const totalPct = defaultCommissionRoles.reduce((sum, r) => sum + (Number(r.percentage) || 0), 0);
-        if (totalPct > 100) return res.status(400).json({ error: 'PLAN VALIDATION FAILED: Commission roles total percentage cannot exceed 100.' });
-        for (const r of defaultCommissionRoles) {
-          if (!r.role || !r.role.trim()) return res.status(400).json({ error: 'PLAN VALIDATION FAILED: Commission role name cannot be empty.' });
-          if ((Number(r.percentage) || 0) < 0) return res.status(400).json({ error: 'PLAN VALIDATION FAILED: Commission role percentage cannot be negative.' });
-        }
-      }
-
-      // 2e. Validate deliveryDuration (working-day deadline system) — optional,
-      // positive whole working days. Legacy plans may omit it entirely.
-      let planDeliveryDuration = null;
-      if (deliveryDuration !== undefined && deliveryDuration !== null && deliveryDuration !== '') {
-        planDeliveryDuration = Number(deliveryDuration);
-        if (!Number.isInteger(planDeliveryDuration) || planDeliveryDuration < 1) {
-          return res.status(400).json({ error: 'PLAN VALIDATION FAILED: Delivery Time must be a positive whole number of working days.' });
-        }
-      }
-
-      // 2f. Validate the optional plan content lists and revision count. These
-      // are informational only, never purchase commitments; empty stays empty
-      // so existing plans keep working without invented values.
-      const normalizePlanItems = (value) => (Array.isArray(value) ? value : [])
-        .map(item => String(item || '').trim())
-        .filter(Boolean)
-        .slice(0, 30);
-      const planIncludedItems = normalizePlanItems(planIncluded);
-      const planExcludedItems = normalizePlanItems(planExcluded);
-      let planRevisionCount = null;
-      if (planRevisions !== undefined && planRevisions !== null && planRevisions !== '') {
-        planRevisionCount = Number(planRevisions);
-        if (!Number.isInteger(planRevisionCount) || planRevisionCount < 0) {
-          return res.status(400).json({ error: 'PLAN VALIDATION FAILED: Revisions must be a whole number of zero or more.' });
-        }
-      }
-
-      // 3. Create Plan
-      const plan = await Task.create({
-        clientId: null,
-        title: title.trim(),
-        description: description || '',
-        creditCost: planCreditCost,
-        creditsUsed: 0, 
-        priority: priority || 'Medium',
-        startDate: null, 
-        endDate: null,   
-        publicNotes: publicNotes || '',
-        internalNotes: internalNotes || '',
-        progressMode: progressMode || 'AUTO',
-        progress: 0,
-        progressAchieved: 0,
-        status: 'LISTED',
-        assignedBy: adminId,
-        quantity: quantity !== undefined ? Number(quantity) : undefined,
-        showQuantityToClient: showQuantityToClient !== undefined ? showQuantityToClient : true,
-        showCreditsToClient: showCreditsToClient !== undefined ? showCreditsToClient : true,
-        isListedInPlans: true,
-        isActivePlan: false,
-        targetClients: (Array.isArray(targetClients) && targetClients.length > 0) ? targetClients : null,
-        featureImage: featureImage || undefined,
-        planMedia: planMedia || undefined,
-        offerPrice: planOfferPrice,
-        upiPrice: planUpiPrice,
-        originalPrice: originalPrice !== undefined && originalPrice !== '' ? Number(originalPrice) : undefined,
-        countdownEndDate: countdownEndDate ? new Date(countdownEndDate) : undefined,
-        progressTarget: Number(progressTarget) || 100,
-        milestones: milestones || [],
-        autoCompletionCap: Number(autoCompletionCap) || 100,
-        categoryId: categoryId || null,
-        // PLAN CONFIG FEATURES
-        visibility: visibility || 'PUBLIC',
-        allowedClients: visibility === 'SELECTED' ? (allowedClients || []) : [],
-        requireLink: requireLink || false,
-        requireCustomInput: requireCustomInput || false,
-        customInputLabel: customInputLabel || '',
-        customInputPlaceholder: customInputPlaceholder || '',
-        // PLAN DEFAULT COMMISSION & COST (Step 3)
-        ...(defaultAssignedUsers && Array.isArray(defaultAssignedUsers) && defaultAssignedUsers.length > 0 ? { defaultAssignedUsers: defaultAssignedUsers.filter(u => u.userId && u.percentage > 0) } : {}),
-        // Default only for new tasks created from this Plan. Existing Tasks
-        // retain their independent override value.
-        allowAssignedMilestoneEdit: allowAssignedMilestoneEdit === true,
-        ...(defaultCommissionRoles && Array.isArray(defaultCommissionRoles) && defaultCommissionRoles.length > 0 ? { defaultCommissionRoles: defaultCommissionRoles.filter(r => r.role && r.role.trim() && r.percentage > 0) } : {}),
-        ...(defaultCostBreakdown ? { defaultCostBreakdown } : {}),
-        // WORKING-DAY DEADLINE SYSTEM: plan delivery duration (null = legacy, no auto deadline)
-        deliveryDuration: planDeliveryDuration,
-        deliveryDurationUnit: 'WORKING_DAYS',
-        // PLAN CONTENT: admin-entered scope and revision commitment (empty by default)
-        planIncluded: planIncludedItems,
-        planExcluded: planExcludedItems,
-        planRevisions: planRevisionCount
-      });
+      // 3. Create Plan. assignedBy is the verified actor, never a payload field.
+      const plan = await Task.create({ ...planDocument, assignedBy: adminId });
 
       console.log('[FORENSIC] ========== PLAN CREATED ==========');
       console.log('[FORENSIC] PLAN ID:', plan._id.toString());
@@ -2864,24 +2678,12 @@ router.post('/tasks/assign', async (req, res) => {
     // --- HARD BRANCH: TASK (EXECUTION INSTANCE) ---
     console.log('--- VALIDATING TASK ---');
     
-    // 1. Task Required Fields
-    if (!clientId) return res.status(400).json({ error: 'TASK VALIDATION FAILED: Client ID is required for execution instances.' });
-    if (!title || title.trim().length === 0) return res.status(400).json({ error: 'TASK VALIDATION FAILED: Title is required.' });
-    if (!startDate) return res.status(400).json({ error: 'TASK VALIDATION FAILED: Start Date is required for execution.' });
-    if (creditCost === undefined || creditCost === null) return res.status(400).json({ error: 'TASK VALIDATION FAILED: Credit Cost is required.' });
-
-    // 2. Task Forbidden Fields
-    if (isActivePlan === true) return res.status(400).json({ error: 'TASK VALIDATION FAILED: Execution instances cannot be marked as Active Plans.' });
+    // 1. + 2. + 2b. Required fields, forbidden fields and the assignment share
+    // rules now come from one shared guard, also used by the Manager AI action,
+    // so an AI-proposed creation cannot skip a check the Admin form enforces.
+    const taskValidationError = validateTaskCreation({ clientId, title, startDate, creditCost, isActivePlan, assignedUsers });
+    if (taskValidationError) return res.status(400).json({ error: taskValidationError });
     // planMedia is allowed on tasks if cloned from a plan
-
-    // 2b. assignedUsers validation (Phase 1 - light)
-    if (assignedUsers && Array.isArray(assignedUsers) && assignedUsers.length > 0) {
-      const totalPct = assignedUsers.reduce((sum, u) => sum + (Number(u.percentage) || 0), 0);
-      if (totalPct > 100) return res.status(400).json({ error: 'VALIDATION FAILED: assignedUsers total percentage cannot exceed 100.' });
-      for (const u of assignedUsers) {
-        if ((Number(u.percentage) || 0) < 0) return res.status(400).json({ error: 'VALIDATION FAILED: assignedUsers percentage cannot be negative.' });
-      }
-    }
 
     // 2. Client & Wallet Validation
     const client = await User.findById(clientId).exec();
@@ -5722,77 +5524,25 @@ router.post('/users', async (req, res) => {
 
     const { identifier, password, role, status, name, phone, company } = req.body;
 
-    // Validation
-    if (!identifier || !identifier.trim()) {
-      return res.status(400).json({ error: 'Email/Identifier is required' });
-    }
-    if (!password || password.length < 6) {
-      return res.status(400).json({ error: 'Password must be at least 6 characters' });
-    }
-    if (!role || ![ROLES.CLIENT, ROLES.ADMIN].includes(role)) {
-      return res.status(400).json({ error: 'Valid role is required (CLIENT or ADMIN)' });
-    }
-    
-    // Validate status if provided
-    const userStatus = status && ['ACTIVE', 'SUSPENDED', 'DISABLED'].includes(status) ? status : 'ACTIVE';
+    try {
+      const { user } = await createClientAccount({ identifier, password, role, status, name, phone, company });
 
-    // Check if user already exists (exclude soft-deleted users)
-    const existingUser = await User.findOne({ 
-      identifier: identifier.trim().toLowerCase(),
-      isDeleted: { $ne: true }  // Ignore deleted users
-    }).exec();
-    if (existingUser) {
-      return res.status(400).json({ error: 'User with this email/identifier already exists' });
-    }
-
-    // Also check if there's a soft-deleted user with same identifier and fix them
-    // This handles users deleted before the email-release fix was deployed
-    const deletedUserWithSameEmail = await User.findOne({
-      identifier: identifier.trim().toLowerCase(),
-      isDeleted: true
-    }).exec();
-    if (deletedUserWithSameEmail) {
-      // Release the email from the deleted user
-      deletedUserWithSameEmail.originalIdentifier = deletedUserWithSameEmail.identifier;
-      deletedUserWithSameEmail.identifier = `deleted_${Date.now()}_${deletedUserWithSameEmail.identifier}`;
-      await deletedUserWithSameEmail.save();
-      console.log(`[USER CREATE] Released email from deleted user: ${deletedUserWithSameEmail.originalIdentifier}`);
-    }
-
-    // Hash password
-    const passwordHash = await hashPassword(password);
-
-    // Create user
-    const user = await User.create({
-      identifier: identifier.trim().toLowerCase(),
-      passwordHash,
-      role,
-      status: userStatus,
-      profile: {
-        name: name?.trim() || '',
-        phone: phone?.trim() || '',
-        company: company?.trim() || '',
-      },
-    });
-
-    // Create wallet for client
-    if (role === ROLES.CLIENT) {
-      await Wallet.create({
-        clientId: user._id,
-        balance: 0,
+      return res.status(201).json({
+        success: true,
+        user: {
+          id: user._id.toString(),
+          identifier: user.identifier,
+          role: user.role,
+          status: user.status,
+          name: user.profile?.name || '',
+        },
       });
+    } catch (err) {
+      if (err instanceof ClientActionError) {
+        return res.status(err.status).json({ error: err.message });
+      }
+      throw err;
     }
-
-    return res.status(201).json({
-      success: true,
-      user: {
-        id: user._id.toString(),
-        identifier: user.identifier,
-        role: user.role,
-        status: user.status,
-        name: user.profile?.name || '',
-      },
-    });
   } catch (err) {
     console.error('Failed to create user:', err);
     return res.status(500).json({ error: 'Failed to create user' });
@@ -5886,49 +5636,30 @@ router.patch('/users/:userId', async (req, res) => {
     const { userId } = req.params;
     const { identifier, status, name, phone, photoUrl, company, designation, timezone, language, preferences, defaultUploadFolder } = req.body || {};
 
-    const user = await User.findById(userId).exec();
-    if (!user) {
-      return res.status(404).json({ error: 'User not found' });
+    try {
+      const { user } = await updateClientAccount({
+        userId,
+        patch: { identifier, status, name, phone, photoUrl, company, designation, timezone, language, preferences, defaultUploadFolder },
+      });
+
+      return res.status(200).json({
+        success: true,
+        user: {
+          id: user._id.toString(),
+          identifier: user.identifier,
+          role: user.role,
+          status: user.status,
+          profile: user.profile,
+          preferences: user.preferences,
+          defaultUploadFolder: user.defaultUploadFolder || '',
+        },
+      });
+    } catch (err) {
+      if (err instanceof ClientActionError) {
+        return res.status(err.status).json({ error: err.message });
+      }
+      throw err;
     }
-
-    // Update fields
-    if (identifier !== undefined) user.identifier = identifier.trim();
-    if (status !== undefined && ['ACTIVE', 'SUSPENDED', 'DISABLED'].includes(status)) {
-      user.status = status;
-    }
-    if (name !== undefined) user.profile.name = name.trim();
-    if (phone !== undefined) user.profile.phone = phone.trim();
-    if (photoUrl !== undefined) user.profile.photoUrl = photoUrl || null;
-    if (company !== undefined) user.profile.company = company.trim();
-    if (designation !== undefined) user.profile.designation = designation.trim();
-    if (timezone !== undefined) user.profile.timezone = timezone;
-    if (language !== undefined) user.profile.language = language;
-
-    if (preferences) {
-      if (preferences.emailNotifications !== undefined) user.preferences.emailNotifications = preferences.emailNotifications;
-      if (preferences.inAppNotifications !== undefined) user.preferences.inAppNotifications = preferences.inAppNotifications;
-      if (preferences.marketingEmails !== undefined) user.preferences.marketingEmails = preferences.marketingEmails;
-    }
-
-    // Default upload folder (Phase 4B+)
-    if (defaultUploadFolder !== undefined) {
-      user.defaultUploadFolder = defaultUploadFolder.trim();
-    }
-
-    await user.save();
-
-    return res.status(200).json({
-      success: true,
-      user: {
-        id: user._id.toString(),
-        identifier: user.identifier,
-        role: user.role,
-        status: user.status,
-        profile: user.profile,
-        preferences: user.preferences,
-        defaultUploadFolder: user.defaultUploadFolder || '',
-      },
-    });
   } catch (err) {
     console.error('Failed to update user:', err);
     return res.status(500).json({ error: 'Failed to update user' });

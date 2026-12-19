@@ -1,9 +1,13 @@
 'use strict';
 
-// Manager AI conversational service (Main Admin, read-only CRM MVP).
+// Manager AI conversational service (Main Admin CRM assistant).
 // Separate from the client AI draft worker: own conversation history, own
 // prompt and own tool-calling loop. Shares the model config, OpenAI API key,
 // the global AiBudgetLock lease and the combined daily/monthly spend caps.
+//
+// Read tools are always available. Write capability is opt-in per deployment
+// through AI_MANAGER_ACTIONS_ENABLED; even when enabled the model can only
+// create a PENDING proposal, never mutate the CRM (see managerActions.js).
 
 const { randomUUID } = require('crypto');
 const { AiManagerConversation } = require('../../models/AiManagerConversation');
@@ -11,9 +15,9 @@ const { AiManagerMessage } = require('../../models/AiManagerMessage');
 const { AiManagerUsage } = require('../../models/AiManagerUsage');
 const { AiBudgetLock, BUDGET_LEASE_ID } = require('../../models/AiBudgetLock');
 const { getManagerConfig } = require('./managerConfig');
-const { getManagerPrompt, buildManagerContextInstructions } = require('./managerPrompt');
-const { TOOL_NAME_SET, buildManagerTools, stripNullArguments } = require('./managerToolCatalog');
-const { applyFocusToToolArgs, hasContextIds } = require('./managerContextResolver');
+const { buildManagerActionContextInstructions, buildManagerContextInstructions, getManagerPrompt } = require('./managerPrompt');
+const { ACTION_TOOL_NAME_SET, TOOL_NAME_SET, buildManagerTools, stripNullArguments } = require('./managerToolCatalog');
+const { applyFocusToActionArgs, applyFocusToToolArgs, hasContextIds } = require('./managerContextResolver');
 const { createSpendService } = require('./aiSpendService');
 const aiPricing = require('./aiPricing');
 const { detectLanguageStyle } = require('./aiPromptBuilder');
@@ -21,6 +25,9 @@ const { callManagerModel, estimateManagerInputChars } = require('./managerOpenAI
 const { createManagerRuntime, MANAGER_TOOL_SCOPE, MANAGER_TRANSPORT } = require('./managerRuntime');
 
 const OBJECT_ID_REGEX = /^[a-f\d]{24}$/i;
+// The proposal executor refuses anything else; kept here so the dispatch site is
+// explicit about which scope each tool family runs under.
+const MANAGER_ACTION_SCOPE = 'crm.action';
 
 class ManagerAiError extends Error {
   constructor(code, message, status = 400, details = {}) {
@@ -118,6 +125,7 @@ function formatMessage(doc) {
       inputTokens: Number(meta.inputTokens) || 0,
       outputTokens: Number(meta.outputTokens) || 0,
       toolRounds: Number(meta.toolRounds) || 0,
+      proposals: Array.isArray(meta.proposals) ? meta.proposals : [],
     },
     createdAt: source.createdAt || null,
   };
@@ -134,6 +142,7 @@ function createManagerService(overrides = {}) {
     getPrompt: overrides.getPrompt || getManagerPrompt,
     buildTools: overrides.buildTools || buildManagerTools,
     runtime: overrides.runtime || createManagerRuntime(),
+    actions: overrides.actions !== undefined ? overrides.actions : null,
     callModel: overrides.callModel || callManagerModel,
     getModelPricing: overrides.getModelPricing || (model => aiPricing.getModelPricing(model)),
     logger: overrides.logger || console,
@@ -158,6 +167,18 @@ function createManagerService(overrides = {}) {
     } catch (error) {
       // Logging must never break a request.
     }
+  }
+
+  // The action service is built lazily and only when the deployment opts into
+  // write proposals, so the shipped read-only configuration keeps its exact
+  // existing behaviour and never touches the AiManagerAction collection.
+  let lazyActionService = null;
+  function resolveActionService() {
+    if (deps.actions) return deps.actions;
+    if (!lazyActionService) {
+      lazyActionService = require('./managerActions').createManagerActionService();
+    }
+    return lazyActionService;
   }
 
   function buildBudgetLeaseOwnerId() {
@@ -230,12 +251,24 @@ function createManagerService(overrides = {}) {
     } catch (error) {
       toolCount = 0;
     }
+    const actionsEnabled = Boolean(config.actionsEnabled);
+    let actionToolCount = 0;
+    if (actionsEnabled) {
+      try {
+        actionToolCount = deps.buildTools(deps.runtime.registry, resolveActionService().registry).length - toolCount;
+      } catch (error) {
+        actionToolCount = 0;
+      }
+    }
     return {
       enabled: config.enabled,
       runnable: config.runnable,
       model: config.model,
       promptVersion: config.promptVersion,
-      readOnly: true,
+      // True while every tool is a read; false once proposals are exposed.
+      readOnly: !actionsEnabled,
+      actionsEnabled,
+      actionTools: actionToolCount,
       tools: toolCount,
       limits: {
         dailyBudgetUsd: config.dailyBudgetUsd,
@@ -244,6 +277,10 @@ function createManagerService(overrides = {}) {
         maxMessageChars: config.maxMessageChars,
         maxHistoryMessages: config.maxHistoryMessages,
         requestsPerMinute: config.requestsPerMinute,
+        ...(actionsEnabled ? {
+          actionProposalsPerMinute: config.actionProposalsPerMinute,
+          actionConfirmationWindowMs: config.actionConfirmationWindowMs,
+        } : {}),
       },
       spend: {
         dayCostUsd: spend.dayCostUsd,
@@ -448,8 +485,72 @@ function createManagerService(overrides = {}) {
     return { conversation: formatted, context: formatted.context, labels: resolved?.labels || null };
   }
 
+  // Proposal tools are the only write-adjacent surface. Their result is split:
+  // `output` goes back into the model input, the confirmation token and the
+  // preview card go only to the Admin's browser via the chat response.
+  async function runProposalTool({ call, actionService, ownerId, requestId, conversationId, focusContext, executedTools, proposals }) {
+    if (!actionService || typeof actionService.getProposalExecutor !== 'function') {
+      const payload = { error: { code: 'ACTIONS_UNAVAILABLE', message: 'Admin actions are unavailable right now. Nothing was changed.' } };
+      executedTools.push({ name: call.name, ok: false, code: 'ACTIONS_UNAVAILABLE' });
+      return payload;
+    }
+    let args = null;
+    try {
+      args = JSON.parse(call.arguments === '' ? '{}' : call.arguments);
+    } catch (error) {
+      args = null;
+    }
+    if (!args || typeof args !== 'object' || Array.isArray(args)) {
+      const payload = { error: { code: 'INVALID_ARGUMENTS', message: 'Action arguments must be a JSON object.' } };
+      executedTools.push({ name: call.name, ok: false, code: 'INVALID_ARGUMENTS' });
+      return payload;
+    }
+    const scoped = applyFocusToActionArgs(call.name, args, focusContext);
+    if (!scoped.ok) {
+      executedTools.push({ name: call.name, ok: false, code: scoped.error.code });
+      return { error: scoped.error };
+    }
+    try {
+      const executeProposal = actionService.getProposalExecutor(ownerId);
+      const proposal = await executeProposal(call.name, stripNullArguments(scoped.args), {
+        userId: ownerId,
+        scope: MANAGER_ACTION_SCOPE,
+        transport: MANAGER_TRANSPORT,
+        conversationId,
+        requestId,
+      });
+      const output = proposal?.output || null;
+      if (output && output.actionId) {
+        proposals.push({
+          actionId: output.actionId,
+          action: output.action,
+          riskLevel: output.riskLevel,
+          summary: output.summary,
+          changes: output.changes,
+          impact: output.impact,
+          expiresAt: output.expiresAt,
+          reused: output.reused === true,
+          status: 'PENDING',
+          confirmToken: proposal.confirmToken || null,
+        });
+      }
+      executedTools.push({ name: call.name, ok: Boolean(output), code: output ? null : 'ACTION_PROPOSAL_FAILED' });
+      return output || { error: { code: 'ACTION_PROPOSAL_FAILED', message: 'The change could not be prepared.' } };
+    } catch (error) {
+      const code = error?.code || 'ACTION_PROPOSAL_FAILED';
+      executedTools.push({ name: call.name, ok: false, code });
+      return {
+        error: {
+          code,
+          message: String(error?.message || 'The change could not be prepared').slice(0, 200),
+        },
+      };
+    }
+  }
+
   async function chat(request = {}) {
     const { adminId, conversationId, message } = request || {};
+    const requestId = typeof request?.requestId === 'string' ? request.requestId.slice(0, 64) : randomUUID();
     const contextProvided = Boolean(request) && Object.prototype.hasOwnProperty.call(request, 'context') && request.context !== undefined;
     const ownerId = resolveAdminId(adminId);
     const config = deps.getManagerConfig();
@@ -479,9 +580,13 @@ function createManagerService(overrides = {}) {
     } catch (error) {
       throw new ManagerAiError('AI_MANAGER_MISCONFIGURED', 'Manager AI prompt configuration is invalid', 503);
     }
+    // Write proposals are only exposed when the deployment explicitly opts in.
+    const actionService = config.actionsEnabled ? resolveActionService() : null;
     let tools;
     try {
-      tools = deps.buildTools(deps.runtime.registry);
+      tools = actionService
+        ? deps.buildTools(deps.runtime.registry, actionService.registry)
+        : deps.buildTools(deps.runtime.registry);
     } catch (error) {
       throw new ManagerAiError('AI_MANAGER_MISCONFIGURED', 'Manager AI tool catalog is unavailable', 503);
     }
@@ -536,9 +641,24 @@ function createManagerService(overrides = {}) {
     }
     const activeStoredContext = toStoredContext(contextInfo);
     const activeContext = hasContextIds(activeStoredContext) ? contextInfo : null;
-    const instructions = activeContext
+    let instructions = activeContext
       ? `${prompt.instructions}${buildManagerContextInstructions(activeContext)}`
       : prompt.instructions;
+
+    // When proposals are live, tell the model which changes are already awaiting
+    // confirmation so it cannot describe a pending action as finished work. A
+    // failure here is non-fatal: the chat continues without the briefing.
+    if (actionService) {
+      try {
+        const pendingActions = await actionService.listPendingForContext({
+          adminId: ownerId,
+          conversationId: conversation?._id || conversationId || null,
+        });
+        instructions += buildManagerActionContextInstructions(pendingActions);
+      } catch (error) {
+        loggerError('[AI MANAGER] pending action briefing unavailable (non-fatal):', error?.message || error);
+      }
+    }
 
     // Recent conversation history (owner-scoped) becomes model input.
     let history = [];
@@ -581,6 +701,7 @@ function createManagerService(overrides = {}) {
     let lastMeta = null;
     let lastSpend = { dayCostUsd: 0, monthCostUsd: 0 };
     const executedTools = [];
+    const proposals = [];
     const maxRounds = Math.max(0, Number(config.maxToolRounds) || 0);
 
     try {
@@ -722,7 +843,22 @@ function createManagerService(overrides = {}) {
               arguments: call.arguments,
             });
             let outputPayload;
-            if (!TOOL_NAME_SET.has(call.name)) {
+            // A read-only deployment never builds an action service, so a
+            // propose_* name falls through to the existing UNKNOWN_TOOL branch.
+            // That keeps the shipped contract byte-identical and never hints to
+            // the model that a write surface exists elsewhere.
+            if (actionService && ACTION_TOOL_NAME_SET.has(call.name)) {
+              outputPayload = await runProposalTool({
+                call,
+                actionService,
+                ownerId,
+                requestId,
+                conversationId: conversation?._id || null,
+                focusContext: activeContext?.context || null,
+                executedTools,
+                proposals,
+              });
+            } else if (!TOOL_NAME_SET.has(call.name)) {
               outputPayload = { error: { code: 'UNKNOWN_TOOL', message: 'Only registered read-only CRM tools are available.' } };
               executedTools.push({ name: call.name, ok: false, code: 'UNKNOWN_TOOL' });
             } else {
@@ -794,6 +930,20 @@ function createManagerService(overrides = {}) {
         lastMessagePreview: '',
         context: activeStoredContext,
       });
+      // Proposals prepared during this turn were stored before the conversation
+      // existed. Link them now so the conversation's action history (used to
+      // rehydrate confirmation cards after a reload) includes its first cards.
+      if (actionService && typeof actionService.attachConversation === 'function' && proposals.length > 0) {
+        try {
+          await actionService.attachConversation({
+            adminId: ownerId,
+            conversationId: String(conversation._id),
+            actionIds: proposals.map(proposal => proposal.actionId).filter(Boolean),
+          });
+        } catch (error) {
+          loggerError('[AI MANAGER] could not link proposals to the new conversation:', error?.message || error);
+        }
+      }
     }
     const userMessage = await deps.AiManagerMessage.create({
       conversationId: conversation._id,
@@ -820,6 +970,19 @@ function createManagerService(overrides = {}) {
         inputTokens: totalUsage.inputTokens,
         outputTokens: totalUsage.outputTokens,
         toolRounds,
+        // Preview cards are transcript data so the Admin can see what was
+        // offered. The confirmation token is deliberately excluded: it only ever
+        // travels in this one HTTP response.
+        proposals: proposals.map(proposal => ({
+          actionId: proposal.actionId,
+          action: proposal.action,
+          riskLevel: proposal.riskLevel,
+          summary: proposal.summary,
+          changes: proposal.changes,
+          impact: proposal.impact,
+          expiresAt: proposal.expiresAt,
+          reused: proposal.reused,
+        })),
       },
     });
     const completedAt = deps.now();
@@ -869,6 +1032,7 @@ function createManagerService(overrides = {}) {
         usageEstimated: totalUsageEstimated,
       },
       toolCalls: executedTools,
+      proposals,
       budget: {
         dayCostUsd: finalSpend.dayCostUsd,
         monthCostUsd: finalSpend.monthCostUsd,
@@ -891,8 +1055,19 @@ function createManagerService(overrides = {}) {
 
 const defaultService = createManagerService();
 
+// Cheap, DB-free check used by the routes so the action endpoints can refuse
+// cleanly when the deployment has not opted into write proposals.
+function actionsEnabled() {
+  try {
+    return Boolean(getManagerConfig().actionsEnabled);
+  } catch (error) {
+    return false;
+  }
+}
+
 module.exports = {
   ManagerAiError,
+  actionsEnabled,
   createManagerService,
   formatConversation,
   formatMessage,

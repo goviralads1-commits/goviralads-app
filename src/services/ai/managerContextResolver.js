@@ -27,6 +27,30 @@ const CLIENT_SCOPED_TOOLS = new Set([
 ]);
 const TASK_SCOPED_TOOLS = new Set(['get_task', 'get_task_progress']);
 
+// Proposal tools that target an existing client record. A write must always name
+// its own target, so Focus is used only to reject a conflicting client here - it
+// never injects the focused clientId the way a read tool may. propose_create_task
+// belongs here because it spends the focused client's credits.
+const ACTION_CLIENT_BOUND_TOOLS = new Set([
+  'propose_update_client',
+  'propose_wallet_adjustment',
+  'propose_create_task',
+]);
+
+// Proposals that name one operational task, and proposals that name one marketplace
+// plan. The same isolation applies: while a record is focused, an action against a
+// different record of that kind is refused before any CRM access.
+const ACTION_TASK_BOUND_TOOLS = new Set([
+  'propose_update_task_details',
+  'propose_assign_task',
+  'propose_update_task_status',
+  'propose_update_task_progress',
+]);
+const ACTION_PLAN_BOUND_TOOLS = new Set([
+  'propose_update_plan',
+  'propose_edit_plan_details',
+]);
+
 function contextError(code, message, status = 400) {
   const error = new Error(message);
   error.name = 'ManagerAiError';
@@ -196,10 +220,45 @@ function applyFocusToToolArgs(toolName, args, context) {
   return { ok: true, args: next };
 }
 
+// Same isolation guarantee as applyFocusToToolArgs, narrowed to write proposals:
+// while a client is focused, an action against a different client is refused
+// before any CRM access. Nothing is auto-filled.
+function applyFocusToActionArgs(toolName, args, context) {
+  const source = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
+  const clientId = context?.clientId ? String(context.clientId) : null;
+  if (ACTION_CLIENT_BOUND_TOOLS.has(toolName) && clientId && source.clientId) {
+    if (String(source.clientId) !== clientId) {
+      return {
+        ok: false,
+        error: { code: 'CONTEXT_MISMATCH', message: 'Action targets a different client than the current Focus context. Ask the Admin to switch Focus first.' },
+      };
+    }
+  }
+  const taskId = context?.taskId ? String(context.taskId) : null;
+  if (ACTION_TASK_BOUND_TOOLS.has(toolName) && taskId && source.taskId && String(source.taskId) !== taskId) {
+    return {
+      ok: false,
+      error: { code: 'CONTEXT_MISMATCH', message: 'Action targets a different task than the current Focus context. Ask the Admin to switch Focus first.' },
+    };
+  }
+  const planId = context?.planId ? String(context.planId) : null;
+  if (ACTION_PLAN_BOUND_TOOLS.has(toolName) && planId && source.planId && String(source.planId) !== planId) {
+    return {
+      ok: false,
+      error: { code: 'CONTEXT_MISMATCH', message: 'Action targets a different plan than the current Focus context. Ask the Admin to switch Focus first.' },
+    };
+  }
+  return { ok: true, args: { ...source } };
+}
+
 module.exports = {
   ACTIVE_CLIENT_FILTER,
   OPERATIONAL_TASK_FILTER,
   MARKETPLACE_PLAN_FILTER,
+  ACTION_CLIENT_BOUND_TOOLS,
+  ACTION_TASK_BOUND_TOOLS,
+  ACTION_PLAN_BOUND_TOOLS,
+  applyFocusToActionArgs,
   applyFocusToToolArgs,
   createManagerContextResolver,
   hasContextIds,

@@ -26,6 +26,39 @@ function validateTaskCharge(amount, wallet) {
   }
 }
 
+/**
+ * TASK PRICING RULE + HYBRID DEDUCTION SPLIT, as one pure function.
+ *
+ * The charge is the Offer Price when one is set, otherwise the credit cost. The
+ * pools are drawn subscription-first (only while the subscription is unexpired)
+ * and then wallet. assignTaskInTransaction performs the deduction this returns,
+ * and the Manager AI preview projects the very same numbers, so a confirmation
+ * card can never promise a split the service would not actually apply.
+ */
+function computeCreditSplit(wallet, taskDetails = {}, now = new Date()) {
+  const subNotExpired = wallet.subscriptionExpiresAt && new Date(wallet.subscriptionExpiresAt) > now;
+  const availableSubCredits = subNotExpired ? (wallet.subscriptionCredits || 0) : 0;
+  const availableWalletCredits = wallet.walletCredits || 0;
+  const totalAvailable = availableSubCredits + availableWalletCredits;
+
+  const charge = (taskDetails.offerPrice && taskDetails.offerPrice > 0)
+    ? taskDetails.offerPrice
+    : taskDetails.creditCost;
+
+  const subDeduct = Math.min(availableSubCredits, charge);
+  const remainingAfterSub = charge - subDeduct;
+  const walletDeduct = Math.min(availableWalletCredits, remainingAfterSub);
+
+  return {
+    charge,
+    availableSubCredits,
+    availableWalletCredits,
+    totalAvailable,
+    subDeduct,
+    walletDeduct,
+  };
+}
+
 async function debitTaskWallet(wallet, subDeduct, walletDeduct, session) {
   const debitTime = new Date();
   const updatedWallet = await Wallet.findOneAndUpdate(
@@ -202,18 +235,11 @@ async function assignTaskInTransaction(adminId, clientId, taskDetails, session) 
   }
   // HYBRID CREDIT DEDUCTION: subscriptionCredits first, then walletCredits
   const now = new Date();
-  const subNotExpired = wallet.subscriptionExpiresAt && new Date(wallet.subscriptionExpiresAt) > now;
-  const availableSubCredits = subNotExpired ? (wallet.subscriptionCredits || 0) : 0;
-  const availableWalletCredits = wallet.walletCredits || 0;
-  const totalAvailable = availableSubCredits + availableWalletCredits;
+  const split = computeCreditSplit(wallet, taskDetails, now);
+  const { availableSubCredits, availableWalletCredits, totalAvailable, charge: finalChargeAmount } = split;
 
   console.log('Step 2: Wallet found, walletCredits:', availableWalletCredits, 'subscriptionCredits:', availableSubCredits);
 
-  // TASK PRICING RULE: Determine final charge amount
-  const finalChargeAmount = (taskDetails.offerPrice && taskDetails.offerPrice > 0) 
-    ? taskDetails.offerPrice 
-    : taskDetails.creditCost;
-  
   console.log('=== TASK PRICING CALCULATION ===');
   console.log('Original Amount (creditCost):', taskDetails.creditCost);
   console.log('Offer Price:', taskDetails.offerPrice || 'not set');
@@ -225,9 +251,7 @@ async function assignTaskInTransaction(adminId, clientId, taskDetails, session) 
   }
   console.log('Step 3: Balance check passed');
 
-  const subDeduct = Math.min(availableSubCredits, finalChargeAmount);
-  const remainingAfterSub = finalChargeAmount - subDeduct;
-  const walletDeduct = Math.min(availableWalletCredits, remainingAfterSub);
+  const { subDeduct, walletDeduct } = split;
 
   const newBalance = await debitTaskWallet(wallet, subDeduct, walletDeduct, session);
   {
@@ -384,4 +408,5 @@ module.exports = {
   updateTaskProgressAutomatically,
   calculateProgressFromTimeline,
   getClientTeamAssignedUsers,
+  computeCreditSplit,
 };

@@ -4,7 +4,9 @@
 // create endpoint, so every Plan always saved the schema defaults. The fixes
 // are already in place; these checks keep them from regressing.
 //
-// Static source checks only: no database, no network, no server boot.
+// Static source checks plus one behavioral check on the shared plan validator.
+// No database connection, no network and no server boot are used; loading
+// crmActions/planActions.js only registers Mongoose schemas.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -38,17 +40,56 @@ const PLAN_CONFIG_FIELDS = [
 
 test('1. Plan creation accepts and stores all six Plan config fields', () => {
   const route = routeBody(adminSource, "router.post('/tasks/assign'");
+  // The PLAN document is no longer assembled inline in the route. It comes from
+  // the shared validator that the Manager AI plan action calls too, and the route
+  // creates the record from exactly that document - so a field the Admin form
+  // sent cannot be dropped on one path and kept on the other.
+  assert.match(adminSource, /require\('\.\.\/services\/crmActions\/planActions'\)/);
+  assert.match(route, /planDocument = validatePlanCreation\(payload\);/);
+  assert.match(route, /await Task\.create\(\{ \.\.\.planDocument,/);
+
+  // Behavioral proof of the original bug class: the six fields must survive the
+  // validator rather than fall back to the schema defaults. Driving the checks
+  // from PLAN_CONFIG_FIELDS means a seventh field cannot be added without a check.
+  const { validatePlanCreation } = require('../src/services/crmActions/planActions');
+  const SENT_VALUES = {
+    visibility: 'SELECTED',
+    allowedClients: ['client-one', 'client-two'],
+    requireLink: true,
+    requireCustomInput: true,
+    customInputLabel: 'Your Instagram handle',
+    customInputPlaceholder: '@handle',
+  };
+  assert.deepEqual(
+    Object.keys(SENT_VALUES).sort(),
+    [...PLAN_CONFIG_FIELDS].sort(),
+    'the fixture must cover exactly the six Plan config fields',
+  );
+
+  const built = validatePlanCreation({ title: 'Growth', progressTarget: 10, offerPrice: 500, ...SENT_VALUES });
   for (const field of PLAN_CONFIG_FIELDS) {
-    // Destructured from the payload, not left to the schema defaults.
-    assert.match(route, new RegExp(`\\n\\s+${field},`), `${field} must be destructured from the payload`);
+    assert.deepEqual(built[field], SENT_VALUES[field], `${field} must be stored, not dropped`);
   }
-  assert.match(route, /visibility: visibility \|\| 'PUBLIC',/);
-  // Selected-only visibility never leaks a stale allow list into public Plans.
-  assert.match(route, /allowedClients: visibility === 'SELECTED' \? \(allowedClients \|\| \[\]\) : \[\],/);
-  assert.match(route, /requireLink: requireLink \|\| false,/);
-  assert.match(route, /requireCustomInput: requireCustomInput \|\| false,/);
-  assert.match(route, /customInputLabel: customInputLabel \|\| '',/);
-  assert.match(route, /customInputPlaceholder: customInputPlaceholder \|\| '',/);
+
+  // Omitted inputs keep the historical defaults, and a non-SELECTED listing must
+  // never carry a stale allow list.
+  const DEFAULT_VALUES = {
+    visibility: 'PUBLIC',
+    allowedClients: [],
+    requireLink: false,
+    requireCustomInput: false,
+    customInputLabel: '',
+    customInputPlaceholder: '',
+  };
+  const bare = validatePlanCreation({
+    title: 'Growth',
+    progressTarget: 10,
+    offerPrice: 500,
+    allowedClients: ['client-one'],
+  });
+  for (const field of PLAN_CONFIG_FIELDS) {
+    assert.deepEqual(bare[field], DEFAULT_VALUES[field], `${field} must keep its historical default`);
+  }
 });
 
 test('2. the Admin task detail returns submitted client inputs', () => {

@@ -20,6 +20,9 @@ function createManagerRuntime(overrides = {}) {
   const Order = overrides.Order || require('../../models/Order').Order;
   const Wallet = overrides.Wallet || require('../../models/Wallet');
   const WalletTransaction = overrides.WalletTransaction || require('../../models/WalletTransaction').WalletTransaction;
+  // Plan usage counts come from the Plan Support threads, so the read layer can
+  // report dependencies before an Admin confirms a risky plan change.
+  const PlanInquiry = overrides.PlanInquiry || require('../../models/PlanInquiry').PlanInquiry;
   const reporting = overrides.reporting || require('../reportingService');
   const SecurityRecord = overrides.SecurityRecord || require('../../models/McpSecurityRecord');
   const config = {
@@ -33,6 +36,7 @@ function createManagerRuntime(overrides = {}) {
     Order,
     Wallet,
     WalletTransaction,
+    PlanInquiry,
     reporting,
     config,
   });
